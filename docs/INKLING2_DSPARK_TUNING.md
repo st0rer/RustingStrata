@@ -68,3 +68,17 @@ start /affinity 0xE "" strata.exe serve ^
 | Mutex Lock Elimination (`ca94029`) | 446.7 tok/s | 79.9 tok/s | 85.2% |
 | Paired Projections `gemvq2` (`54481cf`) | 462.6 tok/s | 80.1 tok/s | 85.2% |
 | DSpark Kernel Pairing & Zero-Alloc (`084aa96`) | 445.4 tok/s | **80.2 tok/s** (peak 80.4) | **93.3%** |
+
+
+## Upstream Merge & CMP 50HX (`sm_75`) Optimizations
+
+- **Upstream `RustingStudio/RustingStrata` Unified:** Preserves 100% of custom CMP 50HX work while merging mainline dynamic VRAM `Pool`, `TurboQuant` KV, `gemmd`/`gemmm`, Windows physical-core pinning / `PrefetchVirtualMemory` / EcoQoS opt-out, `--tail-skip`, `--calibrate`, `DraftGate`, and mainline DSpark support.
+- **Turing (`sm_75`) INT8 Tensor Cores (`mma.sync.aligned.m8n8k16`):** `gemmi_*`/`gemmis_*` now compile cleanly on `sm_75` (single-buffered SMEM) and run automatically on Tensor Core Turing cards (CMP 50HX / RTX 20xx / T4). Disable with `STRATA_NO_DP4A=1`.
+- **LM-Head & Multi-Row GEMV `quant_xq` Pre-Quantization:** `gemvq_pair` and `gemv_rows_n` pre-quantize input rows via `quant_xq` whenever SMEM > 64 KB on Turing, eliminating `nt` full-weight DRAM rereads and `gemv_rows` SMEM errors.
+- **Upgraded GPU DSpark (`src/inkling2/dspark_gpu.rs` + `src/cuda/kernels.cu`):**
+  - Supports both legacy `HiddenOut` and mainline `MarkovHead::Logits` (`markov_w2`, `token_embd_norm`, per-pos `mask_embd`) with 1-shot batched target LM-head projection.
+  - Converts DSpark KV ring buffers to F16 (`u16`, 2x VRAM savings & bandwidth) and replaces per-token `__syncthreads()` with 16-token SMEM tiled GQA + `warp_sum` reduction.
+  - Captures all 3 DSpark transformer layers into CUDA Graph via device-side `[pos0, first, n_ctx]` metadata (`scr_meta`).
+- **Verify Threshold & Speculative Stops:** `Device::small` routes `nt >= 7` verify batches through grouped `gemmi` (`m8n8k16`); `chat.rs` keeps DSpark/n-gram speculation active even when stop strings (`--stop` / OpenAI `"stop"`) are supplied.
+- **Adaptive Horizon & Hybrid Pruning:** `DraftGate` and `NgramDrafter` calibrate `t(T)/t(1)` verify cost and acceptance EMAs (`ApexCalib`/`ApexChain`). `Inkling2Model::ffn_batch` supports `STRATA_MOE_BMASS=1` (also active under `--tail-skip`) with `STRATA_BMASS_TAU=0.20` and `STRATA_BMASS_MINK=4` to skip low-mass CPU-missed singletons on `t >= 1` while protecting `t = 0`, GPU-resident, and shared (`cnt >= 2`) experts.
+- **Avalon Runtime Guard:** `CUDA_MODULE_LOADING=EAGER` is defaulted at CUDA init to avoid lazy driver lock contention with mapped-memory host attention polling.

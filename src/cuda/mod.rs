@@ -136,9 +136,13 @@ pub struct Gpu {
     i8_gemm: bool,
     /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
     dp4a_gemm: bool,
+    /// Turing (sm_75 with tensor cores, e.g. CMP 50HX / RTX 20xx) native `m8n8k16` INT8 TC path for `gemmi_*`/`gemmis_*`.
+    turing_i8: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
+    /// Reusable quantized-X buffer for multi-row GEMV (`gemvq_pair` / `gemv_rows_n`) when shared memory exceeds `max_smem`.
+    gemv_xq: std::sync::Mutex<CudaSlice<u8>>,
     prefill_input: std::sync::Mutex<Option<PrefillInput>>,
     moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
@@ -722,6 +726,10 @@ impl Gpu {
         if !unsafe { sys::is_culib_present() } {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
         }
+        // Avalon guard: eager module loading avoids driver-side lock stalls when spin-wait kernels (host_attn) are live.
+        if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+            unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER"); }
+        }
         let ctx = CudaContext::new(device).context("CUDA init")?;
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
@@ -743,7 +751,9 @@ impl Gpu {
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        let turing_i8 = !int8_mma && (maj, min) >= (7, 5) && !mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
+        if turing_i8 { crate::detail!("cuda device {device}: Turing sm_75 INT8 tensor-core prefill GEMM (m8n8k16) enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -752,7 +762,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm || turing_i8) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -785,11 +795,12 @@ impl Gpu {
             fns.insert(name.to_string(), module.load_function(name).with_context(|| format!("kernel {name}"))?);
         }
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
+        let gemv_xq = std::sync::Mutex::new(stream.alloc_zeros::<u8>(128 << 10)?);
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, q8, gemv_xq, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -888,7 +899,7 @@ impl Gpu {
         let n0 = self.nb.load(Relaxed);
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
-        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
+        let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm || self.turing_i8) && self.mmq_on(ty) && cols.is_multiple_of(128);
         let mut q8 = self.q8.lock().unwrap();
         let mut gate = moe_gate.then(|| self.moe_gate_q8.lock().unwrap());
         let q8 = if let Some(gate) = gate.as_deref_mut() {
@@ -1105,6 +1116,24 @@ impl Gpu {
         self.gemvq_part(w, x, x_stride, xq, (nt * w.cols) as i64, y, y_stride, nt, pair, z)
     }
 
+    /// Quantize `nt` rows at `x` (`cols % 256 == 0`) into `self.gemv_xq` when not in a dual-stream batch.
+    fn ensure_gemv_xq(&self, x: u64, x_stride: usize, cols: usize, nt: usize) -> anyhow::Result<Option<u64>> {
+        if nt == 0 || cols % 256 != 0 || self.nb.load(Relaxed) < BESIDE {
+            return Ok(None);
+        }
+        let need = nt * (cols + cols / 8);
+        let mut buf = self.gemv_xq.lock().unwrap();
+        if buf.len() < need {
+            if self.stream.capture_status()? != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                return Ok(None);
+            }
+            *buf = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+        }
+        let ptr = self.ptr(&buf);
+        launch!(self, "quant_xq", cfg((nt as u32, 1), 256, 0), x, x_stride as i32, cols as i32, ptr);
+        Ok(Some(ptr))
+    }
+
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
@@ -1114,8 +1143,16 @@ impl Gpu {
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
         // Turing has 64 KB of opt-in shared memory, less than gemvn's nt cached x rows need for wide matrices
-        // (4 x 17408 columns is 77 KB). Run one token at a time there instead of failing the launch.
+        // (4 x 17408 columns is 77 KB). Pre-quantize once via quant_xq so weights are still read once instead of nt times.
         if xq == 0 && c.shared_mem_bytes > self.max_smem {
+            if nt > 1 && per > 0 {
+                if let Some(xqp) = self.ensure_gemv_xq(x, x_stride, w.cols, nt)? {
+                    c.shared_mem_bytes = 0;
+                    let kn = k1.replacen("gemv", "gemvn", 1);
+                    launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xqp, pair.0, pair.1, pair.2, w.scale, pair.3, (nt * w.cols) as i64);
+                    return Ok(());
+                }
+            }
             c.shared_mem_bytes = per;
             for t in 0..nt {
                 let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
@@ -1321,6 +1358,7 @@ impl Backend for Gpu {
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
+        let gemv_xq = std::sync::Mutex::new(self.stream.alloc_zeros::<u8>(128 << 10)?);
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = self.ctx.new_event(None)?;
@@ -1335,7 +1373,9 @@ impl Backend for Gpu {
             fns: self.fns.clone(),
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
+            turing_i8: self.turing_i8,
             q8,
+            gemv_xq,
             prefill_input: Default::default(),
             moe_gate_q8: Default::default(),
             gd: Default::default(),
@@ -1772,6 +1812,11 @@ impl Backend for Gpu {
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
+        let xq = if xq == 0 && per > 0 && per * nt.min(4) as u32 > self.max_smem {
+            self.ensure_gemv_xq(x, x_stride, w.cols, nt)?.unwrap_or(0)
+        } else {
+            xq
+        };
         for t0 in (0..nt).step_by(4) {
             let n = (nt - t0).min(4);
             let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * n_rows) as u64);
@@ -2086,9 +2131,9 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn dspark_init_inp(&self, anchor_emb: u64, mask_emb: u64, inp: u64, n: usize, bs: usize) -> anyhow::Result<()> {
+    fn dspark_init_inp(&self, anchor_emb: u64, mask_emb: u64, inp: u64, n: usize, bs: usize, mask_stride: usize) -> anyhow::Result<()> {
         let grid = n.div_ceil(256) as u32;
-        launch!(self, "dspark_init_inp", cfg((grid, 1), 256, 0), anchor_emb, mask_emb, inp, n as i32, bs as i32);
+        launch!(self, "dspark_init_inp", cfg((grid, 1), 256, 0), anchor_emb, mask_emb, inp, n as i32, bs as i32, mask_stride as i32);
         Ok(())
     }
 
@@ -2097,18 +2142,20 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn dspark_norm_rope(&self, x: u64, norm_w: u64, out: u64, hd: usize, nh: usize, pos0: usize, nt: usize, eps: f32, theta: f32) -> anyhow::Result<()> {
-        launch!(self, "dspark_norm_rope", cfg((nh as u32, nt as u32), 128, 0), x, norm_w, out, hd as i32, nh as i32, pos0 as i32, nt as i32, eps, theta);
+    fn dspark_norm_rope(&self, x: u64, norm_w: u64, out: u64, hd: usize, nh: usize, pos0: usize, nt: usize, eps: f32, theta: f32, pos_ptr: u64) -> anyhow::Result<()> {
+        launch!(self, "dspark_norm_rope", cfg((nh as u32, nt as u32), 128, 0), x, norm_w, out, hd as i32, nh as i32, pos0 as i32, nt as i32, eps, theta, pos_ptr);
         Ok(())
     }
 
-    fn dspark_attn(&self, q: u64, kc: u64, vc: u64, k_blk: u64, v_blk: u64, out: u64, first: usize, n_ctx: usize, ring: usize, bs: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
-        launch!(self, "dspark_attn", cfg((nh as u32, bs as u32), 128, 0), q, kc, vc, k_blk, v_blk, out, first as i32, n_ctx as i32, ring as i32, bs as i32, nh as i32, nkv as i32, hd as i32, scale);
+    fn dspark_attn(&self, q: u64, kc: u64, vc: u64, k_blk: u64, v_blk: u64, out: u64, first: usize, n_ctx: usize, ring: usize, bs: usize, nh: usize, nkv: usize, hd: usize, scale: f32, ctx_ptr: u64) -> anyhow::Result<()> {
+        let group = (nh / nkv).max(1);
+        let q_blocks = (bs * group).div_ceil(4) as u32;
+        launch!(self, "dspark_attn", cfg((nkv as u32, q_blocks), 128, 0), q, kc, vc, k_blk, v_blk, out, first as i32, n_ctx as i32, ring as i32, bs as i32, nh as i32, nkv as i32, hd as i32, scale, ctx_ptr);
         Ok(())
     }
 
-    fn dspark_markov_prep(&self, prev_tok_ptr: u64, markov_w1: u64, state: u64, h_row: u64, ctx_feat: u64, joint_in: u64, n: usize, rank: usize) -> anyhow::Result<()> {
-        launch!(self, "dspark_markov_prep", cfg((1, 1), 256, 0), prev_tok_ptr, markov_w1, state, h_row, ctx_feat, joint_in, n as i32, rank as i32);
+    fn dspark_markov_prep(&self, prev_tok_ptr: u64, markov_w1: u64, state: u64, h_row: u64, ctx_feat: u64, joint_in: u64, n: usize, rank: usize, n_vocab: usize) -> anyhow::Result<()> {
+        launch!(self, "dspark_markov_prep", cfg((1, 1), 256, 0), prev_tok_ptr, markov_w1, state, h_row, ctx_feat, joint_in, n as i32, rank as i32, n_vocab as i32);
         Ok(())
     }
 

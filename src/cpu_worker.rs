@@ -35,6 +35,8 @@ static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
 
+pub fn tail_skip_rank() -> usize { TAIL_SKIP.load(Ordering::Relaxed) }
+
 /// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
 /// picks (token t at t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from host memory). A CPU pick is
 /// dropped when its expert's best rank over the request's tokens is `rank` or lower (0-based within the token, by

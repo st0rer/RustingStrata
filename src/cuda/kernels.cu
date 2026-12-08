@@ -1864,7 +1864,12 @@ extern "C" __global__ void quant_q8(const float* x, int x_stride, u8* out, int c
     }
 }
 
-// int8 tensor-core mma (sm_80+). On Turing the int8 path is not built: gemm_raw uses the f16 GEMM there.
+// int8 tensor-core mma: m16n8k16/m16n8k32 on sm_80+, and dual m8n8k16 on Turing (sm_75, CMP 50HX / RTX 20xx).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+// int -> float for |c| < 2^22 without the quarter-rate I2F: 2^23 + 2^22 + c has c in its low mantissa bits.
+__device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B400000 + c) - 12582912.0f; }
+// The mma with every accumulator starting at I2F_BIAS: d = I2F_BIAS + sum, so i2f_small's integer add comes free.
+#define I2F_BIAS 0x4B400000
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8_16816(int* c, u32 a0, u32 a1, u32 b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -1874,10 +1879,6 @@ __device__ __forceinline__ void mma_s8_16832(int* c, u32 a0, u32 a1, u32 a2, u32
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// int -> float for |c| < 2^22 without the quarter-rate I2F: 2^23 + 2^22 + c has c in its low mantissa bits.
-__device__ __forceinline__ float i2f_small(int c) { return __int_as_float(0x4B400000 + c) - 12582912.0f; }
-// The mma with every accumulator starting at I2F_BIAS: d = I2F_BIAS + sum, so i2f_small's integer add comes free.
-#define I2F_BIAS 0x4B400000
 __device__ __forceinline__ void mma_s8_16816_b(int* d, u32 a0, u32 a1, u32 b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a0), "r"(a1), "r"(b0), "r"(I2F_BIAS));
@@ -1886,7 +1887,23 @@ __device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(I2F_BIAS));
 }
-#endif  // __CUDA_ARCH__ >= 800
+#else
+// Turing sm_75: two m8n8k16 instructions match m16n8k16's exact operand and accumulator fragment layout.
+__device__ __forceinline__ void mma_s8_16816_b(int* d, u32 a0, u32 a1, u32 b0) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
+                 : "=r"(d[0]), "=r"(d[1]) : "r"(a0), "r"(b0), "r"(I2F_BIAS));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%4};"
+                 : "=r"(d[2]), "=r"(d[3]) : "r"(a1), "r"(b0), "r"(I2F_BIAS));
+}
+__device__ __forceinline__ void mma_s8_16832_b(int* d, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    mma_s8_16816_b(d, a0, a1, b0);
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(d[0]), "+r"(d[1]) : "r"(a2), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(d[2]), "+r"(d[3]) : "r"(a3), "r"(b1));
+}
+#endif
+#endif  // __CUDA_ARCH__ >= 750
 // Weight types whose scale (and min) is constant over 32 weights: one 32-deep mma per scale.
 template <int T> __host__ __device__ constexpr bool scale32() { return T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23; }
 // Volta (sm_70) has no cp.async (sm_80+). There the copy is a synchronous typed load/store by the same thread,
@@ -1962,7 +1979,12 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 #else
 #define GEMMI_WMMA 0
 #endif
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
+#if GEMMI_DP4A || GEMMI_WMMA || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800)
+#define GEMMI_SB 1
+#else
+#define GEMMI_SB 0
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750 || GEMMI_DP4A
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
@@ -1971,7 +1993,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     // would separate all sixteen rows, but this body is fold-bound rather than fragment-read-bound, and the CUDA
     // tensor-core branch shares the layout.
     constexpr int P = 80, XM = SM ? 32 : BM;
-#if GEMMI_DP4A || GEMMI_WMMA
+#if GEMMI_SB
     constexpr int NB = 1;
 #else
     constexpr int NB = 2;
@@ -1989,7 +2011,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if GEMMI_DP4A || GEMMI_WMMA
+#if GEMMI_SB
         int b = 0;
 #else
         int b = kb & 1;
@@ -2037,13 +2059,13 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb++) {
-#if !GEMMI_DP4A && !GEMMI_WMMA
+#if !GEMMI_SB
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
-#if GEMMI_DP4A || GEMMI_WMMA
+#if GEMMI_SB
         const int b = 0;
 #else
         const int b = kb & 1;
@@ -2232,7 +2254,11 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                 }
         }
         __syncthreads();
+#if GEMMI_SB
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#else
         if (kb + 1 < nk) stw();
+#endif
 #endif
     }
 #if GEMMI_WMMA
@@ -2287,9 +2313,9 @@ template <int T, int SBB, int BM, bool SM, int S = 1>
 __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 64 * S + 16, XM = SM ? 32 : BM;  // smem pitch in bytes: S * 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if GEMMI_DP4A
+#if GEMMI_SB
     constexpr int NB = 1;
-    static_assert(S == 1, "the dp4a path steps 64 deep");
+    static_assert(S == 1, "single-buffered gemmi_qs steps 64 deep");
 #else
     constexpr int NB = 2;
 #endif
@@ -2308,7 +2334,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if GEMMI_DP4A
+#if GEMMI_SB
         int b = 0;
 #else
         int b = (kb / S) & 1;
@@ -2358,13 +2384,13 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb += S) {
-#if !GEMMI_DP4A
+#if !GEMMI_SB
         if (kb + S < nk) ldx(kb + S);
         if (kb + S < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + S < nk) ldw(kb + S);
-#if GEMMI_DP4A
+#if GEMMI_SB
         const int b = 0;
 #else
         const int b = (kb / S) & 1;
@@ -2490,8 +2516,8 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 #endif
         }
         __syncthreads();
-#if GEMMI_DP4A
-        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#if GEMMI_SB
+        if (kb + S < nk) { ldx(kb + S); stw(); }
 #else
         if (kb + S < nk) stw();
 #endif
@@ -7711,13 +7737,14 @@ extern "C" __global__ void dspark_init_inp(
     const float* mask_emb,
     float* inp,
     int n,
-    int bs
+    int bs,
+    int mask_stride
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         inp[i] = anchor_emb[i];
         for (int b = 1; b < bs; b++) {
-            inp[(size_t)b * n + i] = mask_emb[i];
+            inp[(size_t)b * n + i] = mask_emb[(size_t)(b - 1) * mask_stride + i];
         }
     }
 }
@@ -7760,19 +7787,21 @@ extern "C" __global__ void dspark_norm_rope(
     float* x,              // [nt, nh, hd]
     const float* norm_w,   // [hd]
     float* out,            // [nt, nh, hd]
-    int hd,                // 128
+    int hd,                // <= 256 (typically 128)
     int nh,                // 24 (Q) or 8 (K)
     int pos0,
     int nt,                // tokens
     float eps,
-    float theta
+    float theta,
+    const int* pos_ptr
 ) {
     int h = blockIdx.x;    // head 0..nh-1
     int t = blockIdx.y;    // token 0..nt-1
-    int d = threadIdx.x;   // dimension 0..127
+    int d = threadIdx.x;   // dimension 0..hd-1
     if (h >= nh || t >= nt || d >= hd) return;
 
-    int pos = pos0 + t;
+    int eff_pos0 = pos_ptr ? *pos_ptr : pos0;
+    int pos = eff_pos0 + t;
     size_t off = ((size_t)t * nh + h) * hd;
     float v = x[off + d];
 
@@ -7781,11 +7810,11 @@ extern "C" __global__ void dspark_norm_rope(
     float rms = fast_rsqrt(sum_sq / (float)hd + eps);
     float v_norm = v * rms * norm_w[d];
 
-    __shared__ float sh_v[128];
+    __shared__ float sh_v[256];
     sh_v[d] = v_norm;
     __syncthreads();
 
-    int half = hd >> 1; // 64
+    int half = hd >> 1;
     if (d < half) {
         float freq = fast_exp2(-((float)(2 * d) / (float)hd) * log2f(theta));
         float angle = (float)pos * freq;
@@ -7798,12 +7827,14 @@ extern "C" __global__ void dspark_norm_rope(
     }
 }
 
+// Tiled GQA non-causal attention for DSpark with F16 KV ring cache and warp-per-head online softmax.
+// Grid: (nkv, ceil(bs * (nh / nkv) / 4)), Block: 128 (4 warps). One __syncthreads per 16 context tokens.
 extern "C" __global__ void dspark_attn(
     const float* q,        // [bs, nh, hd]
-    const float* kc,       // [ring, nkv, hd]
-    const float* vc,       // [ring, nkv, hd]
-    const float* k_blk,    // [bs, nkv, hd]
-    const float* v_blk,    // [bs, nkv, hd]
+    const u16* kc,         // [ring, nkv, hd] (f16)
+    const u16* vc,         // [ring, nkv, hd] (f16)
+    const float* k_blk,    // [bs, nkv, hd] (f32)
+    const float* v_blk,    // [bs, nkv, hd] (f32)
     float* out,            // [bs, nh, hd]
     int first,
     int n_ctx,
@@ -7812,96 +7843,118 @@ extern "C" __global__ void dspark_attn(
     int nh,
     int nkv,
     int hd,
-    float scale
+    float scale,
+    const int* ctx_ptr     // optional [first, n_ctx] for CUDA graph replay
 ) {
-    int h = blockIdx.x;      // head 0..nh-1
-    int i = blockIdx.y;      // query token 0..bs-1
-    int d = threadIdx.x;     // dimension 0..127
-    if (h >= nh || i >= bs || d >= hd) return;
-
+    if (ctx_ptr) {
+        first = ctx_ptr[0];
+        n_ctx = ctx_ptr[1];
+    }
+    int kh = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int group = nh / nkv;
-    int kh = h / group;
-    int kw = nkv * hd;
+    int q_idx = blockIdx.y * 4 + warp;
+    int i = q_idx / group;
+    int h = kh * group + (q_idx % group);
+    bool active = (kh < nkv && i < bs && h < nh);
 
-    float q_val = q[((size_t)i * nh + h) * hd + d];
-
-    __shared__ float s_red[2][4];
-    int lane = d & 31;
-    int warp = d >> 5;
+    float qv[8] = {}, acc[8] = {};
+    if (active) {
+        size_t q_off = ((size_t)i * nh + h) * hd;
+        for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+            qv[j] = q[q_off + j * 32 + lane];
+        }
+    }
 
     float m = -1e30f;
     float l = 0.0f;
-    float acc = 0.0f;
+    __shared__ __align__(16) u16 sh_k[16 * 256];
+    __shared__ __align__(16) u16 sh_v[16 * 256];
 
     int ring_mask = ring - 1;
     bool pow2 = (ring > 0) && ((ring & ring_mask) == 0);
-    size_t kh_off = (size_t)kh * hd + d;
+    int half_hd = hd >> 1;
 
-    // 1. Context tokens from ring cache
-    for (int s = 0; s < n_ctx; s++) {
-        int slot = pow2 ? ((first + s) & ring_mask) : ((first + s) % ring);
-        size_t off = (size_t)slot * kw + kh_off;
-        float k_val = ld_f32_cs(kc + off);
-        float v_val = ld_f32_cs(vc + off);
-
-        float prod = q_val * k_val;
-        prod = warp_sum(prod);
-        int buf_idx = s & 1;
-        if (lane == 0) s_red[buf_idx][warp] = prod;
+    // 1. Context tokens from F16 ring cache in tiles of 16
+    for (int s0 = 0; s0 < n_ctx; s0 += 16) {
+        int cnt = min(16, n_ctx - s0);
+        int pairs = cnt * half_hd;
+        for (int p = tid; p < pairs; p += 128) {
+            int s = p / half_hd;
+            int d2 = (p % half_hd) << 1;
+            int slot = pow2 ? ((first + s0 + s) & ring_mask) : ((first + s0 + s) % ring);
+            size_t g_off = ((size_t)slot * nkv + kh) * hd + d2;
+            *(u32*)&sh_k[s * hd + d2] = *(const u32*)(kc + g_off);
+            *(u32*)&sh_v[s * hd + d2] = *(const u32*)(vc + g_off);
+        }
         __syncthreads();
 
-        float score = (s_red[buf_idx][0] + s_red[buf_idx][1] + s_red[buf_idx][2] + s_red[buf_idx][3]) * scale;
-
-        // Online softmax update
-        float m_new = fmaxf(m, score);
-        float p = fast_exp(score - m_new);
-        float factor = fast_exp(m - m_new);
-        l = l * factor + p;
-        acc = acc * factor + p * v_val;
-        m = m_new;
-    }
-
-    // 2. Draft block tokens
-    for (int b = 0; b < bs; b++) {
-        size_t off = (size_t)b * kw + kh_off;
-        float k_val = k_blk[off];
-        float v_val = v_blk[off];
-
-        float prod = q_val * k_val;
-        prod = warp_sum(prod);
-        int buf_idx = (n_ctx + b) & 1;
-        if (lane == 0) s_red[buf_idx][warp] = prod;
+        if (active) {
+            for (int u = 0; u < cnt; u++) {
+                float dot = 0.0f;
+                const u16* kr = sh_k + u * hd;
+                const u16* vr = sh_v + u * hd;
+                for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+                    dot += qv[j] * h2f(kr[j * 32 + lane]);
+                }
+                float score = warp_sum(dot) * scale;
+                float m_new = fmaxf(m, score);
+                float p = fast_exp(score - m_new);
+                float factor = fast_exp(m - m_new);
+                l = l * factor + p;
+                for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+                    acc[j] = acc[j] * factor + p * h2f(vr[j * 32 + lane]);
+                }
+                m = m_new;
+            }
+        }
         __syncthreads();
-
-        float score = (s_red[buf_idx][0] + s_red[buf_idx][1] + s_red[buf_idx][2] + s_red[buf_idx][3]) * scale;
-
-        // Online softmax update
-        float m_new = fmaxf(m, score);
-        float p = fast_exp(score - m_new);
-        float factor = fast_exp(m - m_new);
-        l = l * factor + p;
-        acc = acc * factor + p * v_val;
-        m = m_new;
     }
 
-    out[((size_t)i * nh + h) * hd + d] = acc * fast_rcp(l + 1e-10f);
+    // 2. Draft block tokens (F32, small L1-resident block)
+    if (active) {
+        for (int b = 0; b < bs; b++) {
+            size_t off = ((size_t)b * nkv + kh) * hd;
+            float dot = 0.0f;
+            for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+                dot += qv[j] * k_blk[off + j * 32 + lane];
+            }
+            float score = warp_sum(dot) * scale;
+            float m_new = fmaxf(m, score);
+            float p = fast_exp(score - m_new);
+            float factor = fast_exp(m - m_new);
+            l = l * factor + p;
+            for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+                acc[j] = acc[j] * factor + p * v_blk[off + j * 32 + lane];
+            }
+            m = m_new;
+        }
+        float inv = fast_rcp(l + 1e-10f);
+        size_t out_off = ((size_t)i * nh + h) * hd;
+        for (int j = 0; j < 8 && j * 32 + lane < hd; j++) {
+            out[out_off + j * 32 + lane] = acc[j] * inv;
+        }
+    }
 }
 
 extern "C" __global__ void dspark_markov_prep(
     const int* prev_tok_ptr,
-    const u16* markov_w1,   // [201024, rank] BF16
+    const u16* markov_w1,   // [n_vocab, rank] BF16
     const float* state,     // [rank]
     const float* h_row,     // [n]
     const float* ctx_feat,  // [n]
-    float* joint_in,        // [2 * rank + 2 * n] = [5120]
-    int n,                  // 2304
-    int rank                // 256
+    float* joint_in,        // [2 * rank + 2 * n]
+    int n,
+    int rank,
+    int n_vocab
 ) {
     int prev_tok = *prev_tok_ptr;
     int k = threadIdx.x;
     if (k < rank) {
         joint_in[k] = state[k];
-        u16 w = (prev_tok >= 0 && prev_tok < 201024) ? markov_w1[(size_t)prev_tok * rank + k] : 0;
+        u16 w = (prev_tok >= 0 && prev_tok < n_vocab) ? markov_w1[(size_t)prev_tok * rank + k] : 0;
         joint_in[rank + k] = __uint_as_float((u32)w << 16);
     }
     for (int j = k; j < n; j += blockDim.x) {
@@ -7911,11 +7964,11 @@ extern "C" __global__ void dspark_markov_prep(
 }
 
 extern "C" __global__ void dspark_markov_step(
-    const float* joint,       // [3 * rank] = [768]
-    const float* joint_bias,  // [3 * rank] = [768]
+    const float* joint,       // [3 * rank]
+    const float* joint_bias,  // [3 * rank]
     float* state,             // [rank]
     float* latent,            // [rank]
-    int rank                  // 256
+    int rank
 ) {
     int k = threadIdx.x;
     if (k < rank) {
@@ -7933,7 +7986,7 @@ extern "C" __global__ void dspark_hidden_corr(
     float* corr,               // [n]
     const float* hidden_out_b, // [n]
     const float* h_row,        // [n]
-    int n                      // 2304
+    int n
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -7944,8 +7997,8 @@ extern "C" __global__ void dspark_hidden_corr(
 extern "C" __global__ void dspark_kv_store(
     const float* k_new,      // [keep, kw]
     const float* v_new,      // [keep, kw]
-    float* k_cache,          // [ring, kw]
-    float* v_cache,          // [ring, kw]
+    u16* k_cache,            // [ring, kw] (f16)
+    u16* v_cache,            // [ring, kw] (f16)
     int pos0,
     int keep,
     int kw,
@@ -7955,8 +8008,8 @@ extern "C" __global__ void dspark_kv_store(
     if (t >= keep) return;
     int slot = ((ring & (ring - 1)) == 0) ? ((pos0 + t) & (ring - 1)) : ((pos0 + t) % ring);
     for (int j = threadIdx.x; j < kw; j += blockDim.x) {
-        k_cache[(size_t)slot * kw + j] = k_new[(size_t)t * kw + j];
-        v_cache[(size_t)slot * kw + j] = v_new[(size_t)t * kw + j];
+        k_cache[(size_t)slot * kw + j] = f2h(k_new[(size_t)t * kw + j]);
+        v_cache[(size_t)slot * kw + j] = f2h(v_new[(size_t)t * kw + j]);
     }
 }
 

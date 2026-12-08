@@ -329,7 +329,7 @@ pub fn decode_with(
         if i < n {
             if let Some(t) = pending.pop_front() {
                 next = t;
-            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
+            } else if m.has_spec() && smp.limit.is_none() {
                 let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
                     thinking_budget.saturating_sub(think_tokens)
                 } else {

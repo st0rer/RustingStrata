@@ -520,7 +520,7 @@ impl Device {
                 verify_emb: std::cell::RefCell::new(Vec::with_capacity(c.n_embd)),
             };
             if let Some(ds) = &m.dspark {
-                if let Err(e) = dev.init_dspark(m.max_ctx, ds) {
+                if let Err(e) = dev.init_dspark(m.max_ctx, m.output.rows, ds) {
                     eprintln!("inkling2: GPU DSpark init failed ({e:#}), will use CPU DSpark");
                 }
             }
@@ -529,12 +529,12 @@ impl Device {
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
 
-    pub fn init_dspark(&mut self, max_ctx: usize, ds: &super::super::dspark::DsparkDrafter) -> Result<()> {
+    pub fn init_dspark(&mut self, max_ctx: usize, output_rows: usize, ds: &super::super::dspark::DsparkDrafter) -> Result<()> {
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
         let full = (2 * (self.synced + 1)).clamp(4096.min(max_ctx), max_ctx).min(32768);
-        let gpu_ds = super::super::dspark_gpu::GpuDspark::new(be, ds, full)?;
-        eprintln!("inkling2: DSpark GPU drafter initialized successfully (3 layers + Markov RNN in VRAM)");
+        let gpu_ds = super::super::dspark_gpu::GpuDspark::new(be, ds, full, output_rows)?;
+        eprintln!("inkling2: DSpark GPU drafter initialized successfully (F16 KV + full CUDA graph in VRAM)");
         self.dspark_gpu = Some(gpu_ds);
         Ok(())
     }
@@ -1537,7 +1537,7 @@ impl Device {
     /// on Vulkan the matvec kernels are faster up to `VERIFY_MAX` rows. A prompt chunk keeps the old limit, so the
     /// logits of a plain run are unchanged.
     fn small(be: &dyn Backend, nt: usize, verify: bool) -> bool {
-        nt <= if verify && be.name() == "cuda" { 8 } else { VERIFY_MAX }
+        nt <= if verify && be.name() == "cuda" { 6 } else { VERIFY_MAX }
     }
 
     fn proj_n(be: &dyn Backend, w: &GpuTensor, small: bool, nt: usize, x: u64, xq: u64, y: u64, act: i32) -> Result<()> {

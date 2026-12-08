@@ -1,6 +1,7 @@
 //! Inkling 2 DSpark GPU speculative drafter (100% VRAM offload).
 //!
-//! Executes DSpark non-causal block transformer layers and the chained Markov RNN head
+//! Executes DSpark non-causal block transformer layers (F16 KV ring cache + CUDA Graph)
+//! and the chained Markov RNN head (legacy `dspark_hidden_out` and mainline `markov_w2` logits)
 //! directly on the GPU without intermediate PCIe host round-trips.
 
 use crate::backend::{Backend, Buf, GpuTensor};
@@ -32,6 +33,19 @@ pub struct GpuDsparkLayer {
     pub ring: usize,
 }
 
+pub enum GpuMarkovHead {
+    HiddenOut {
+        weight: GpuTensor,
+        bias: Buf,
+    },
+    Logits {
+        w2: GpuTensor,
+        bias: Buf,
+        base_logits: Buf,
+        logits_stride: usize,
+    },
+}
+
 pub struct GpuDspark {
     pub n_layer: usize,
     pub n_embd: usize,
@@ -44,10 +58,11 @@ pub struct GpuDspark {
     pub n_swa: usize,
     pub eps: f32,
     pub rope_theta: f32,
-    pub softcap: f32,
     pub target_layers: [usize; 4],
     pub max_ctx: usize,
     pub kv_len: usize,
+    pub mask_stride: usize,
+    pub markov_w1_rows: usize,
 
     pub fuse: Buf,
     pub dspark_norm: Buf,
@@ -57,8 +72,7 @@ pub struct GpuDspark {
     pub markov_w1: Buf,
     pub joint_proj: GpuTensor,
     pub joint_proj_b: Buf,
-    pub hidden_out: GpuTensor,
-    pub hidden_out_b: Buf,
+    pub markov_head: GpuMarkovHead,
 
     pub layers: Vec<GpuDsparkLayer>,
     pub ctx_last: Buf,
@@ -79,6 +93,8 @@ pub struct GpuDspark {
     pub scr_corr: Buf,
     pub scr_out_tok: Buf,
     pub scr_anchor_emb: Buf,
+    /// `[pos0, first_swa, n_ctx_swa, first_full, n_ctx_full]` in device memory so layer graph replays without recapture.
+    pub scr_meta: Buf,
 
     // Scratch buffers for inject_subset:
     pub scr_inj_ctx: Buf,
@@ -87,8 +103,11 @@ pub struct GpuDspark {
     pub max_inj_chunk: usize,
 }
 
-fn upload_f32(be: &dyn Backend, g: &Gguf, name: &str) -> Result<Buf> {
-    let t = g.tensors.get(name).with_context(|| format!("dspark_gpu: missing tensor {name}"))?;
+fn upload_f32_any(be: &dyn Backend, g: &Gguf, names: &[&str]) -> Result<Buf> {
+    let t = names
+        .iter()
+        .find_map(|&n| g.tensors.get(n))
+        .with_context(|| format!("dspark_gpu: missing tensor {:?}", names))?;
     let data = g.bytes(t);
     let buf = be.alloc(data.len())?;
     be.htod(data, &buf, 0)?;
@@ -101,7 +120,8 @@ fn upload_tensor(be: &dyn Backend, g: &Gguf, name: &str) -> Result<GpuTensor> {
     let cols = t.dims[0] as usize;
     let ty = GgmlType::from_u32(t.ty)?;
     let data = g.bytes(t);
-    let scale = name.strip_suffix(".weight")
+    let scale = name
+        .strip_suffix(".weight")
         .and_then(|stem| g.tensors.get(&format!("{stem}.scale")))
         .filter(|st| st.ty == 0)
         .and_then(|st| g.bytes(st).try_into().ok())
@@ -110,17 +130,20 @@ fn upload_tensor(be: &dyn Backend, g: &Gguf, name: &str) -> Result<GpuTensor> {
 }
 
 impl GpuDspark {
-    pub fn new(be: &dyn Backend, ds: &DsparkDrafter, max_ctx: usize) -> Result<Self> {
+    pub fn new(be: &dyn Backend, ds: &DsparkDrafter, max_ctx: usize, output_rows: usize) -> Result<Self> {
         let g = ds.gguf();
         let (n_layer, n_embd, n_head, n_head_kv) = (ds.n_layer, ds.n_embd, ds.n_head, ds.n_head_kv);
         let (head_dim, n_ff, rank, block_size) = (ds.head_dim, ds.n_ff, ds.rank, ds.block_size);
-        let (n_swa, eps, rope_theta, softcap) = (ds.n_swa, ds.eps, ds.rope_theta, 0.0f32);
+        let (n_swa, eps, rope_theta) = (ds.n_swa, ds.eps, ds.rope_theta);
+        ensure!(head_dim <= 256, "dspark_gpu: head_dim {head_dim} > 256 unsupported");
         let target_layers = ds.target_layers;
         let kw = n_head_kv * head_dim;
         let qd = n_head * head_dim;
         let bs = block_size;
+        let mask_stride = if ds.has_per_pos_mask() { n_embd } else { 0 };
+        let markov_w1_rows = ds.markov_w1_rows();
 
-        // 1. Precompute normalized fuse weights
+        // 1. Precompute normalized fuse weights (handles both legacy dspark_fuse and mainline ctx_mix)
         let raw_fuse = ds.fuse();
         ensure!(raw_fuse.len() == 4 * (n_layer + 1), "dspark_fuse length mismatch");
         let mut norm_fuse = vec![0.0f32; raw_fuse.len()];
@@ -132,9 +155,9 @@ impl GpuDspark {
         let fuse = be.alloc(4 * norm_fuse.len())?;
         be.put(&norm_fuse, &fuse, 0)?;
 
-        let dspark_norm = upload_f32(be, g, "dspark_norm.weight")?;
-        let mask_embd = upload_f32(be, g, "mask_embd.weight")?;
-        let output_norm = upload_f32(be, g, "output_norm.weight")?;
+        let dspark_norm = upload_f32_any(be, g, &["dspark_norm.weight", "markov_ctx_norm.weight"])?;
+        let mask_embd = upload_f32_any(be, g, &["mask_embd.weight"])?;
+        let output_norm = upload_f32_any(be, g, &["output_norm.weight"])?;
 
         // 2. Markov RNN weights
         let markov_t = g.tensors.get("markov_w1.weight").context("missing markov_w1.weight")?;
@@ -143,12 +166,27 @@ impl GpuDspark {
         be.htod(markov_data, &markov_w1, 0)?;
 
         let joint_proj = upload_tensor(be, g, "joint_proj.weight")?;
-        let joint_proj_b = upload_f32(be, g, "joint_proj.bias")?;
-        let hidden_out = upload_tensor(be, g, "dspark_hidden_out.weight")?;
-        let hidden_out_b = upload_f32(be, g, "dspark_hidden_out.bias")?;
+        let joint_proj_b = upload_f32_any(be, g, &["joint_proj.bias"])?;
+        let markov_head = if g.tensors.contains_key("markov_w2.weight") {
+            let w2 = upload_tensor(be, g, "markov_w2.weight")?;
+            let bias = upload_f32_any(be, g, &["markov_w2.bias"])?;
+            ensure!(w2.rows <= output_rows, "dspark_gpu: markov_w2 rows {} > output_rows {output_rows}", w2.rows);
+            let base_logits = be.alloc(4 * (bs - 1).max(1) * output_rows)?;
+            GpuMarkovHead::Logits {
+                w2,
+                bias,
+                base_logits,
+                logits_stride: output_rows,
+            }
+        } else {
+            let weight = upload_tensor(be, g, "dspark_hidden_out.weight")?;
+            let bias = upload_f32_any(be, g, &["dspark_hidden_out.bias"])?;
+            GpuMarkovHead::HiddenOut { weight, bias }
+        };
 
-        // 3. Layers & KV cache
-        let swa_pat = g.get("dflash.attention.sliding_window_pattern")?
+        // 3. Layers & F16 KV cache (halves DSpark KV VRAM and doubles attention memory bandwidth)
+        let swa_pat = g
+            .get("dflash.attention.sliding_window_pattern")?
             .as_arr()
             .context("sliding_window_pattern")?;
         let mut layers = Vec::with_capacity(n_layer);
@@ -159,22 +197,24 @@ impl GpuDspark {
                 other => other.as_u64().unwrap_or(0) != 0,
             };
             let ring = if is_swa { n_swa } else { max_ctx.min(32768) };
-            let k_cache = be.alloc(4 * ring * kw)?;
-            let v_cache = be.alloc(4 * ring * kw)?;
+            let k_cache = be.alloc(2 * ring * kw)?;
+            let v_cache = be.alloc(2 * ring * kw)?;
+            let df_n = p("dflare_norm.weight");
+            let ctx_n = p("ctx_norm.weight");
             layers.push(GpuDsparkLayer {
                 swa: is_swa,
-                dflare_norm: upload_f32(be, g, &p("dflare_norm.weight"))?,
+                dflare_norm: upload_f32_any(be, g, &[&df_n, &ctx_n])?,
                 attn_k_ctx: upload_tensor(be, g, &p("attn_k_ctx.weight"))?,
                 attn_v_ctx: upload_tensor(be, g, &p("attn_v_ctx.weight"))?,
-                attn_k_ctx_norm: upload_f32(be, g, &p("attn_k_ctx_norm.weight"))?,
-                attn_norm: upload_f32(be, g, &p("attn_norm.weight"))?,
+                attn_k_ctx_norm: upload_f32_any(be, g, &[&p("attn_k_ctx_norm.weight")])?,
+                attn_norm: upload_f32_any(be, g, &[&p("attn_norm.weight")])?,
                 wq: upload_tensor(be, g, &p("attn_q.weight"))?,
                 wk: upload_tensor(be, g, &p("attn_k.weight"))?,
                 wv: upload_tensor(be, g, &p("attn_v.weight"))?,
                 wo: upload_tensor(be, g, &p("attn_output.weight"))?,
-                attn_q_norm: upload_f32(be, g, &p("attn_q_norm.weight"))?,
-                attn_k_norm: upload_f32(be, g, &p("attn_k_norm.weight"))?,
-                ffn_norm: upload_f32(be, g, &p("ffn_norm.weight"))?,
+                attn_q_norm: upload_f32_any(be, g, &[&p("attn_q_norm.weight")])?,
+                attn_k_norm: upload_f32_any(be, g, &[&p("attn_k_norm.weight")])?,
+                ffn_norm: upload_f32_any(be, g, &[&p("ffn_norm.weight")])?,
                 ffn_gate: upload_tensor(be, g, &p("ffn_gate.weight"))?,
                 ffn_up: upload_tensor(be, g, &p("ffn_up.weight"))?,
                 ffn_down: upload_tensor(be, g, &p("ffn_down.weight"))?,
@@ -202,6 +242,7 @@ impl GpuDspark {
         let scr_corr = be.alloc(4 * n_embd)?;
         let scr_out_tok = be.alloc(4 * (block_size + 1))?;
         let scr_anchor_emb = be.alloc(4 * n_embd)?;
+        let scr_meta = be.alloc(5 * 4)?;
 
         let max_inj_chunk = 64;
         let scr_inj_ctx = be.alloc(4 * max_inj_chunk * n_embd)?;
@@ -220,10 +261,11 @@ impl GpuDspark {
             n_swa,
             eps,
             rope_theta,
-            softcap,
             target_layers,
             max_ctx,
             kv_len: 0,
+            mask_stride,
+            markov_w1_rows,
             fuse,
             dspark_norm,
             mask_embd,
@@ -231,8 +273,7 @@ impl GpuDspark {
             markov_w1,
             joint_proj,
             joint_proj_b,
-            hidden_out,
-            hidden_out_b,
+            markov_head,
             layers,
             ctx_last,
             scr_inp,
@@ -250,6 +291,7 @@ impl GpuDspark {
             scr_corr,
             scr_out_tok,
             scr_anchor_emb,
+            scr_meta,
             scr_inj_ctx,
             scr_inj_k,
             scr_inj_v,
@@ -271,7 +313,9 @@ impl GpuDspark {
         stride_nt: usize,
         dspark_buf_addr: u64,
     ) -> Result<()> {
-        if keep == 0 { return Ok(()); }
+        if keep == 0 {
+            return Ok(());
+        }
         let n = self.n_embd;
         let kw = self.n_head_kv * self.head_dim;
         let eps = self.eps;
@@ -309,6 +353,7 @@ impl GpuDspark {
                     cur_keep,
                     eps,
                     theta,
+                    0,
                 )?;
 
                 be.dspark_kv_store(
@@ -338,13 +383,7 @@ impl GpuDspark {
             )?;
 
             let last_idx = cur_keep - 1;
-            be.dtod(
-                &self.scr_inj_ctx,
-                last_idx * 4 * n,
-                &self.ctx_last,
-                0,
-                4 * n,
-            )?;
+            be.dtod(&self.scr_inj_ctx, last_idx * 4 * n, &self.ctx_last, 0, 4 * n)?;
         }
 
         self.kv_len = pos0 + keep;
@@ -368,102 +407,142 @@ impl GpuDspark {
             return Ok(Vec::new());
         }
         let (bs, n, nh, nkv, hd, nf) = (self.block_size, self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.n_ff);
-        let (qd, _kw) = (nh * hd, nkv * hd);
+        let qd = nh * hd;
         let scale = 1.0 / (hd as f32).sqrt();
         let eps = self.eps;
         let theta = self.rope_theta;
 
-        // 1. Initialize input block [anchor_emb, 7 * mask_embd]
+        // 1. Update dynamic metadata `[pos0, first_swa, n_ctx_swa, first_full, n_ctx_full]` & block input
+        let first_swa = pos0.saturating_sub(self.n_swa);
+        let n_ctx_swa = pos0 - first_swa;
+        let full_ring = self.layers.iter().find(|l| !l.swa).map_or(self.max_ctx, |l| l.ring);
+        let first_full = pos0.saturating_sub(full_ring);
+        let n_ctx_full = pos0 - first_full;
+        let meta = [pos0 as i32, first_swa as i32, n_ctx_swa as i32, first_full as i32, n_ctx_full as i32];
+        be.put(&meta, &self.scr_meta, 0)?;
+
         be.put(anchor_emb, &self.scr_anchor_emb, 0)?;
-        be.dspark_init_inp(self.scr_anchor_emb.addr(), self.mask_embd.addr(), self.scr_inp.addr(), n, bs)?;
+        be.dspark_init_inp(self.scr_anchor_emb.addr(), self.mask_embd.addr(), self.scr_inp.addr(), n, bs, self.mask_stride)?;
 
-        // 2. Run the 3 non-causal DSpark transformer layers
-        for il in 0..self.n_layer {
-            let l = &self.layers[il];
-            be.rms_norm(self.scr_inp.addr(), n, l.attn_norm.addr(), self.scr_h.addr(), n, n, bs, eps)?;
+        // 2. Run the 3 non-causal DSpark transformer layers + output RMS norm (Captured in CUDA Graph)
+        let layers_key = 0x4453_504C_0000_0000u64;
+        be.graph(layers_key, &mut || {
+            let pos_ptr = self.scr_meta.addr();
+            for il in 0..self.n_layer {
+                let l = &self.layers[il];
+                let ctx_ptr = pos_ptr + if l.swa { 4 } else { 12 };
+                be.rms_norm(self.scr_inp.addr(), n, l.attn_norm.addr(), self.scr_h.addr(), n, n, bs, eps)?;
 
-            be.gemvq(&l.wq, self.scr_h.addr(), n, 0, self.scr_q.addr(), qd, bs)?;
-            be.gemvq2(&l.wk, &l.wv, self.scr_h.addr(), n, 0, self.scr_k.addr(), self.scr_v.addr(), bs)?;
+                be.gemvq(&l.wq, self.scr_h.addr(), n, 0, self.scr_q.addr(), qd, bs)?;
+                be.gemvq2(&l.wk, &l.wv, self.scr_h.addr(), n, 0, self.scr_k.addr(), self.scr_v.addr(), bs)?;
 
-            be.dspark_norm_rope(self.scr_q.addr(), l.attn_q_norm.addr(), self.scr_q.addr(), hd, nh, pos0, bs, eps, theta)?;
-            be.dspark_norm_rope(self.scr_k.addr(), l.attn_k_norm.addr(), self.scr_k.addr(), hd, nkv, pos0, bs, eps, theta)?;
+                be.dspark_norm_rope(self.scr_q.addr(), l.attn_q_norm.addr(), self.scr_q.addr(), hd, nh, 0, bs, eps, theta, pos_ptr)?;
+                be.dspark_norm_rope(self.scr_k.addr(), l.attn_k_norm.addr(), self.scr_k.addr(), hd, nkv, 0, bs, eps, theta, pos_ptr)?;
 
-            let first = if l.swa { pos0.saturating_sub(self.n_swa) } else { pos0.saturating_sub(l.ring) };
-            let n_ctx = pos0 - first;
-            be.dspark_attn(
-                self.scr_q.addr(),
-                l.k_cache.addr(),
-                l.v_cache.addr(),
-                self.scr_k.addr(),
-                self.scr_v.addr(),
-                self.scr_attn.addr(),
-                first,
-                n_ctx,
-                l.ring,
-                bs,
-                nh,
-                nkv,
-                hd,
-                scale,
-            )?;
+                be.dspark_attn(
+                    self.scr_q.addr(),
+                    l.k_cache.addr(),
+                    l.v_cache.addr(),
+                    self.scr_k.addr(),
+                    self.scr_v.addr(),
+                    self.scr_attn.addr(),
+                    0,
+                    0,
+                    l.ring,
+                    bs,
+                    nh,
+                    nkv,
+                    hd,
+                    scale,
+                    ctx_ptr,
+                )?;
 
-            be.gemvq(&l.wo, self.scr_attn.addr(), qd, 0, self.scr_h.addr(), n, bs)?;
-            be.add(self.scr_inp.addr(), self.scr_h.addr(), bs * n)?;
+                be.gemvq(&l.wo, self.scr_attn.addr(), qd, 0, self.scr_h.addr(), n, bs)?;
+                be.add(self.scr_inp.addr(), self.scr_h.addr(), bs * n)?;
 
-            be.rms_norm(self.scr_inp.addr(), n, l.ffn_norm.addr(), self.scr_h.addr(), n, n, bs, eps)?;
-            be.gemvq2(&l.ffn_gate, &l.ffn_up, self.scr_h.addr(), n, 0, self.scr_gu.addr(), self.scr_gu.addr() + 4 * (bs * nf) as u64, bs)?;
-            be.swiglu(self.scr_gu.addr(), self.scr_gu.addr() + 4 * (bs * nf) as u64, bs * nf)?;
-            be.gemvq(&l.ffn_down, self.scr_gu.addr(), nf, 0, self.scr_h.addr(), n, bs)?;
-            be.add(self.scr_inp.addr(), self.scr_h.addr(), bs * n)?;
-        }
+                be.rms_norm(self.scr_inp.addr(), n, l.ffn_norm.addr(), self.scr_h.addr(), n, n, bs, eps)?;
+                be.gemvq2(&l.ffn_gate, &l.ffn_up, self.scr_h.addr(), n, 0, self.scr_gu.addr(), self.scr_gu.addr() + 4 * (bs * nf) as u64, bs)?;
+                be.swiglu(self.scr_gu.addr(), self.scr_gu.addr() + 4 * (bs * nf) as u64, bs * nf)?;
+                be.gemvq(&l.ffn_down, self.scr_gu.addr(), nf, 0, self.scr_h.addr(), n, bs)?;
+                be.add(self.scr_inp.addr(), self.scr_h.addr(), bs * n)?;
+            }
+            be.rms_norm(self.scr_inp.addr(), n, self.output_norm.addr(), self.scr_hidden.addr(), n, n, bs, eps)
+        })?;
 
-        // 3. Output RMS norm -> scr_hidden
-        be.rms_norm(self.scr_inp.addr(), n, self.output_norm.addr(), self.scr_hidden.addr(), n, n, bs, eps)?;
-
-        // 4. Chained Markov RNN Head (Captured in CUDA Graph, 100% Async on GPU, zero PCIe host round trips per step)
+        // 3. Chained Markov RNN Head (Captured in CUDA Graph, async on GPU)
         be.memset(&self.scr_state)?;
         let anchor_bytes = anchor_tok.to_le_bytes();
         be.put(&anchor_bytes, &self.scr_out_tok, 0)?;
 
         let rank = self.rank;
+        match &self.markov_head {
+            GpuMarkovHead::Logits { w2, bias, base_logits, logits_stride } => {
+                // One batched target LM head projection for all `count` slots (vs `count` full reads).
+                be.gemvq(target_output, self.scr_hidden.addr() + 4 * n as u64, n, 0, base_logits.addr(), *logits_stride, count)?;
+                let nv = n_vocab.min(w2.rows).min(*logits_stride);
+                let markov_key = 0x4453_504B_2000_0000u64 | (count as u64);
+                be.graph(markov_key, &mut || {
+                    for step in 0..count {
+                        let h_row_addr = self.scr_hidden.addr() + 4 * ((step + 1) * n) as u64;
+                        let prev_tok_ptr = self.scr_out_tok.addr() + 4 * step as u64;
+                        let next_tok_ptr = self.scr_out_tok.addr() + 4 * (step + 1) as u64;
 
-        let markov_key = 0x4453_504B_0000_0000u64 | (count as u64);
-        be.graph(markov_key, &mut || {
-            for step in 0..count {
-                let h_row_addr = self.scr_hidden.addr() + 4 * ((step + 1) * n) as u64;
-                let prev_tok_ptr = self.scr_out_tok.addr() + 4 * step as u64;
-                let next_tok_ptr = self.scr_out_tok.addr() + 4 * (step + 1) as u64;
+                        be.dspark_markov_prep(
+                            prev_tok_ptr,
+                            self.markov_w1.addr(),
+                            self.scr_state.addr(),
+                            h_row_addr,
+                            self.ctx_last.addr(),
+                            self.scr_joint_in.addr(),
+                            n,
+                            rank,
+                            self.markov_w1_rows,
+                        )?;
 
-                be.dspark_markov_prep(
-                    prev_tok_ptr,
-                    self.markov_w1.addr(),
-                    self.scr_state.addr(),
-                    h_row_addr,
-                    self.ctx_last.addr(),
-                    self.scr_joint_in.addr(),
-                    n,
-                    rank,
-                )?;
+                        be.gemvq(&self.joint_proj, self.scr_joint_in.addr(), self.joint_proj.cols, 0, self.scr_joint.addr(), self.joint_proj.rows, 1)?;
+                        be.dspark_markov_step(self.scr_joint.addr(), self.joint_proj_b.addr(), self.scr_state.addr(), self.scr_latent.addr(), rank)?;
 
-                be.gemvq(&self.joint_proj, self.scr_joint_in.addr(), 5120, 0, self.scr_joint.addr(), 768, 1)?;
-
-                be.dspark_markov_step(
-                    self.scr_joint.addr(),
-                    self.joint_proj_b.addr(),
-                    self.scr_state.addr(),
-                    self.scr_latent.addr(),
-                    rank,
-                )?;
-
-                be.gemvq(&self.hidden_out, self.scr_latent.addr(), 256, 0, self.scr_corr.addr(), n, 1)?;
-                be.dspark_hidden_corr(self.scr_corr.addr(), self.hidden_out_b.addr(), h_row_addr, n)?;
-
-                be.gemvq(target_output, self.scr_corr.addr(), n, 0, s_logits, n_vocab, 1)?;
-                // softcap is strictly monotonic, so argmax_rows yields the exact same token without running tanh over 201K floats
-                be.argmax_rows(s_logits, n_vocab, 1, next_tok_ptr)?;
+                        be.gemvq(w2, self.scr_latent.addr(), rank, 0, s_logits, w2.rows, 1)?;
+                        be.dspark_hidden_corr(s_logits, bias.addr(), base_logits.addr() + 4 * (step * *logits_stride) as u64, nv)?;
+                        be.argmax_rows(s_logits, nv, 1, next_tok_ptr)?;
+                    }
+                    Ok(())
+                })?;
             }
-            Ok(())
-        })?;
+            GpuMarkovHead::HiddenOut { weight, bias } => {
+                let markov_key = 0x4453_504B_0000_0000u64 | (count as u64);
+                be.graph(markov_key, &mut || {
+                    for step in 0..count {
+                        let h_row_addr = self.scr_hidden.addr() + 4 * ((step + 1) * n) as u64;
+                        let prev_tok_ptr = self.scr_out_tok.addr() + 4 * step as u64;
+                        let next_tok_ptr = self.scr_out_tok.addr() + 4 * (step + 1) as u64;
+
+                        be.dspark_markov_prep(
+                            prev_tok_ptr,
+                            self.markov_w1.addr(),
+                            self.scr_state.addr(),
+                            h_row_addr,
+                            self.ctx_last.addr(),
+                            self.scr_joint_in.addr(),
+                            n,
+                            rank,
+                            self.markov_w1_rows,
+                        )?;
+
+                        be.gemvq(&self.joint_proj, self.scr_joint_in.addr(), self.joint_proj.cols, 0, self.scr_joint.addr(), self.joint_proj.rows, 1)?;
+                        be.dspark_markov_step(self.scr_joint.addr(), self.joint_proj_b.addr(), self.scr_state.addr(), self.scr_latent.addr(), rank)?;
+
+                        be.gemvq(weight, self.scr_latent.addr(), rank, 0, self.scr_corr.addr(), n, 1)?;
+                        be.dspark_hidden_corr(self.scr_corr.addr(), bias.addr(), h_row_addr, n)?;
+
+                        be.gemvq(target_output, self.scr_corr.addr(), n, 0, s_logits, n_vocab, 1)?;
+                        // softcap is strictly monotonic, so argmax_rows yields the exact same token without running tanh over 201K floats
+                        be.argmax_rows(s_logits, n_vocab, 1, next_tok_ptr)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
 
         // Single contiguous DtoH copy of all generated draft tokens at the end
         let mut drafts_bytes = vec![0u8; count * 4];

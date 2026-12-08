@@ -932,6 +932,29 @@ pub struct NgramDrafter {
     last_draft_len: usize,
     last_matched_n: usize,
     short_cooldown: usize,
+    // Veltra ApexChain + ApexCalib: 7-bucket acceptance (m <= 2, 3, 4-5, 6-8, 9-16, 17-32, 33+) and online cost[T].
+    apex_acc: [f64; 7],
+    apex_w: [f64; 7],
+    apex_cost: [f64; 17],
+    apex_ms1: f64,
+    apex_last: Vec<u32>,
+}
+
+const APEX_COST_DEFAULT: [f64; 17] = [
+    0.0, 1.00, 1.37, 1.69, 2.06, 2.46, 2.91, 3.37, 3.64,
+    4.08, 4.46, 4.95, 5.28, 5.75, 6.06, 6.66, 7.10,
+];
+
+fn apex_bucket(m: usize) -> usize {
+    match m {
+        0..=2 => 0,
+        3 => 1,
+        4..=5 => 2,
+        6..=8 => 3,
+        9..=16 => 4,
+        17..=32 => 5,
+        _ => 6,
+    }
 }
 
 impl NgramDrafter {
@@ -981,6 +1004,11 @@ impl NgramDrafter {
             last_draft_len: 0,
             last_matched_n: 0,
             short_cooldown: 0,
+            apex_acc: [0.30, 0.45, 0.60, 0.72, 0.82, 0.90, 0.95],
+            apex_w: [4.0; 7],
+            apex_cost: APEX_COST_DEFAULT,
+            apex_ms1: 0.0,
+            apex_last: Vec::new(),
         })
     }
 
@@ -1043,6 +1071,38 @@ impl NgramDrafter {
         let d = self.draft(sampled, max_draft);
         let n = if d.is_empty() { 0 } else { self.last_matched_n };
         (d, n)
+    }
+
+    /// Observe elapsed time of a `T`-token verify step to calibrate `apex_cost[T] = t(T) / t(1)`.
+    pub fn observe_verify_cost(&mut self, nt: usize, ms: f64) {
+        if ms <= 0.0 || nt == 0 || nt >= self.apex_cost.len() { return; }
+        if nt == 1 {
+            self.apex_ms1 = if self.apex_ms1 > 0.0 { 0.9 * self.apex_ms1 + 0.1 * ms } else { ms };
+            return;
+        }
+        if self.apex_ms1 <= 0.0 { return; }
+        let ratio = (ms / self.apex_ms1).clamp(0.7 * self.apex_cost[nt], 1.4 * self.apex_cost[nt]);
+        self.apex_cost[nt] = (0.92 * self.apex_cost[nt] + 0.08 * ratio).max(1.0);
+    }
+
+    fn apex_choose_len(&self, m: usize, max_len: usize) -> usize {
+        if m == 0 || max_len == 0 { return max_len; }
+        let mut prod = 1.0;
+        let mut e = 1.0;
+        let mut best_g = 1.0 / self.apex_cost[1];
+        let mut best_k = 0usize;
+        let hi = max_len.min(self.apex_cost.len() - 2);
+        for k in 1..=hi {
+            prod *= self.apex_acc[apex_bucket(m + k - 1)];
+            e += prod;
+            let g = e / self.apex_cost[k + 1];
+            if g > best_g * 1.0001 {
+                best_g = g;
+                best_k = k;
+            }
+        }
+        // Keep >= 1 when matched so short matches can still warm up and test acceptance cleanly.
+        best_k.max(1)
     }
 
     /// Propose up to `max_draft` tokens following `sampled` (which is not yet in `self.history`).
@@ -1150,12 +1210,29 @@ impl NgramDrafter {
             }
         }
         self.last_draft_len = out.len();
+        if self.last_matched_n > 0 && out.len() > 1 {
+            let opt_k = self.apex_choose_len(self.last_matched_n, out.len());
+            out.truncate(opt_k);
+            self.last_draft_len = out.len();
+        }
+        self.apex_last.clear();
+        self.apex_last.extend_from_slice(&out);
         out
     }
 
     /// Record the tokens accepted in this step (`[sampled, accepted_drafts..]`) and notify the active drafter.
     pub fn accept(&mut self, accepted_tokens: &[u32]) {
         let n_accepted_drafts = accepted_tokens.len().saturating_sub(1);
+        if self.last_matched_n > 0 && !self.apex_last.is_empty() {
+            for (j, &pred) in self.apex_last.iter().enumerate() {
+                let b = apex_bucket(self.last_matched_n + j);
+                let hit = j < n_accepted_drafts && accepted_tokens.get(j + 1) == Some(&pred);
+                self.apex_w[b] = (self.apex_w[b] + 1.0).min(32.0);
+                self.apex_acc[b] += ((if hit { 1.0 } else { 0.0 }) - self.apex_acc[b]) / self.apex_w[b];
+                if !hit { break; }
+            }
+        }
+        self.apex_last.clear();
         if self.short_cooldown > 0 {
             self.short_cooldown -= 1;
         }
@@ -1298,5 +1375,25 @@ mod tests {
         ngram_cache_update(&mut cache, 2, 4, &seq, seq.len());
         let draft = ngram_cache_draft(&[10, 20], 30, 2, 2, 4, &cache, &NgramCacheMap::new(), &NgramCacheMap::new());
         assert_eq!(draft, vec![40]);
+    }
+
+    #[test]
+    fn apex_chain_calibrates_and_trims_short_low_acc_drafts() {
+        let cfg = NgramConfig { types: vec![SpecType::NgramSimple], size_n: 4, draft_max: 16, ..Default::default() };
+        let mut d = NgramDrafter::new(cfg, None).unwrap();
+        d.observe_verify_cost(1, 10.0);
+        d.observe_verify_cost(8, 36.0);
+        let mut hist: Vec<u32> = (1..=30).collect();
+        hist.extend_from_slice(&[5, 6, 7]);
+        for _ in 0..10 {
+            d.begin(&hist);
+            let p = d.draft(8, 12);
+            assert!(!p.is_empty());
+            // Accept first draft token (9), reject the rest -> drops higher buckets while keeping m=4 positive.
+            d.accept(&[8, p[0]]);
+        }
+        d.begin(&hist);
+        let trimmed = d.draft(8, 12);
+        assert!(trimmed.len() < 12, "expected ApexChain cost-aware trim below 12, got {}", trimmed.len());
     }
 }

@@ -246,6 +246,18 @@ impl DsparkDrafter {
         &self.fuse
     }
 
+    pub fn token_embd_norm(&self) -> Option<&[f32]> {
+        self.token_embd_norm.as_deref()
+    }
+
+    pub fn markov_w1_rows(&self) -> usize {
+        self.markov_w1.rows
+    }
+
+    pub fn has_per_pos_mask(&self) -> bool {
+        self.mask_embd.len() >= self.block_size.saturating_sub(1) * self.n_embd
+    }
+
     pub fn reset(&mut self) {
         self.truncate(0);
     }

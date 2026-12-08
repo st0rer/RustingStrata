@@ -126,11 +126,33 @@ pub struct Inkling2Model<'a> {
     ds_gate: DraftGate,
 }
 
-/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
-/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
-/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DraftGate { len: usize, pause: usize }
+/// Adaptive DSpark draft horizon: combines fast per-verify step feedback with online EMA acceptance &
+/// verify-cost ratios (`E[accepted] / t(T)` calibrated online per machine/model, inspired by Veltra ApexCalib).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DraftGate {
+    len: usize,
+    pause: usize,
+    obs: u32,
+    acc: [f64; 16],
+    cost: [f64; 17],
+    ms1: f64,
+}
+
+impl Default for DraftGate {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            pause: 0,
+            obs: 0,
+            acc: [0.90; 16],
+            cost: [
+                0.0, 1.00, 1.37, 1.69, 2.06, 2.46, 2.91, 3.37, 3.64,
+                4.08, 4.46, 4.95, 5.28, 5.75, 6.06, 6.66, 7.10,
+            ],
+            ms1: 0.0,
+        }
+    }
+}
 
 impl DraftGate {
     const PAUSE: usize = 16;
@@ -142,12 +164,56 @@ impl DraftGate {
         self.len.min(max)
     }
 
+    /// Observe wall-clock duration of a `T`-token verify pass to calibrate `cost[T] = t(T) / t(1)`.
+    fn observe_cost(&mut self, nt: usize, ms: f64) {
+        if ms <= 0.0 || nt == 0 || nt >= self.cost.len() { return; }
+        if nt == 1 {
+            self.ms1 = if self.ms1 > 0.0 { 0.9 * self.ms1 + 0.1 * ms } else { ms };
+            return;
+        }
+        if self.ms1 <= 0.0 { return; }
+        let ratio = (ms / self.ms1).clamp(0.7 * self.cost[nt], 1.4 * self.cost[nt]);
+        self.cost[nt] = (0.92 * self.cost[nt] + 0.08 * ratio).max(1.0);
+    }
+
     /// `accepted` of `drafted` draft tokens were taken.
     fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
         if drafted == 0 { return; }
-        if accepted == drafted { self.len = (drafted + 1).min(max); }
-        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
-        else if accepted == 0 { self.len = drafted - 1; }
+        self.obs = self.obs.saturating_add(1);
+        for step in 0..drafted.min(self.acc.len()) {
+            let hit = if step < accepted { 1.0 } else { 0.0 };
+            self.acc[step] = 0.85 * self.acc[step] + 0.15 * hit;
+            if step >= accepted { break; }
+        }
+        if self.obs < 12 {
+            if accepted == drafted { self.len = (drafted + 1).min(max); }
+            else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
+            else if accepted == 0 { self.len = drafted - 1; }
+            return;
+        }
+        // After warmup: maximize expected accepted tokens (+1 bonus) per unit of relative verify cost.
+        let mut prod = 1.0;
+        let mut expected = 1.0;
+        let base_gain = 1.0 / self.cost[1];
+        let mut best_gain = base_gain;
+        let mut best_k = 0usize;
+        let hi = max.min(self.cost.len() - 2).min(self.acc.len());
+        for k in 1..=hi {
+            prod *= self.acc[k - 1];
+            expected += prod;
+            let gain = expected / self.cost[k + 1];
+            if gain > best_gain * 1.02 {
+                best_gain = gain;
+                best_k = k;
+            }
+        }
+        if best_k == 0 && accepted == 0 && drafted == 1 {
+            (self.len, self.pause) = (1, Self::PAUSE);
+        } else if accepted == drafted {
+            self.len = (drafted + 1).min(max).max(best_k);
+        } else {
+            self.len = best_k.max(1).min(max);
+        }
     }
 }
 
@@ -626,7 +692,7 @@ impl<'a> Inkling2Model<'a> {
 
     pub fn init_dspark_gpu(&mut self) {
         if let (Some(d), Some(ds)) = (&mut self.device, &self.dspark) {
-            if let Err(e) = d.init_dspark(self.max_ctx, ds) {
+            if let Err(e) = d.init_dspark(self.max_ctx, self.output.rows, ds) {
                 eprintln!("inkling2: GPU DSpark init failed ({e:#}), will use CPU DSpark");
             }
         }
@@ -990,7 +1056,48 @@ impl<'a> Inkling2Model<'a> {
         let (cfg, l) = (&self.cfg, &self.layers[ip]);
         let (ne, nf, nl) = (cfg.n_expert, cfg.n_ff_exp, cfg.n_embd);
         let t = std::time::Instant::now();
-        let sels: Vec<Vec<(usize, f32)>> = xs.par_iter().map(|x| route(l, x, cfg)).collect();
+        let mut sels: Vec<Vec<(usize, f32)>> = xs.par_iter().map(|x| route(l, x, cfg)).collect();
+        // Veltra MOE_BMASS: in speculative verify batches (2..=VERIFY_MAX), keep anchor t=0, boundary layers,
+        // GPU-resident experts, and shared experts (cnt >= 2), pruning only low-mass CPU-missed singletons on t >= 1.
+        let bmass_on = std::env::var("STRATA_MOE_BMASS").map(|v| v != "0").unwrap_or_else(|_| crate::cpu_worker::tail_skip_rank() > 0);
+        if bmass_on && sels.len() >= 2 && sels.len() <= device::VERIFY_MAX && ip >= 2 && ip + 2 < cfg.n_layer {
+            let tau: f32 = std::env::var("STRATA_BMASS_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20);
+            let min_k = std::env::var("STRATA_BMASS_MINK").ok().and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| crate::cpu_worker::tail_skip_rank().max(4));
+            let (share, _) = self.share(&self.cpu_share);
+            let mut cnt = vec![0u16; ne];
+            let mut bm = vec![0.0f32; ne];
+            let mut ws = 1.0f32;
+            for sel in &sels {
+                for &(e, w) in sel {
+                    cnt[e] += 1;
+                    bm[e] += ws * w;
+                }
+                ws *= 0.85;
+            }
+            for sel in sels.iter_mut().skip(1) {
+                if sel.len() <= min_k { continue; }
+                let s_before: f32 = sel.iter().map(|&(_, w)| w).sum();
+                let mut kept = Vec::with_capacity(sel.len());
+                for (j, &(e, w)) in sel.iter().enumerate() {
+                    let keep = kept.len() < min_k
+                        || cnt[e] >= 2
+                        || bm[e] >= tau
+                        || l.gate_up.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()).gpu.is_some();
+                    if keep || j < min_k {
+                        kept.push((e, w));
+                    }
+                }
+                if kept.len() < sel.len() {
+                    let s_after: f32 = kept.iter().map(|&(_, w)| w).sum();
+                    if s_after > 0.0 {
+                        let scale = s_before / s_after;
+                        for (_, w) in &mut kept { *w *= scale; }
+                    }
+                    *sel = kept;
+                }
+            }
+        }
         // Per expert: the (token, rank in the token's selection) pairs that use it.
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
@@ -1286,7 +1393,13 @@ impl<'a> Inkling2Model<'a> {
                 let pos0 = self.toks.len();
                 if self.device.as_ref().is_some_and(|d| d.dspark_gpu.is_some()) && self.output.gpu.is_some() {
                     let mut emb = self.emb_scratch.borrow_mut();
-                    self.embed_normed(anchor_tok, &mut emb);
+                    if let Some(norm_w) = self.dspark.as_ref().and_then(|ds| ds.token_embd_norm()) {
+                        let eps = self.dspark.as_ref().map_or(self.cfg.eps, |ds| ds.eps);
+                        self.embed_raw(anchor_tok, &mut emb);
+                        crate::deepseek::ops::rms_norm_w_inplace(&mut emb, norm_w, eps);
+                    } else {
+                        self.embed_normed(anchor_tok, &mut emb);
+                    }
                     let (output_gpu, n_vocab, softcap) = (self.output.gpu.unwrap(), self.cfg.n_vocab, self.cfg.softcap);
                     if let Some(d) = &mut self.device {
                         draft = d.dspark_draft(output_gpu, n_vocab, softcap, &emb, anchor_tok, pos0, n);
@@ -1311,16 +1424,25 @@ impl<'a> Inkling2Model<'a> {
     pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
-            return vec![self.step_argmax(anchor_tok)];
+            let t1 = std::time::Instant::now();
+            let next = self.step_argmax(anchor_tok);
+            let ms = t1.elapsed().as_secs_f64() * 1e3;
+            self.ds_gate.observe_cost(1, ms);
+            if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(1, ms); }
+            return vec![next];
         }
         let pos0 = self.toks.len();
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
+        let t_ver = std::time::Instant::now();
         let (argmax_toks, feats) = self.verify_batch_argmax(&cand, self.dspark.is_some());
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1e3;
         // The host fallback verifies the anchor only.
         cand.truncate(argmax_toks.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
+        self.ds_gate.observe_cost(nt, ver_ms);
+        if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(nt, ver_ms); }
         let mut out = Vec::with_capacity(nt);
         let mut accepted = 0usize;
         let mut hit_eos = false;
@@ -1365,7 +1487,11 @@ impl<'a> Inkling2Model<'a> {
         }
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
+            let t1 = std::time::Instant::now();
             let l = self.step(anchor_tok);
+            let ms = t1.elapsed().as_secs_f64() * 1e3;
+            self.ds_gate.observe_cost(1, ms);
+            if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(1, ms); }
             let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
             return vec![next];
         }
@@ -1373,10 +1499,14 @@ impl<'a> Inkling2Model<'a> {
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
+        let t_ver = std::time::Instant::now();
         let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1e3;
         // The host fallback verifies the anchor only.
         cand.truncate(logits.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
+        self.ds_gate.observe_cost(nt, ver_ms);
+        if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(nt, ver_ms); }
         let mut out = Vec::with_capacity(nt);
         let mut accepted = 0usize;
         let mut hit_eos = false;
@@ -1624,6 +1754,18 @@ impl<'a> Inkling2Model<'a> {
 #[cfg(test)]
 mod tests {
     use super::DraftGate;
+
+    #[test]
+    fn draft_gate_adapts_to_verify_cost() {
+        let mut g = DraftGate::default();
+        g.observe_cost(1, 20.0);
+        // Simulate 16 rounds where step 0 & 1 always accept (90%+) while step 2 & 3 reject
+        for _ in 0..16 {
+            g.feedback(4, 2, 4);
+        }
+        let chosen = g.take(4);
+        assert!((2..=3).contains(&chosen), "expected trimmed horizon 2..=3, got {chosen}");
+    }
 
     /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
     #[test]
