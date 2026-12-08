@@ -1924,7 +1924,7 @@ enum CalibrateSub {
 }
 
 fn main() {
-    no_power_throttling();
+    let _win = no_power_throttling();
     let r = start();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
@@ -1933,11 +1933,36 @@ fn main() {
     }
 }
 
+/// Enable O(1) stop-token masking in `Sampler` while a `<think>` block is open (opt-out `STRATA_THINK_GUARD=0`).
+fn arm_think_guard(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
+    if think_open
+        && !smp.limit.as_ref().is_some_and(|c| c.waiting())
+        && std::env::var("STRATA_THINK_GUARD").ok().as_deref() != Some("0")
+    {
+        let exits: Vec<u32> = ["</think>", "<tool_call>"].into_iter().filter_map(|t| tok.token_id(t)).collect();
+        smp.set_think_guard(tok.eos_ids(), exits);
+    }
+}
+
 /// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,
 /// efficiency cores and coarse timers, so decode slowed down whenever the terminal was in the background. Opt out
-/// of execution speed throttling and of the timer resolution being ignored.
+/// of execution speed throttling, timer-resolution throttling, and request a 1 ms multimedia timer period (`winmm`).
 #[cfg(windows)]
-fn no_power_throttling() {
+struct WinTimerPeriod(bool);
+
+#[cfg(windows)]
+impl Drop for WinTimerPeriod {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" { fn timeEndPeriod(uPeriod: u32) -> u32; }
+            unsafe { timeEndPeriod(1); }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn no_power_throttling() -> WinTimerPeriod {
     #[repr(C)]
     struct State { version: u32, control: u32, state: u32 }
     #[link(name = "kernel32")]
@@ -1945,6 +1970,8 @@ fn no_power_throttling() {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
         fn SetProcessInformation(p: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32;
     }
+    #[link(name = "winmm")]
+    unsafe extern "system" { fn timeBeginPeriod(uPeriod: u32) -> u32; }
     // ProcessPowerThrottling = 4; PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1 | IGNORE_TIMER_RESOLUTION 4, state 0 = off.
     // Fails harmlessly before Windows 10 1709 (execution speed) and Windows 11 (timer resolution).
     let mut s = State { version: 1, control: 1 | 4, state: 0 };
@@ -1952,6 +1979,7 @@ fn no_power_throttling() {
         s.control = 1;
         unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) };
     }
+    WinTimerPeriod(unsafe { timeBeginPeriod(1) } == 0)
 }
 #[cfg(not(windows))]
 fn no_power_throttling() {}
@@ -2282,8 +2310,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
-            let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
-            let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut engine.sampler(), logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
+            let think_open = prompt.trim_end().ends_with("<think>");
+            let think_cap = Some((think_open, engine.thinking_budget));
+            let mut smp = engine.sampler();
+            arm_think_guard(&mut smp, &tok, think_open);
+            let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
             let (pp, tg) = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
             if out.len() == cap && cap < n { eprint!("\n(stopped: the context is full at {} tokens; raise --ctx)", engine.ctx); }
             say!("\nprompt {} tok {:.2} tok/s | gen {} tok {:.2} tok/s", n_prompt, n_prompt as f64 / pp, out.len(), out.len() as f64 / tg);
@@ -2707,8 +2738,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         (ids, logits)
                     }
                 };
-                let think_cap = Some((prompt.trim_end().ends_with("<think>"), engine.thinking_budget));
+                let think_open = prompt.trim_end().ends_with("<think>");
+                let think_cap = Some((think_open, engine.thinking_budget));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
+                arm_think_guard(&mut smp, &tok, think_open);
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
@@ -4450,7 +4483,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
-            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy_guarded(next, smp)?); vec![next] }
             // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
             // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
@@ -4477,6 +4510,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 // Forced, not picked: a grammar waiting for `</think>` has to see it. The blank lines after it are
                 // not part of the answer the grammar describes (JSON starts at its "{").
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
+                smp.note_guard_tokens(&close_ids);
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
@@ -6476,6 +6510,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
+            arm_think_guard(&mut smp, tok, think_open);
             let mut think = Think::new(think_open);
             let mut blocks = AnthStream::new(think_open);  // a Messages API stream's content blocks
             let sys_ids = tok.encode(&system)?;

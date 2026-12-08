@@ -2143,6 +2143,14 @@ impl<'a> GpuModel<'a> {
         Ok(self.verify_greedy(&[token], |_| 0)?.1)
     }
 
+    /// `step_greedy` honoring `smp.think_guard` (zero extra DtoH unless argmax hits a masked stop id inside `<think>`).
+    pub fn step_greedy_guarded(&mut self, token: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
+        if !smp.think_guard_active() {
+            return self.step_greedy(token);
+        }
+        Ok(self.verify_greedy_guarded(&[token], smp)?.1)
+    }
+
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
     /// Hidden state t stays in row t of `x` (see `mtp_draft`).
     pub fn verify(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -2157,6 +2165,23 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        self.verify_greedy_impl(tokens, None, keep)
+    }
+
+    /// Greedy speculation verify that enforces `smp.think_guard` by checking accepted tokens and falling back to
+    /// reading one row of target logits only if argmax attempts a masked stop token while `<think>` is still open.
+    fn verify_greedy_guarded(&mut self, tokens: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        if !smp.think_guard_active() {
+            return self.verify_greedy(tokens, |am| (0..tokens.len() - 1).take_while(|&i| am[i] == tokens[i + 1]).count());
+        }
+        let guard = smp.think_guard.as_ref().unwrap().clone();
+        let (n, next) = self.verify_greedy_impl(tokens, Some(&guard), |am| guard.count_greedy_prefix(&tokens[1..], am).0)?;
+        smp.note_guard_tokens(&tokens[1..=n]);
+        smp.note_guard_tokens(&[next]);
+        Ok((n, next))
+    }
+
+    fn verify_greedy_impl(&mut self, tokens: &[u32], guard: Option<&crate::ops::ThinkGuard>, keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
         // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -2182,6 +2207,16 @@ impl<'a> GpuModel<'a> {
             am = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         }
         let n = keep(&am);
+        let mut pick = am[n];
+        if let Some(tg) = guard && tg.is_active() {
+            let mut gcopy = tg.clone();
+            for &tk in &tokens[1..=n] { gcopy.observe(tk); }
+            if !gcopy.allows(pick) {
+                let mut row_logits = t.gpu.get::<f32>(&t.logits, n * nvoc, nvoc)?;
+                gcopy.mask(&mut row_logits);
+                pick = crate::ops::argmax(&row_logits) as u32;
+            }
+        }
         let t3 = prof.then(std::time::Instant::now);
         self.after_forward(nt)?;
         if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
@@ -2189,7 +2224,7 @@ impl<'a> GpuModel<'a> {
             crate::say!("greedy_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
                 self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
         }
-        Ok((n, am[n]))
+        Ok((n, pick))
     }
 
     /// Enqueue the forward of `verify` (no logits copy).
@@ -3258,7 +3293,7 @@ impl<'a> GpuModel<'a> {
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let t_step = std::time::Instant::now();
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
             let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
             if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
             return Ok((vec![t], next, 0));
@@ -3377,7 +3412,7 @@ impl<'a> GpuModel<'a> {
 
         let t_ver = std::time::Instant::now();
         let (n, next) = if greedy {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy_guarded(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -3474,7 +3509,7 @@ impl<'a> GpuModel<'a> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
@@ -3531,7 +3566,7 @@ impl<'a> GpuModel<'a> {
         let start = self.pos;
         let t_ver = std::time::Instant::now();
         let (n, next) = if greedy {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy_guarded(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -3583,7 +3618,7 @@ impl<'a> GpuModel<'a> {
         let k = self.k;
         // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
         if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
             return Ok((vec![t], next, 0));
         }
         let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
@@ -3603,7 +3638,7 @@ impl<'a> GpuModel<'a> {
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
             let next = if smp.temp <= 0.0 {
-                self.step_greedy(t)?
+                self.step_greedy_guarded(t, smp)?
             } else {
                 smp.pick(&self.step(t)?)? as u32
             };
@@ -3620,7 +3655,7 @@ impl<'a> GpuModel<'a> {
         }
         let start = self.pos;
         let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy_guarded(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -3670,7 +3705,7 @@ impl<'a> GpuModel<'a> {
                 let start = self.pos;
                 let t_ver = std::time::Instant::now();
                 let (n, next) = if smp.temp <= 0.0 {
-                    self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
+                    self.verify_greedy_guarded(&toks, smp)?
                 } else {
                     let l = self.verify(&toks)?;
                     let mut n = 0;
@@ -3712,7 +3747,7 @@ impl<'a> GpuModel<'a> {
             let start = self.pos;
             let t_ver = std::time::Instant::now();
             let (n, next) = if smp.temp <= 0.0 {
-                self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
+                self.verify_greedy_guarded(&toks, smp)?
             } else {
                 let l = self.verify(&toks)?;
                 let mut n = 0;
@@ -3752,7 +3787,7 @@ impl<'a> GpuModel<'a> {
         let start = self.pos;
         let t_ver = std::time::Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy_guarded(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;
@@ -3799,7 +3834,7 @@ impl<'a> GpuModel<'a> {
         if draft.is_empty() {
             let t_step = std::time::Instant::now();
             let next = if smp.temp <= 0.0 {
-                self.step_greedy(t)?
+                self.step_greedy_guarded(t, smp)?
             } else {
                 smp.pick(&self.step(t)?)? as u32
             };
@@ -3817,7 +3852,7 @@ impl<'a> GpuModel<'a> {
         let start = self.pos;
         let t_ver = std::time::Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy_guarded(&toks, smp)?
         } else {
             let l = self.verify(&toks)?;
             let mut n = 0;

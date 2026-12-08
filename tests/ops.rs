@@ -206,3 +206,32 @@ fn no_penalties_inside_tool_calls() {
     assert!(!s.in_tool);
     assert_eq!(s.hist, vec![0, 1]);
 }
+
+#[test]
+fn think_guard_blocks_eos_until_exit_and_supports_spec_prefix() {
+    use rusting_strata::ops::ThinkGuard;
+    // Token ids: 0=word, 1=</think>, 2=<tool_call>, 3=eos
+    let mut s = Sampler::greedy();
+    s.set_think_guard(vec![3], vec![1, 2]);
+    let l = [1.0f32, 2.0, 0.5, 10.0]; // eos=3 has highest logit
+    assert_eq!(s.pick(&l).unwrap(), 1); // masked eos -> picks </think>=1, which exits guard
+    assert!(!s.think_guard_active());
+    assert_eq!(s.pick(&l).unwrap(), 3); // now eos is allowed
+
+    // Tool call also exits think guard; sampling with temp > 0 respects mask too.
+    let mut s2 = Sampler { temp: 1.0, rng: 42, ..Sampler::greedy() };
+    s2.set_think_guard(vec![3], vec![1, 2]);
+    for _ in 0..8 {
+        assert_ne!(s2.pick(&l).unwrap(), 3);
+        if !s2.think_guard_active() { break; }
+    }
+    s2.set_think_guard(vec![3], vec![1, 2]);
+    assert!(s2.accept(&l, 3).unwrap().is_some(), "speculative accept must reject masked eos");
+
+    // Verify ThinkGuard greedy prefix logic across accepted tokens and exits.
+    let g = ThinkGuard::new(vec![3], vec![1, 2]).unwrap();
+    // draft=[0, 1(</think>), 3(eos)], am=[0, 1, 3, 0] -> exits at pos 1, so eos at pos 2 is accepted!
+    assert_eq!(g.count_greedy_prefix(&[0, 1, 3], &[0, 1, 3, 0]), (3, false));
+    // draft=[0, 3(eos)], am=[0, 3, 0] -> eos while active is stopped BEFORE pos 1!
+    assert_eq!(g.count_greedy_prefix(&[0, 3], &[0, 3, 0]), (1, true));
+}

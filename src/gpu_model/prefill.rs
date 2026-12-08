@@ -230,6 +230,11 @@ impl GpuModel<'_> {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
+                // Keep long Windows WDDM prefill queues below the 2s TDR timeout without affecting Linux.
+                #[cfg(target_os = "windows")]
+                if i + 1 < nchunks {
+                    for q in self.parts() { q.gpu.sync()?; }
+                }
                 crate::term::prefilled(ch.len());
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }

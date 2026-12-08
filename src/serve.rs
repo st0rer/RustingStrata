@@ -1222,8 +1222,8 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
 /// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
-/// blocks tool messages, and `thinking: {"type": "enabled"}` / `{"type": "disabled"}` turns thinking on / off.
-/// Images and server tools are dropped.
+/// blocks tool messages, `thinking: {"type": "enabled"|"adaptive"}` / `{"type": "disabled"}` turns thinking on / off,
+/// and `output_config.effort` maps to `reasoning_effort`. Images and server tools are dropped.
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
@@ -1295,7 +1295,7 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         if !matches!(j.get(from), Json::Null) { out.push((to, j.get(from).clone())); }
     }
     match j.get("thinking").get("type").as_str() {
-        Some("enabled") => {
+        Some("enabled") | Some("adaptive") => {
             out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(true))])));
             if !matches!(j.get("thinking").get("budget_tokens"), Json::Null) {
                 out.push(("thinking_budget", j.get("thinking").get("budget_tokens").clone()));
@@ -1304,6 +1304,9 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         // Without this the server default (`--think`) applies, and a client could not turn thinking off.
         Some("disabled") => out.push(("chat_template_kwargs", obj(vec![("enable_thinking", Json::Bool(false))]))),
         _ => {}
+    }
+    if !matches!(j.get("output_config").get("effort"), Json::Null) {
+        out.push(("reasoning_effort", j.get("output_config").get("effort").clone()));
     }
     Ok(obj(out).dump().into_bytes())
 }
@@ -1401,6 +1404,17 @@ mod messages_tests {
         assert_eq!((q.think, q.reasoning_effort, q.thinking_budget), (Some(false), None, None));
         let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","reasoning":{"effort":"high"}}"#);
         assert_eq!(q.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn anthropic_adaptive_thinking_and_output_config_effort() {
+        let b = messages_body(br#"{"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}"#).unwrap();
+        let q = super::chat_request(&b).unwrap();
+        assert_eq!((q.think, q.reasoning_effort.as_deref()), (Some(true), Some("low")));
+
+        let b2 = messages_body(br#"{"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"xhigh"}}"#).unwrap();
+        let q2 = super::chat_request(&b2).unwrap();
+        assert_eq!((q2.think, q2.reasoning_effort.as_deref()), (None, Some("xhigh")));
     }
 }
 

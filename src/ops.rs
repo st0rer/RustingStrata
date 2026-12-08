@@ -151,6 +151,57 @@ pub fn argmax(x: &[f32]) -> usize {
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
 
+/// O(1) guard blocking end-of-turn / stop tokens while a `<think>` block is open,
+/// deactivating once `</think>` or `<tool_call>` is generated.
+#[derive(Clone, Debug)]
+pub struct ThinkGuard {
+    stop_ids: Vec<u32>,
+    exit_ids: Vec<u32>,
+    active: bool,
+}
+
+impl ThinkGuard {
+    pub fn new(mut stop_ids: Vec<u32>, exit_ids: Vec<u32>) -> Option<Self> {
+        stop_ids.retain(|id| !exit_ids.contains(id));
+        if stop_ids.is_empty() || exit_ids.is_empty() { return None; }
+        Some(ThinkGuard { stop_ids, exit_ids, active: true })
+    }
+
+    pub fn is_active(&self) -> bool { self.active }
+
+    pub fn allows(&self, t: u32) -> bool { !self.active || !self.stop_ids.contains(&t) }
+
+    pub fn mask(&self, logits: &mut [f32]) {
+        if !self.active { return; }
+        for &id in &self.stop_ids {
+            if let Some(x) = logits.get_mut(id as usize) { *x = f32::NEG_INFINITY; }
+        }
+    }
+
+    pub fn observe(&mut self, t: u32) {
+        if self.active && self.exit_ids.contains(&t) { self.active = false; }
+    }
+
+    /// Count accepted greedy drafts from `draft` against `am` without accepting a stop token inside `<think>`.
+    /// Returns `(accepted_count, still_active_after_accepted)`.
+    pub fn count_greedy_prefix(&self, draft: &[u32], am: &[u32]) -> (usize, bool) {
+        let mut act = self.active;
+        let m = draft.len();
+        for i in 0..m {
+            if act && self.stop_ids.contains(&am[i]) {
+                return (i, true);
+            }
+            if am[i] != draft[i] {
+                return (i, act);
+            }
+            if act && self.exit_ids.contains(&am[i]) {
+                act = false;
+            }
+        }
+        (m, act)
+    }
+}
+
 /// Token choice after the logits: greedy when `temp` is 0, else softmax(logits / temp) cut to the `top_k` most likely
 /// tokens (0 = no cut), then to the smallest set whose probability reaches `top_p`, then to the tokens whose
 /// probability before the temperature is at least `min_p` times the best one's (llama.cpp's order and min-p).
@@ -189,6 +240,8 @@ pub struct Sampler {
     pub in_tool: bool,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
+    /// Lightweight O(1) guard preventing premature EOS inside an open `<think>` block without slowing speculation.
+    pub think_guard: Option<ThinkGuard>,
 }
 
 /// DRY looks back this many reply tokens, and matches at most this long.
@@ -199,7 +252,27 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None }
+            hist: Vec::new(), in_tool: false, limit: None, think_guard: None }
+    }
+
+    pub fn set_think_guard(&mut self, stop_ids: Vec<u32>, exit_ids: Vec<u32>) {
+        self.think_guard = ThinkGuard::new(stop_ids, exit_ids);
+    }
+
+    pub fn think_guard_active(&self) -> bool {
+        self.think_guard.as_ref().is_some_and(ThinkGuard::is_active)
+    }
+
+    pub fn note_guard_tokens(&mut self, toks: &[u32]) {
+        if let Some(g) = &mut self.think_guard {
+            for &t in toks { g.observe(t); }
+        }
+    }
+
+    fn apply_guard(&self, logits: &[f32], out: &mut Option<Vec<f32>>) {
+        if let Some(g) = &self.think_guard && g.is_active() {
+            g.mask(out.get_or_insert_with(|| logits.to_vec()));
+        }
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
@@ -225,9 +298,10 @@ impl Sampler {
         Some(l)
     }
 
-    /// `penalized`, then the bias and grammar of `limit`.
+    /// `penalized`, then the bias, grammar of `limit`, and active `think_guard`.
     fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
         let mut l = self.penalized(logits);
+        self.apply_guard(logits, &mut l);
         if let Some(c) = &self.limit { c.apply(l.get_or_insert_with(|| logits.to_vec()), self.temp <= 0.0); }
         l
     }
@@ -255,6 +329,7 @@ impl Sampler {
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
     pub fn note(&mut self, t: usize) {
+        if let Some(g) = &mut self.think_guard { g.observe(t as u32); }
         if let Some(c) = &mut self.limit { c.accept(t as u32); }
         if let Some((open, close)) = self.tool_tags {
             if t == open { self.in_tool = true; return; }
@@ -275,6 +350,7 @@ impl Sampler {
             // As llama.cpp: draw without the grammar, and mask the whole vocabulary and draw again only when the
             // grammar refuses that token. The mask walks every token, so doing it each step costs ~100 ms (#162).
             let mut l = self.penalized(logits).unwrap_or_else(|| logits.to_vec());
+            if let Some(g) = &self.think_guard { g.mask(&mut l); }
             c.add_bias(&mut l);
             let mut i = self.draw(&self.cands(&l));
             if !matches!(i, Ok(t) if c.allows(t as u32)) {
@@ -284,7 +360,8 @@ impl Sampler {
             self.limit = Some(c);
             i?
         } else {
-            let pen = self.penalized(logits);
+            let mut pen = self.penalized(logits);
+            self.apply_guard(logits, &mut pen);
             let c = self.cands(pen.as_deref().unwrap_or(logits));
             self.draw(&c)?
         };
@@ -343,12 +420,16 @@ impl Sampler {
         // 248K vocabulary, with the logits that are below e^-21 of the best skipped before the divide.
         let ch = logits.chunks_exact(16);
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
-        let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
+        let mut m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
+        if !m.is_finite() {
+            m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+            if !m.is_finite() { return vec![]; }
+        }
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
         let inv_temp = 1.0 / self.temp;
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
+        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo && x.1.is_finite())
             .map(|(i, &l)| (i, ((l - m) * inv_temp).exp())).collect();
         if self.top_k > 0 && c.len() > self.top_k {
             c.select_nth_unstable_by(self.top_k, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
