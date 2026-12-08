@@ -6,7 +6,7 @@
 | :--- | :--- | :--- |
 | **CPU** | Intel Xeon E5-2696 v3 (Haswell-EP, 18 cores / 36 threads, AVX2 + FMA3 + F16C, no AVX-512, 45 MB L3, all-core Turbo Boost unlock) | Build directly on this host (`.cargo/config.toml` sets `rustflags = ["-C", "target-cpu=native"]`) for AVX2+FMA+F16C. Never use >18 worker threads or HT siblings. Reserve physical Core 0 for the CUDA/mailbox driver thread (`--pin`). |
 | **RAM** | 128 GB = 4×32 GB Samsung `M386B4G70DM0-CMA3Q` (DDR3L-1866 PC3L-14900L **4Rx4** Load-Reduced / ECC, 4-channel, ~50 GB/s total read bandwidth, high quad-rank switching latency) | Prune redundant `t >= 1` CPU-missed singleton experts via `MOE_BMASS` (`--tail-skip` / `STRATA_MOE_BMASS=1`), keep 64-row MoE chunking for medium experts (`ff <= 1024`), and use software `_mm_prefetch` lookahead (`cpu_moe.rs`) across expert weight rows. |
-| **GPU** | NVIDIA CMP 50HX (Turing `TU102`, `sm_75`, 20 GB VRAM, PCIe Gen2/3 mining link, WDDM/TCC) | Keep VRAM free for active MoE cache slots (`--kv q8`, `--chunk 1024` for `qwen4exp` Hyper-Connections). Avoid pushing host-pinned weight DMA over the narrow CMP 50HX PCIe link when CPU experts are already fast (`--host-share 0`). |
+| **GPU** | NVIDIA CMP 50HX (Turing `TU102`, `sm_75`, 20 GB VRAM, **unlocked compute / Tensor Cores (`m16n8k8` FP16 + `m8n8k16` INT8) & unlocked PCIe Gen2 x16** (~6–7 GB/s DMA)) | Keep VRAM for active MoE cache slots (`--kv q8` or `--kv q4` with Marlin `f16x2` KV dequant, `--chunk 1024..2048`). Unlocked `m8n8k16` INT8 TC (`turing_i8`) + PCIe Gen2 x16 allow async prefill expert staging (`stage_early` + `adjust_cpu_frac`) to feed GPU efficiently; for 1-token **decode**, CPU 4-ch DDR3-1866 (~50 GB/s) remains ~7–8× wider than PCIe Gen2 x16 (~6–7 GB/s), so keep `--host-share 0` and let Xeon handle decode misses. |
 
 ## Implemented Engine Optimizations for This Rig
 
@@ -80,10 +80,12 @@ cargo build --release --features cuda
      cat /sys/kernel/mm/transparent_hugepage/enabled  # want [always] or [madvise]
      ```
 
-3. **CMP 50HX PCIe & P-State Quirks (`nvidia-pstated` / `cmp50hx-unlock` / `nvidia-open`)**:
-   - Check actual negotiated PCIe link (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta`): many CMP 50HX cards boot stuck in PCIe Gen 1.1 or limited lanes unless patched/retrained (e.g. `cmp50hx-unlock` PCIe Gen2/ReBar service + open physical `x16` slot).
-   - Enable persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) or an idle P-state governor (`nvidia-pstated` for unlocked CMP cards) so `TU102` doesn't get stuck in P8 throttling between prompts.
-   - Test `STRATA_MOE_PREFETCH=1` vs unset to check if `TU102`'s 5.5 MB L2 benefits on your exact quant.
+3. **Unlocked CMP 50HX (`cmp50 unlock` + PCIe Gen2 x16 + `turing_i8`)**:
+   - Confirm active link & unlocked clocks/power (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta` -> `Speed 5GT/s (Gen2), Width x16`). Enable persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) or `nvidia-pstated` so `TU102` holds boost clocks cleanly.
+   - With `cmp50 unlock` (active Tensor Cores `m16n8k8` FP16 + `m8n8k16` INT8 fixed in `cuda/mod.rs`) and PCIe Gen2 x16 (~6–7 GB/s DMA), **prefill** (`--chunk 1024..2048`) benefits from async expert staging over PCIe alongside CPU threads (`adjust_cpu_frac`), especially with `STRATA_MLOCK_EXPERTS=1` pinned pages.
+   - **KV cache choice (`--kv q4` vs `--kv q8`)**: with the Marlin `f16x2` Q4 KV dequantizer (`kernels.cu` `ldkv<2>`), `--kv q4` avoids Turing's 1/4-rate `I2F` penalty and frees extra GBs inside the 20 GB VRAM pool for hot Qwen 4 / Qwen Flash Next experts on long contexts (`--ctx 32768..65536`).
+   - **Decode split policy**: even on unlocked PCIe Gen2 x16 (~6–7 GB/s), 17 cores on 4-channel DDR3L-1866 (~50 GB/s) still outperform PCIe zero-copy per-token `gemv`, so keep `--host-share 0` for decode while letting `stage_early` + `turing_i8` accelerate prompt prefill.
+   - Test `STRATA_MOE_PREFETCH=1` and `STRATA_GEMV_LOADW=1` against baseline on live prompts to pick the fastest option for your specific GGUF quant.
 
 4. **Xeon E5-2696 v3 BIOS & Topology (`CoD`, Snoop Mode, Turbo Unlock)**:
    - **Disable Cluster-on-Die (CoD)** in BIOS so all 18 cores + 45 MB L3 + 4×DDR3-1866 channels stay a single UMA node (unless explicitly splitting multi-node workloads).
