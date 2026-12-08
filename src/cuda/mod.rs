@@ -173,8 +173,8 @@ pub struct Gpu {
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
     am: CudaSlice<[i32; 2]>,
-    /// Recorded graphs by `Backend::graph` key.
-    graphs: std::sync::Mutex<HashMap<u64, Graph>>,
+    /// Recorded graphs by `Backend::graph` key, with LRU access counter.
+    graphs: std::sync::Mutex<(HashMap<u64, (Graph, u64)>, u64)>,
     /// Pinned staging for large `htod`, used as a ring: the copy returns before its DMA, so the host fills the next
     /// one while the GPU works (expert streaming in prefill). Head offset and the regions queued copies still read.
     ring: std::sync::Mutex<(PinnedHostSlice<u8>, usize, VecDeque<(usize, usize, CudaEvent)>)>,
@@ -315,8 +315,19 @@ struct Tune {
     gemv_loadw: usize,
 }
 
-/// Graphs kept by `Gpu::graph`.
-const GRAPHS_MAX: usize = 32;
+/// Default graphs kept by `Gpu::graph` before LRU eviction (`STRATA_GRAPHS_MAX` overrides).
+const GRAPHS_MAX: usize = 64;
+
+fn graphs_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("STRATA_GRAPHS_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(GRAPHS_MAX)
+            .clamp(1, 256)
+    })
+}
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
@@ -1595,13 +1606,29 @@ impl Backend for Gpu {
         Ok(self.stream.join(&self.side)?)
     }
 
-    /// CUDA graph captured from the stream. `STRATA_NO_GRAPH` runs `f` every time instead.
+    /// CUDA graph captured from the stream (`STRATA_GRAPHS_MAX` cap with LRU eviction). `STRATA_NO_GRAPH` skips capture.
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        if let Some(g) = self.graphs.lock().unwrap().get(&key) { return Ok(g.0.launch()?); }
-        // Each graph holds device memory, and `step_rows` keys one per combination of slots: past the cap a forward
-        // runs uncaptured (16 slots otherwise ran the device out of memory).
-        // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
-        if *SYNC_EACH || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
+        {
+            let mut gs = self.graphs.lock().unwrap();
+            let tick = gs.1.wrapping_add(1);
+            gs.1 = tick;
+            if let Some((g, last)) = gs.0.get_mut(&key) {
+                *last = tick;
+                return Ok(g.0.launch()?);
+            }
+        }
+        let cap = graphs_cap();
+        if *SYNC_EACH || std::env::var_os("STRATA_NO_GRAPH").is_some() { return f(); }
+        {
+            let gs = self.graphs.lock().unwrap();
+            if gs.0.len() >= cap {
+                if let Some((&lru_key, _)) = gs.0.iter().min_by_key(|(_, (_, t))| *t) {
+                    drop(gs);
+                    self.sync()?;
+                    self.graphs.lock().unwrap().0.remove(&lru_key);
+                }
+            }
+        }
         self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
         let r = f();
         let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
@@ -1614,16 +1641,19 @@ impl Backend for Gpu {
             for (base, n_rot) in want { self.rope_fr(base, n_rot)?; }
             return Ok(());
         }
-        self.graphs.lock().unwrap().insert(key, Graph(g));
+        let mut gs = self.graphs.lock().unwrap();
+        let tick = gs.1.wrapping_add(1);
+        gs.1 = tick;
+        gs.0.insert(key, (Graph(g), tick));
         Ok(())
     }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
-        self.graphs.lock().unwrap().remove(&key);
+        self.graphs.lock().unwrap().0.remove(&key);
         Ok(())
     }
     fn graph_clear(&self) -> anyhow::Result<()> {
         self.sync()?;
-        self.graphs.lock().unwrap().clear();
+        self.graphs.lock().unwrap().0.clear();
         Ok(())
     }
 

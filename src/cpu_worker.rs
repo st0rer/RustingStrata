@@ -129,6 +129,7 @@ pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
 
 /// Token `t`'s CPU picks that run, as (expert, weight), and whether it had any CPU pick at all. A token whose CPU
 /// picks were all dropped still needs its result written, as zeros: the combine adds it whenever a slot missed.
+#[cfg(test)]
 fn cpu_picks(v: &[u32], kt: usize, k: usize, t: usize, keep: &[bool]) -> (Vec<(usize, f32)>, bool) {
     let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
     let sel = (t * k..(t + 1) * k).filter(|&j| cpu(j) && keep[j]).map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
@@ -208,6 +209,11 @@ impl CpuWorker {
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
+            let mut verify_scratch = crate::cpu_moe::VerifyExpertScratch::new();
+            let mut verify_hs: Vec<f32> = Vec::new();
+            let mut verify_sels: Vec<Vec<(usize, f32)>> = Vec::new();
+            let mut verify_rows: Vec<usize> = Vec::new();
+            let mut verify_ys: Vec<f32> = Vec::new();
             let mut route_words = Vec::new();
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
@@ -254,21 +260,42 @@ impl CpuWorker {
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
-                        // A verify batch: one pass over each missed expert's weights for all of its tokens.
-                        let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
-                        for t in 0..nt {
-                            let (sel, any) = cpu_picks(v, kt, k, t, &keep);
-                            if sel.is_empty() { if any { zero(t) } continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
-                            sels.push(sel);
-                            rows.push(t);
+                        // A verify batch: one pass over each missed expert's weights using reusable scratch buffers.
+                        verify_hs.clear();
+                        verify_rows.clear();
+                        for (t, s) in verify_sels.iter_mut().enumerate() {
+                            if t >= nt { break; }
+                            s.clear();
                         }
-                        if !hs.is_empty() {
-                            let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
-                            for (y, &t) in ys.iter().zip(&rows) {
-                                unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                        if verify_sels.len() < nt { verify_sels.resize_with(nt, Vec::new); }
+                        let mut active = 0usize;
+                        for t in 0..nt {
+                            let sel_dst = &mut verify_sels[active];
+                            sel_dst.clear();
+                            let mut any = false;
+                            for j in t * k..(t + 1) * k {
+                                if v[2 * kt + j] as i32 == -1 {
+                                    any = true;
+                                    if keep[j] { sel_dst.push((v[j] as usize, f32::from_bits(v[kt + j]))); }
+                                }
+                            }
+                            if sel_dst.is_empty() {
+                                if any { zero(t) }
+                                continue;
+                            }
+                            unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
+                            let start = active * n;
+                            verify_hs.resize(start + n, 0.0);
+                            for (h, &word) in verify_hs[start..start + n].iter_mut().zip(&hidden_words) {
+                                *h = f32::from_bits(word);
+                            }
+                            verify_rows.push(t);
+                            active += 1;
+                        }
+                        if active > 0 {
+                            verify_scratch.experts_multi_flat(m, il, &verify_hs[..active * n], active, &verify_sels[..active], &mut verify_ys);
+                            for (i, &t) in verify_rows.iter().enumerate() {
+                                unsafe { std::ptr::copy_nonoverlapping(verify_ys[i * n..].as_ptr(), at(lay.y + t * n) as *mut f32, n) };
                             }
                         }
                     } else {
@@ -333,9 +360,15 @@ impl CpuWorker {
     /// combine can run again.
     pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
         let at = |o: usize| unsafe { (self.host as *mut u32).add(il * self.layout.stride + o) };
+        let mut spins = 0u32;
         while unsafe { at(DONE).read_volatile() } != self.seq {
             anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
-            std::thread::sleep(Duration::from_micros(50));
+            if spins < 256 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(50));
+            }
         }
         unsafe { at(VERDICT).write_volatile(0) };
         fence(Ordering::SeqCst);

@@ -1580,15 +1580,23 @@ impl Device {
             let n_n = n_in.max(n_w);
             let xq_stride = ((n + n.div_ceil(32) * 4).div_ceil(16) * 4) * nt;
             let norm_xq = |j: usize| p.nrm_xq + f(j.min(n_n - 1) * xq_stride);
-            for j in 0..n_n {
+            let norm_j = |j: usize| -> Result<()> {
                 let xj = ins + f(j.min(n_in - 1) * nt * n);
                 let wj = l.norms.addr() + f(j.min(n_w - 1) * n);
                 let oj = p.nrm + f(j * nt * n);
                 if small {
-                    be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)?;
+                    be.rms_norm_q(xj, n, wj, oj, n, n, nt, c.eps, norm_xq(j), 0)
                 } else {
-                    be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)?;
+                    be.rms_norm(xj, n, wj, oj, n, n, nt, c.eps)
                 }
+            };
+            if n_n > 1 {
+                be.batch(&mut || {
+                    for j in 0..n_n { norm_j(j)?; }
+                    Ok(())
+                })?;
+            } else {
+                norm_j(0)?;
             }
             let inp = |j: usize| p.nrm + f(j.min(n_n - 1) * nt * n);
             if small {
