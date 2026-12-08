@@ -1524,3 +1524,95 @@ fn parses_vram_reserve() {
         assert!(req(bad).is_err(), "{}", String::from_utf8_lossy(bad));
     }
 }
+
+/// Cloud-aggregator model catalog (`/v1/models`, `/v1/models/{id}`, `/models`), `--models-preset` per-model options,
+/// and `/models/load` stem/alias resolution work consistently without exposing admin-only models to customer keys.
+#[test]
+fn router_models_metadata_presets_and_single_model_lookup() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-router-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+
+    // Two dummy GGUFs with real headers (invalid tensor body so loading fails loudly if triggered, while header probing works).
+    let write_hdr = |path: &std::path::Path, arch: &str, ctx_train: u32, ft: u32| {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(3u64.to_le_bytes());
+        let push_s = |out: &mut Vec<u8>, s: &str| { out.extend((s.len() as u64).to_le_bytes()); out.extend(s.as_bytes()); };
+        push_s(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); push_s(&mut b, arch);
+        push_s(&mut b, &format!("{arch}.context_length")); b.extend(4u32.to_le_bytes()); b.extend(ctx_train.to_le_bytes());
+        push_s(&mut b, "general.file_type"); b.extend(4u32.to_le_bytes()); b.extend(ft.to_le_bytes());
+        std::fs::write(path, b).unwrap();
+    };
+    write_hdr(&dir.join("Qwen-Next.gguf"), "qwen4exp", 262144, 23); // IQ3_XXS
+    write_hdr(&dir.join("Qwen4-35B.gguf"), "qwen35moe", 131072, 17); // Q5_K_M
+
+    let preset_path = dir.join("models.ini");
+    std::fs::write(&preset_path, "[Qwen4-35B]\nalias = \"qwen4-hermes\"\nctx = 98304\nmax_tokens = 12288\n").unwrap();
+
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--ctx", "65536", "--api-key", "root-0123456789abcdef", "--api-keys"])
+        .arg(dir.join("keys.txt"))
+        .arg("--models-dir").arg(&dir)
+        .arg("--models-preset").arg(&preset_path)
+        .stderr(std::process::Stdio::null())
+        .spawn().unwrap();
+
+    let send = |raw: String| -> (String, String) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        c.write_all(raw.as_bytes()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    };
+    let req = |method: &str, path: &str, key: &str, body: &str| {
+        let ct = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+        send(format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\n{ct}Content-Length: {}\r\n\r\n{body}", body.len()))
+    };
+
+    // Wait for listener ready.
+    let (s, b) = req("GET", "/v1/models", "root-0123456789abcdef", "");
+    assert!(s.contains("200"), "{s} {b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let data = v["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2, "{b}");
+    let qn = data.iter().find(|m| m["id"] == "Qwen-Next").expect("Qwen-Next missing");
+    let q4 = data.iter().find(|m| m["id"] == "qwen4-hermes").expect("qwen4-hermes alias missing");
+    assert_eq!(qn["context_length"], 65536);
+    assert_eq!(qn["architecture"]["family"], "qwen4exp");
+    assert_eq!(qn["architecture"]["quantization"], "IQ3_XXS");
+    assert_eq!(qn["status"]["value"], "unloaded");
+    assert_eq!(q4["context_length"], 98304);
+    assert_eq!(q4["max_output_tokens"], 12288);
+    assert_eq!(q4["architecture"]["family"], "qwen35moe");
+    assert_eq!(q4["architecture"]["quantization"], "Q5_K_M");
+
+    // `/models` and `/v1/models/{id}` resolve cleanly; unknown returns 404 model_not_found.
+    let (s_m, _) = req("GET", "/models", "root-0123456789abcdef", "");
+    assert!(s_m.contains("200"));
+    let (s_one, b_one) = req("GET", "/v1/models/qwen4-hermes", "root-0123456789abcdef", "");
+    assert!(s_one.contains("200"), "{s_one} {b_one}");
+    let one: serde_json::Value = serde_json::from_str(&b_one).unwrap();
+    assert_eq!(one["context_length"], 98304);
+    let (s_miss, b_miss) = req("GET", "/v1/models/does-not-exist", "root-0123456789abcdef", "");
+    assert!(s_miss.contains("404") && b_miss.contains("model_not_found"), "{s_miss} {b_miss}");
+
+    // Customer keys do not see unloaded models on single-model retrieve or load routes.
+    assert!(req("GET", "/v1/models/qwen4-hermes", "acme-0123456789abcdef", "").0.contains("404"));
+    assert!(req("POST", "/models/load", "acme-0123456789abcdef", r#"{"model":"qwen4-hermes"}"#).0.contains("403"));
+
+    // `/models/load` resolves by alias (`qwen4-hermes`), applies preset `ctx = 98304`, and attempts to load that file
+    // (these tiny test GGUFs have 0 tensors so load returns 500 rather than 404 Not Found).
+    let (s_load, b_load) = req("POST", "/models/load", "root-0123456789abcdef", r#"{"model":"qwen4-hermes"}"#);
+    assert!(!s_load.contains("404"), "model resolution failed on /models/load: {s_load} {b_load}");
+
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

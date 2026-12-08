@@ -789,12 +789,19 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     // A grammar is for the answer: thinking is off unless the request turns it on, and then the grammar holds from
     // `</think>` on (`Constraint::after_think`).
-    let think = v["chat_template_kwargs"]["enable_thinking"].as_bool().or(grammar.as_ref().map(|_| false));
+    // OpenRouter clients may also send `"reasoning": {"enabled": bool, "effort": str, "max_tokens": int}`.
+    let reasoning_obj = v.get("reasoning");
+    let reasoning_enabled = reasoning_obj.and_then(|r| r.get("enabled")).and_then(Value::as_bool);
+    let think = v["chat_template_kwargs"]["enable_thinking"].as_bool()
+        .or(reasoning_enabled)
+        .or(grammar.as_ref().map(|_| false));
     let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
     let raw_effort = if !v["reasoning_effort"].is_null() {
         &v["reasoning_effort"]
-    } else {
+    } else if !v["chat_template_kwargs"]["reasoning_effort"].is_null() {
         &v["chat_template_kwargs"]["reasoning_effort"]
+    } else {
+        &v["reasoning"]["effort"]
     };
     let reasoning_effort = match raw_effort {
         Value::Null => None,
@@ -811,7 +818,10 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     let thinking_budget = match int("thinking_budget", 0)? {
         Some(n) => Some(n as usize),
         None => match &v["chat_template_kwargs"]["thinking_budget"] {
-            Value::Null => None,
+            Value::Null => match &v["reasoning"]["max_tokens"] {
+                Value::Null => None,
+                x => Some(x.as_u64().context("reasoning.max_tokens must be an integer >= 0")? as usize),
+            },
             x => Some(x.as_u64().context("chat_template_kwargs.thinking_budget must be an integer >= 0")? as usize),
         },
     };
@@ -1378,6 +1388,19 @@ mod messages_tests {
         assert_eq!(mapped(r#","thinking":{"type":"enabled","budget_tokens":512}"#), (serde_json::json!(true), serde_json::json!(512)));
         assert_eq!(mapped(r#","thinking":{"type":"disabled"}"#), (serde_json::json!(false), serde_json::Value::Null));
         assert_eq!(mapped(""), (serde_json::Value::Null, serde_json::Value::Null));  // the server default
+    }
+
+    /// OpenRouter-style `reasoning: {"effort", "enabled", "max_tokens"}` fills thinking settings when top-level
+    /// OpenAI / `chat_template_kwargs` fields are absent.
+    #[test]
+    fn openrouter_reasoning_object_maps_to_effort_and_budget() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning":{"enabled":true,"effort":"high","max_tokens":1024}}"#);
+        assert_eq!((q.think, q.reasoning_effort.as_deref(), q.thinking_budget), (Some(true), Some("high"), Some(1024)));
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning":{"enabled":false}}"#);
+        assert_eq!((q.think, q.reasoning_effort, q.thinking_budget), (Some(false), None, None));
+        let q = req(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","reasoning":{"effort":"high"}}"#);
+        assert_eq!(q.reasoning_effort.as_deref(), Some("low"));
     }
 }
 

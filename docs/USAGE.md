@@ -339,7 +339,8 @@ GTX 1660 SUPER (6 ГБ) с зафиксированной частотой 1300 
 | `--max-tokens N` | сколько остаётся в контексте | Максимальное число токенов ответа, которое может запросить клиент, и значение по умолчанию. |
 | `--max-body MIB` | 8 | Максимальный размер тела HTTP-запроса в МиБ (сохранённые чаты и файлы песочницы допускают минимум 256 / 48 МиБ). |
 | `--auto-unload SECONDS` | никогда | Выгружает модель после указанного времени простоя без чат-запросов. |
-| `--alias NAME` | имя файла | Имя модели в `/v1/models` и в ответах. |
+| `--alias NAME` | имя файла | Имя стартовой `--model` в `/v1/models` и в ответах. |
+| `--models-preset FILE` | нет | INI/TOML-файл с настройками по каждой модели (`[model-id]`: `model`, `alias`, `ctx`, `kv`, `max_tokens`, `reasoning_effort`, `mmproj`, `ple` и др.), применяемыми при переключении и отдаваемыми в `/v1/models`. |
 | `--no-webui` | выкл | Обслуживает только API. `/` отвечает `404`. |
 | `--cors-origin LIST` | нет | Источники (origins), со страниц которых браузер может обращаться к серверу, или `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Разрешает обращение по локальному имени в сети, например `ai-server.lan`, при привязке к `0.0.0.0`. |
@@ -402,14 +403,15 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | Маршрут | Назначение |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, потоковый или обычный. |
-| `GET /v1/models` | Сначала загруженная модель, затем все остальные модели, доступные на странице чата. |
+| `GET /v1/models`, `GET /models` | Сначала загруженная/активная модель, затем все остальные модели. Для каждой модели отдаются `context_length`, `max_model_len`, `max_input_tokens`, `max_output_tokens`, `architecture`, `top_provider`, `pricing`, `supported_parameters`, `capabilities`, `status` и `meta` (из кэша заголовков GGUF и `--models-preset`). |
+| `GET /v1/models/{id}`, `GET /models/{id}` | Метаданные одной модели по её `id`, `alias` или имени файла (`404 model_not_found`, если не найдена или скрыта клиентским ключом). |
 | `POST /v1/messages` | Anthropic Messages API: текст, блоки `tool_use` и `tool_result`, ключ в `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Подсчёт токенов запроса Messages. |
 | `GET /props` | Как в llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
 | `POST /tokenize`, `POST /detokenize` | Как в llama-server. |
 | `POST /slots/0?action=save` | Также `restore` и `erase`. См. [Сохранение и восстановление слотов](#сохранение-и-восстановление-слотов). |
 | `POST /v1/vram` | См. [Временное освобождение VRAM](#временное-освобождение-vram). |
-| `POST /api/load` | См. [Страница чата](#страница-чата). |
+| `POST /api/load`, `POST /models/load`, `POST /v1/models/load` | Явная загрузка или переключение модели (`{"model": "name"}` или `"path"`). См. [Страница чата](#страница-чата). |
 | `POST /api/unload` | Выгружает модель, как `--auto-unload`. Также доступен `/models/unload` (как в llama-server). См. ниже. |
 | `GET /health` | См. [HOSTING.md](HOSTING.md). |
 
@@ -435,6 +437,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 | `tools`, `tool_choice` | Как в OpenAI API. `tool_choice: "required"` не гарантирует вызов инструмента. |
 | `chat_template_kwargs.enable_thinking` | Включение/выключение рассуждений. Для Anthropic: `thinking: {"type": "enabled"}` или `{"type": "disabled"}`. |
 | `reasoning_effort` | `"none"` отключает рассуждения на любой модели. Имеет приоритет над `enable_thinking`. |
+| `reasoning` | Объект OpenRouter: `{"enabled": bool, "effort": str, "max_tokens": N}` (используется при отсутствии верхнеуровневых полей). |
 | `thinking_budget`, `chat_template_kwargs.thinking_budget` | Переопределяет `--thinking-budget`. Для Anthropic: `thinking.budget_tokens`. |
 | `chat_template_kwargs.preserve_thinking` | Переопределяет `--preserve-thinking`. |
 

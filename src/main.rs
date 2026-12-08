@@ -408,6 +408,12 @@ struct Hosting {
     /// `--kv`. Without it the endpoints answer 501.
     #[arg(long, value_name = "DIR")]
     slot_save_path: Option<PathBuf>,
+    /// INI/TOML file with per-model overrides (`[model-id]` sections with `model`, `alias`, `ctx`, `kv`,
+    /// `vram_margin`, `chunk`, `mtp`, `threads`, `parallel`, `device`, `mmproj`, `ple`, `reasoning_effort`,
+    /// `thinking_budget`, `max_tokens`, `tail_skip`, `cache_ram`, `think`, `preserve_thinking`), applied when
+    /// switching models and reported in `/v1/models`.
+    #[arg(long, value_name = "FILE")]
+    models_preset: Option<PathBuf>,
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
@@ -2736,6 +2742,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
+            let presets = match &host.models_preset {
+                Some(f) => ModelPresets::load(f).with_context(|| format!("in {}", f.display()))?,
+                None => ModelPresets::default(),
+            };
+            rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
+            let base_ctx_explicit = rusting_strata::CTX.load(Relaxed) != 0;
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
@@ -2782,7 +2794,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
             let (dir, extra) = (models_dir.unwrap_or_else(models_dir_default), std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default());
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone()));
+            for p in presets.extra_paths() {
+                gguf_file(&p)?;
+                let mut ex = extra.lock().unwrap();
+                if !ex.iter().any(|q| same_path(q, &p)) { ex.push(p); }
+            }
+            let meta_cache = std::sync::Arc::new(std::sync::Mutex::new(ModelMetaCache::default()));
+            let presets = std::sync::Arc::new(presets);
+            let base_engine = engine.clone();
+            let sticky_opts = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), presets.clone(), meta_cache.clone(), base_engine.clone(), host.alias.clone(), base_ctx_explicit, host.max_tokens, sticky_opts.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -2964,27 +2985,40 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Ok(_) if who.is_none() =>
                             return reply(json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}), "401 Unauthorized"),
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
-                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        // Supports OpenAI `/v1/models`, `/v1/models/{id}`, llama-server `/models`, `/models/{id}` with
+                        // OpenRouter + vLLM + Anthropic + llama-server metadata derived from cached GGUF headers and presets.
+                        Ok(r) if r.method == "GET" && matches!(r.path.split('?').next(), Some("/v1/models" | "/models"))
+                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, file, n_ctx, n_ctx_train, efforts) = {
-                                let state = st.lock().unwrap();
-                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone())
-                            };
-                            let mut data: Vec<_> = m.iter().map(|id| json!({
-                                "id": id, "object": "model", "created": created, "owned_by": "strata",
-                                "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
-                            })).collect();
-                            // An admin key also sees the other models the server offers, by file name: a chat request
-                            // that names one loads it (`Serving::other`). Customer keys may not load models.
-                            // ponytail: the folders are read for every list; cache the names if a client polls hard.
-                            if who.as_ref().is_some_and(|w| w.admin) {
-                                let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
-                                for (_, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap()) {
-                                    let id = stem(&p);
-                                    if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
-                                }
+                            let state = st.lock().unwrap().clone();
+                            let admin = who.as_ref().is_some_and(|w| w.admin);
+                            let sticky = offer.9.lock().unwrap().clone();
+                            let data = model_list_json(
+                                &state, created, admin, &offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(),
+                                &offer.3, &offer.4, &offer.5, offer.6.as_deref(), offer.7, offer.8, &sticky,
+                            );
+                            let first_id = data.first().and_then(|v| v["id"].as_str()).map(str::to_string);
+                            let last_id = data.last().and_then(|v| v["id"].as_str()).map(str::to_string);
+                            return reply(json!({"object": "list", "data": data, "has_more": false, "first_id": first_id, "last_id": last_id}), "200 OK");
+                        }
+                        Ok(r) if r.method == "GET"
+                            && r.path.split('?').next().is_some_and(|p| p.starts_with("/v1/models/") || p.starts_with("/models/"))
+                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                            let route = r.path.split('?').next().unwrap_or_default();
+                            let raw_id = route.strip_prefix("/v1/models/").or_else(|| route.strip_prefix("/models/")).unwrap_or_default();
+                            let want = percent_decode(raw_id);
+                            let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                            let state = st.lock().unwrap().clone();
+                            let admin = who.as_ref().is_some_and(|w| w.admin);
+                            let sticky = offer.9.lock().unwrap().clone();
+                            let data = model_list_json(
+                                &state, created, admin, &offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(),
+                                &offer.3, &offer.4, &offer.5, offer.6.as_deref(), offer.7, offer.8, &sticky,
+                            );
+                            if let Some(found) = find_model_json(&data, &want) {
+                                return reply(found, "200 OK");
                             }
-                            return reply(json!({"object": "list", "data": data}), "200 OK");
+                            return reply(json!({"error": {"message": format!("model '{want}' not found"), "type": "invalid_request_error", "code": "model_not_found"}}), "404 Not Found");
                         }
                         // llama-server's server properties: clients with a llama.cpp provider (maki, issue #131) read
                         // the context length here.
@@ -3013,21 +3047,39 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         },
                         _ => None,
                     };
-                    // A streamed chat for a model that answers one request at a time gets its head while it waits.
+                    // A streamed chat that may wait in the queue (own-arch single-request model, unloaded/loading state,
+                    // or a model switch that takes >10s) gets its SSE head + keepalives while it waits.
                     let mut q = q;
-                    if let Ok(r) = &mut q && st.lock().unwrap().own && r.method == "POST" && r.path == "/v1/chat/completions" && who.is_some()
+                    if let Ok(r) = &mut q
+                        && r.method == "POST"
+                        && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages"))
+                        && who.is_some()
                         && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
-                        && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
-                        r.queued = serve::Queued::start(&c).ok();
+                        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body)
+                        && v["stream"] == true
+                    {
+                        let state = st.lock().unwrap();
+                        let will_wait = state.own || state.loading || state.unloaded || state.model.is_none() || {
+                            who.as_ref().is_some_and(|w| w.admin) && v["model"].as_str().is_some_and(|want| {
+                                let cur = state.model.as_deref();
+                                let cur_file = (!state.file.is_empty()).then_some(state.file.as_str());
+                                !same_model_label(want, cur, cur_file) && resolve_offered_path(
+                                    &offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap()),
+                                    &offer.3, offer.1.as_deref(), offer.6.as_deref(), want,
+                                ).is_some()
+                            })
+                        };
+                        drop(state);
+                        if will_wait { r.queued = serve::Queued::start(&c).ok(); }
                     }
                     let _ = tx.send((c, q, i, hold));
                 });
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
-                dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path };
-            // The model to load next and the /api/load request waiting for the outcome (none for --model).
-            let mut next = model.map(|p| (p, None));
+                dl: Default::default(), stats, sticky_opts: sticky_opts.clone(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                slot_dir: host.slot_save_path, presets: presets.clone(), base_engine: base_engine.clone(), base_ctx_explicit };
+            // The model to load next (with optional one-shot load req and waiting HTTP socket).
+            let mut next: Option<(PathBuf, Option<LoadReq>, Option<TcpStream>)> = model.map(|p| (p, None, None));
             // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
@@ -3036,12 +3088,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
             loop {
-                let (p, mut w) = match next.take() {
+                let (p, load_req, mut w) = match next.take() {
                     Some(x) => x,
                     None => match s.serve(None, &engine) {
                         // Another model replaces the one `--auto-unload` freed.
-                        Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
-                        Next::Wake(p) => (p, None),
+                        Next::Load(req, w) => { *s.asleep.lock().unwrap() = None; let p = req.path.clone(); (p, Some(req), Some(w)) }
+                        Next::Wake(p) => (p, None, None),
                         Next::Unload(w) => {
                             let model = s.asleep.lock().unwrap().as_deref().map(|p| s.name(p));
                             send_unload_reply(w, model.as_deref());
@@ -3050,21 +3102,69 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         _ => return Ok(()),
                     },
                 };
-                // The page's load options stay for later loads; a load that fails takes the old ones back.
-                let (old, old_ctx) = (engine.clone(), rusting_strata::CTX.load(Relaxed));
-                let o = s.opts.lock().unwrap().take();
-                if !o.is_null() {
-                    engine = engine.with(&o)?;
-                    if o["threads"] == 0 { engine.threads = threads0; }
-                    // The models outside the main engine read their limit here (`ctx_limit`).
-                    if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
-                    // `runner` also sets it, and calibrate runs before `runner`.
-                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                // Build effective Engine cleanly from CLI base + sticky `/api/load` options + target model's preset +
+                // this load's one-shot options; roll back sticky state and auto-unload timeout if loading fails.
+                let (old, old_ctx, old_sticky, old_idle) = (
+                    engine.clone(),
+                    rusting_strata::CTX.load(Relaxed),
+                    s.sticky_opts.lock().unwrap().clone(),
+                    *s.idle.lock().unwrap(),
+                );
+                let o = load_req.as_ref().map(|r| r.opts.clone()).unwrap_or(serde_json::Value::Null);
+                if let Some(req) = &load_req {
+                    if let Some(st) = &req.sticky {
+                        let mut sticky = s.sticky_opts.lock().unwrap();
+                        merge_json_opts(&mut sticky, st);
+                    }
+                    if let Some(n) = req.idle {
+                        *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n));
+                    }
                 }
-                // The n-gram table the page chose for this model, else `--ple`. `Gguf::open` and calibrate's runs read it.
+                let mut load_engine = s.base_engine.clone();
+                if let Err(err) = (|| -> anyhow::Result<()> {
+                    let sticky_has_ctx = {
+                        let sticky = s.sticky_opts.lock().unwrap();
+                        if !sticky.is_null() {
+                            load_engine = load_engine.with(&sticky)?;
+                            if sticky["threads"] == 0 { load_engine.threads = threads0; }
+                        }
+                        !sticky["ctx"].is_null()
+                    };
+                    let mut preset_has_ctx = false;
+                    if let Some(preset) = s.presets.get_for(&p, &s.name(&p)) {
+                        preset_has_ctx = preset.has_ctx();
+                        load_engine = preset.apply(&load_engine, &p)?;
+                    }
+                    let one_has_ctx = if !o.is_null() {
+                        load_engine = load_engine.with(&o)?;
+                        if o["threads"] == 0 { load_engine.threads = threads0; }
+                        !o["ctx"].is_null()
+                    } else { false };
+                    let eff_ctx_explicit = s.base_ctx_explicit || sticky_has_ctx || preset_has_ctx || one_has_ctx;
+                    rusting_strata::CTX.store(if eff_ctx_explicit { load_engine.ctx } else { 0 }, Relaxed);
+                    rusting_strata::cpu_worker::set_tail_skip(load_engine.tail_skip);
+                    set_kv_env_for(&load_engine.kv, load_engine.k.as_deref(), load_engine.v.as_deref())?;
+                    Ok(())
+                })() {
+                    engine = old;
+                    rusting_strata::CTX.store(old_ctx, Relaxed);
+                    *s.sticky_opts.lock().unwrap() = old_sticky;
+                    *s.idle.lock().unwrap() = old_idle;
+                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                    if let Some(mut w) = w.take() {
+                        let b = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}).to_string();
+                        let _ = write!(w, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                engine = load_engine;
+                // Preserve any aux overrides chosen in `/api/load` across clean `base_engine` rebuilds.
+                for (ap, aux) in &old.aux { engine.aux.entry(ap.clone()).or_insert_with(|| aux.clone()); }
+                // The n-gram table the page chose for this model, else preset `--ple`, else CLI `--ple`.
                 let aux = engine.set_aux(&o, &p);
                 // SAFETY: as `set_kv_env_for` above, between loads.
-                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
+                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).or(engine.ple.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
                     Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
                     None => unsafe { std::env::remove_var("STRATA_PLE") },
                 }
@@ -3091,9 +3191,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     None => serve_model(&p, engine.clone(), &s, &mut w),
                 });
                 match run {
-                    Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
+                    Ok(Next::Load(req, w)) => { let p = req.path.clone(); next = Some((p, Some(req), Some(w))); }
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None)); }
+                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None, None)); }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
                     Ok(Next::Idle) => {
@@ -3112,10 +3212,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // (the one `--auto-unload` freed, or the one the request replaced); with none, no model is loaded.
                     Err(e) if w.is_none() && s.parked.lock().unwrap().is_some() => {
                         say!("loading {}: {e:#}", p.display());
-                        let (mut c, ..) = s.parked.lock().unwrap().take().unwrap();
+                        let (mut c, pq, ..) = s.parked.lock().unwrap().take().unwrap();
                         s.waiting.fetch_sub(1, Relaxed);
+                        let head_sent = pq.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
-                        let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
+                        if head_sent {
+                            let anth = pq.as_ref().ok().is_some_and(|r| r.path.split('?').next() == Some("/v1/messages"));
+                            if anth {
+                                let _ = write!(c, "event: error\ndata: {}\n\n", json!({"type": "error", "error": {"type": "api_error", "message": format!("loading {}: {e:#}", stem(&p))}}));
+                            } else {
+                                let _ = write!(c, "data: {b}\n\ndata: [DONE]\n\n");
+                            }
+                        } else {
+                            let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
+                        }
                         let back = s.asleep.lock().unwrap().take();
                         match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
                     }
@@ -3123,6 +3233,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) => {
                         engine = old;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
+                        *s.sticky_opts.lock().unwrap() = old_sticky;
+                        *s.idle.lock().unwrap() = old_idle;
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
@@ -4508,6 +4620,594 @@ fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str
 
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
+/// Per-model configuration entry loaded from `--models-preset`.
+#[derive(Clone, Debug, Default)]
+struct ModelPreset {
+    model: Option<PathBuf>,
+    alias: Option<String>,
+    engine_opts: serde_json::Value,
+    k: Option<String>,
+    v: Option<String>,
+    tail_skip: Option<usize>,
+    reasoning_effort: Option<String>,
+    thinking_budget: Option<usize>,
+    think: Option<bool>,
+    preserve_thinking: Option<bool>,
+    max_tokens: Option<usize>,
+}
+
+impl ModelPreset {
+    fn has_ctx(&self) -> bool { !self.engine_opts["ctx"].is_null() }
+
+    fn apply(&self, base: &Engine, model_path: &Path) -> anyhow::Result<Engine> {
+        let mut e = if self.engine_opts.is_null() { base.clone() } else { base.with(&self.engine_opts)? };
+        e.set_aux(&self.engine_opts, model_path)?;
+        if let Some(k) = &self.k { e.k = Some(k.clone()); }
+        if let Some(v) = &self.v { e.v = Some(v.clone()); }
+        if !self.k.is_none() || !self.v.is_none() {
+            effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref())?;
+        }
+        if let Some(ts) = self.tail_skip { e.tail_skip = ts; }
+        if let Some(re) = &self.reasoning_effort { e.reasoning_effort = Some(re.clone()); }
+        if let Some(tb) = self.thinking_budget { e.thinking_budget = tb; }
+        if let Some(th) = self.think { e.think_default = th; }
+        if let Some(pt) = self.preserve_thinking { e.preserve_thinking = pt; }
+        Ok(e)
+    }
+}
+
+/// Collection of per-model presets parsed from an INI/TOML-style `--models-preset` file.
+#[derive(Clone, Debug, Default)]
+struct ModelPresets {
+    defaults: Option<ModelPreset>,
+    sections: std::collections::BTreeMap<String, ModelPreset>,
+}
+
+impl ModelPresets {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::parse(&text, base_dir)
+    }
+
+    fn parse(text: &str, base_dir: &Path) -> anyhow::Result<Self> {
+        let mut out = ModelPresets::default();
+        let mut cur_name: Option<String> = None;
+        let mut cur = ModelPreset::default();
+        let mut opts_map = serde_json::Map::new();
+
+        let flush = |out: &mut ModelPresets, cur_name: &mut Option<String>, cur: &mut ModelPreset, opts_map: &mut serde_json::Map<String, serde_json::Value>| {
+            if let Some(name) = cur_name.take() {
+                if !opts_map.is_empty() {
+                    cur.engine_opts = serde_json::Value::Object(std::mem::take(opts_map));
+                }
+                let built = std::mem::take(cur);
+                if name == "*" || name.eq_ignore_ascii_case("default") {
+                    out.defaults = Some(built);
+                } else {
+                    out.sections.insert(name, built);
+                }
+            }
+        };
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let l = raw_line.trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with(';') { continue; }
+            if l.starts_with('[') {
+                let end = l.find(']').with_context(|| format!("line {line_no}: unclosed section header"))?;
+                let tail = l[end + 1..].trim();
+                anyhow::ensure!(tail.is_empty() || tail.starts_with('#') || tail.starts_with(';'), "line {line_no}: unexpected text after section header");
+                let sec = l[1..end].trim().trim_matches('"').trim_matches('\'').to_string();
+                anyhow::ensure!(!sec.is_empty(), "line {line_no}: empty section name");
+                flush(&mut out, &mut cur_name, &mut cur, &mut opts_map);
+                cur_name = Some(sec);
+                continue;
+            }
+            if cur_name.is_none() { cur_name = Some("*".to_string()); }
+            let (k, v) = l.split_once('=').with_context(|| format!("line {line_no}: expected `key = value`, got {l:?}"))?;
+            let key = k.trim().replace('-', "_");
+            let vals = preset_values(v.trim()).with_context(|| format!("line {line_no}: bad value {:?}", v.trim()))?;
+            let one = || -> anyhow::Result<&str> {
+                anyhow::ensure!(vals.len() == 1, "line {line_no}: `{key}` expects a single value");
+                Ok(vals[0].as_str())
+            };
+            let parse_bool = |s: &str| -> anyhow::Result<bool> {
+                match s { "true" => Ok(true), "false" => Ok(false), _ => anyhow::bail!("line {line_no}: `{key}` must be true or false") }
+            };
+            let parse_u64 = |s: &str| -> anyhow::Result<u64> {
+                s.parse::<u64>().with_context(|| format!("line {line_no}: `{key}` must be a non-negative integer"))
+            };
+            let resolve_file = |s: &str| -> PathBuf {
+                let p = PathBuf::from(s);
+                if p.is_absolute() { p } else { base_dir.join(p) }
+            };
+            match key.as_str() {
+                "model" => cur.model = Some(resolve_file(one()?)),
+                "alias" => cur.alias = Some(one()?.to_string()),
+                "ctx" | "cache_ram" | "vram_margin" | "mtp" | "chunk" | "threads" | "parallel" => {
+                    opts_map.insert(key.clone(), serde_json::Value::from(parse_u64(one()?)?));
+                }
+                "device" => {
+                    let s = vals.join(",");
+                    opts_map.insert("device".into(), serde_json::Value::String(s));
+                }
+                "kv" => {
+                    let s = one()?;
+                    effective_kv(s, None, None).with_context(|| format!("line {line_no}"))?;
+                    opts_map.insert("kv".into(), serde_json::Value::String(s.into()));
+                }
+                "k" | "v" => {
+                    let s = one()?;
+                    if key == "k" { effective_kv("f16", Some(s), None).with_context(|| format!("line {line_no}"))?; cur.k = Some(s.into()); }
+                    else { effective_kv("f16", None, Some(s)).with_context(|| format!("line {line_no}"))?; cur.v = Some(s.into()); }
+                }
+                "mmproj" => {
+                    let s = one()?;
+                    let val = if s.is_empty() || s == "none" { s.to_string() } else { resolve_file(s).display().to_string() };
+                    opts_map.insert("mmproj".into(), serde_json::Value::String(val));
+                }
+                "ple" => {
+                    let s = one()?;
+                    let val = if s.is_empty() { String::new() } else { resolve_file(s).display().to_string() };
+                    opts_map.insert("ple".into(), serde_json::Value::String(val));
+                }
+                "reasoning_effort" => {
+                    cur.reasoning_effort = Some(parse_effort(one()?).map_err(anyhow::Error::msg).with_context(|| format!("line {line_no}"))?);
+                }
+                "thinking_budget" => cur.thinking_budget = Some(parse_u64(one()?)? as usize),
+                "max_tokens" => cur.max_tokens = Some(parse_u64(one()?)? as usize),
+                "tail_skip" => cur.tail_skip = Some(parse_u64(one()?)? as usize),
+                "think" => cur.think = Some(parse_bool(one()?)?),
+                "preserve_thinking" => cur.preserve_thinking = Some(parse_bool(one()?)?),
+                _ => anyhow::bail!("line {line_no}: unknown --models-preset key `{key}`"),
+            }
+        }
+        flush(&mut out, &mut cur_name, &mut cur, &mut opts_map);
+        Ok(out)
+    }
+
+    fn extra_paths(&self) -> Vec<PathBuf> {
+        self.sections.values().filter_map(|p| p.model.clone()).collect()
+    }
+
+    fn get_for(&self, path: &Path, id: &str) -> Option<ModelPreset> {
+        let stem_name = stem(path);
+        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let specific = self.sections.iter().find(|(sec, p)| {
+            p.model.as_ref().is_some_and(|mp| same_path(mp, path))
+                || p.alias.as_deref() == Some(id)
+                || sec.as_str() == id
+                || sec.as_str() == stem_name
+                || sec.as_str() == file_stem
+                || sec.as_str() == file_name
+        }).map(|(_, p)| p);
+        match (&self.defaults, specific) {
+            (None, None) => None,
+            (Some(d), None) => Some(d.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (Some(d), Some(s)) => {
+                let mut merged = d.clone();
+                if let (Some(mo), Some(so)) = (merged.engine_opts.as_object_mut(), s.engine_opts.as_object()) {
+                    for (k, v) in so { mo.insert(k.clone(), v.clone()); }
+                } else if !s.engine_opts.is_null() {
+                    merged.engine_opts = s.engine_opts.clone();
+                }
+                if s.model.is_some() { merged.model = s.model.clone(); }
+                if s.alias.is_some() { merged.alias = s.alias.clone(); }
+                if s.k.is_some() { merged.k = s.k.clone(); }
+                if s.v.is_some() { merged.v = s.v.clone(); }
+                if s.tail_skip.is_some() { merged.tail_skip = s.tail_skip; }
+                if s.reasoning_effort.is_some() { merged.reasoning_effort = s.reasoning_effort.clone(); }
+                if s.thinking_budget.is_some() { merged.thinking_budget = s.thinking_budget; }
+                if s.think.is_some() { merged.think = s.think; }
+                if s.preserve_thinking.is_some() { merged.preserve_thinking = s.preserve_thinking; }
+                if s.max_tokens.is_some() { merged.max_tokens = s.max_tokens; }
+                Some(merged)
+            }
+        }
+    }
+
+    fn alias_for(&self, path: &Path) -> Option<String> {
+        let stem_name = stem(path);
+        self.sections.iter().find_map(|(sec, p)| {
+            let matches = p.model.as_ref().is_some_and(|mp| same_path(mp, path))
+                || sec.as_str() == stem_name
+                || path.file_stem().and_then(|s| s.to_str()) == Some(sec.as_str());
+            matches.then(|| p.alias.clone()).flatten()
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProbedModel {
+    arch: Option<String>,
+    display_name: Option<String>,
+    ctx_train: Option<u64>,
+    parameter_count: Option<u64>,
+    vocab_size: Option<usize>,
+    quantization: Option<String>,
+    instruct_type: Option<String>,
+    efforts: Vec<String>,
+    own: bool,
+    tools: bool,
+    thinking: bool,
+    vision: bool,
+}
+
+#[derive(Default)]
+struct ModelMetaCache(std::collections::HashMap<PathBuf, (Option<SystemTime>, u64, ProbedModel)>);
+
+fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32", 1 => "F16", 2 => "Q4_0", 3 => "Q4_1", 7 => "Q8_0", 8 => "Q5_0", 9 => "Q5_1",
+        10 => "Q2_K", 11 => "Q3_K_S", 12 => "Q3_K_M", 13 => "Q3_K_L", 14 => "Q4_K_S", 15 => "Q4_K_M",
+        16 => "Q5_K_S", 17 => "Q5_K_M", 18 => "Q6_K", 19 => "IQ2_XXS", 20 => "IQ2_XS", 21 => "Q2_K_S",
+        22 => "IQ3_XS", 23 => "IQ3_XXS", 24 => "IQ1_S", 25 => "IQ4_NL", 26 => "IQ3_S", 27 => "IQ3_M",
+        28 => "IQ2_S", 29 => "IQ2_M", 30 => "IQ4_XS", 31 => "IQ1_M", 32 => "BF16", 36 => "TQ1_0", 37 => "TQ2_0",
+        _ => return None,
+    })
+}
+
+fn raon_efforts_from_meta(g: &Gguf, arch: &str) -> Option<Vec<String>> {
+    (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
+        g.meta.get("raon1.reasoning_effort.names")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
+    })
+}
+
+fn instruct_type_for(arch: &str, tpl: Template) -> &'static str {
+    match arch {
+        "gemma4" => "gemma",
+        "glm5-next" => "glm",
+        "deepseek41" => "deepseek",
+        rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS => "inkling",
+        rusting_strata::hy4::ARCH => "hy4",
+        rusting_strata::kolibri::ARCH => "kolibri",
+        rusting_strata::gigachat4::ARCH => "gigachat4",
+        rusting_strata::raon::ARCH => "raon",
+        "flint" => "flint",
+        _ => match tpl {
+            Template::Ds => "deepseek",
+            Template::Flint => "flint",
+            _ => "chatml",
+        },
+    }
+}
+
+fn dominant_quant(g: &Gguf) -> Option<String> {
+    let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for t in g.tensors.values() {
+        if t.name.starts_with("blk.") && (t.name.ends_with("_exps.weight") || t.name.ends_with(".weight"))
+            && !t.name.contains("norm") && t.dims.len() >= 2
+        {
+            *counts.entry(t.ty).or_default() += 1;
+        }
+    }
+    let (&ty, _) = counts.iter().max_by_key(|(_, c)| *c)?;
+    GgmlType::from_u32(ty).ok().map(|t| t.name().to_string())
+}
+
+fn probe_gguf_meta(path: &Path, cache: &std::sync::Mutex<ModelMetaCache>, engine: &Engine) -> ProbedModel {
+    let meta = std::fs::metadata(path).ok();
+    let key = (meta.as_ref().and_then(|m| m.modified().ok()), meta.as_ref().map_or(0, |m| m.len()));
+    if let Ok(c) = cache.lock()
+        && let Some((mt, sz, cached)) = c.0.get(path)
+        && *mt == key.0 && *sz == key.1
+    {
+        return cached.clone();
+    }
+    let probed = match Gguf::head(path) {
+        Ok(g) => {
+            let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).map(str::to_string);
+            let arch_str = arch.as_deref().unwrap_or("");
+            let own = !arch_str.is_empty() && rusting_strata::config::OWN_ARCHS.contains(&arch_str);
+            let tpl = if own { Template::Xml } else { Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str())) };
+            let raon_names = raon_efforts_from_meta(&g, arch_str);
+            let efforts = if arch_str.is_empty() { vec![] } else { effort_levels(arch_str, tpl, raon_names.as_deref()) };
+            let ctx_train = (!arch_str.is_empty()).then(|| g.meta.get(&format!("{arch_str}.context_length")).and_then(|v| v.as_u64())).flatten();
+            let parameter_count = g.meta.get("general.parameter_count").and_then(|v| v.as_u64());
+            let vocab_size = g.meta.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).map(|a| a.len())
+                .or_else(|| g.tensors.get("token_embd.weight").and_then(|t| t.dims.get(1).copied()).map(|d| d as usize));
+            let quantization = g.meta.get("general.file_type").and_then(|v| v.as_u64()).and_then(gguf_file_type_name).map(str::to_string)
+                .or_else(|| dominant_quant(&g));
+            let vision_cap = !own || matches!(arch_str, "gemma4" | rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS);
+            let vision = vision_cap && engine.mmproj_for(path).is_some();
+            let tools = arch_str != "gemma4";
+            let thinking = !efforts.is_empty() || matches!(tpl, Template::Xml | Template::Qwen4 { .. } | Template::Json { hybrid: true, .. } | Template::Json { reasoning: true, .. });
+            ProbedModel {
+                arch: arch.clone(),
+                display_name: g.meta.get("general.name").and_then(|v| v.as_str()).map(str::to_string),
+                ctx_train,
+                parameter_count,
+                vocab_size,
+                quantization,
+                instruct_type: (!arch_str.is_empty()).then(|| instruct_type_for(arch_str, tpl).to_string()),
+                efforts,
+                own,
+                tools,
+                thinking,
+                vision,
+            }
+        }
+        Err(_) => ProbedModel { tools: true, ..Default::default() },
+    };
+    if let Ok(mut c) = cache.lock() {
+        c.0.insert(path.to_path_buf(), (key.0, key.1, probed.clone()));
+    }
+    probed
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn display_id_for(p: &Path, presets: &ModelPresets, init_model: Option<&Path>, init_alias: Option<&str>) -> String {
+    if let Some(a) = presets.alias_for(p) { return a; }
+    if let (Some(a), Some(im)) = (init_alias, init_model) && same_path(p, im) { return a.to_string(); }
+    stem(p)
+}
+
+fn same_model_label(want: &str, cur_model: Option<&str>, cur_file: Option<&str>) -> bool {
+    let want = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|p| want.strip_prefix(p)).unwrap_or(want);
+    let w = want.strip_suffix(".gguf").unwrap_or(want);
+    cur_model.is_some_and(|m| m == want || m == w) || cur_file.is_some_and(|f| f == want || f == w)
+}
+
+fn resolve_offered_path(
+    list: &[(String, PathBuf, u64)],
+    presets: &ModelPresets,
+    init_model: Option<&Path>,
+    init_alias: Option<&str>,
+    want: &str,
+) -> Option<PathBuf> {
+    let want = want.trim();
+    if want.is_empty() { return None; }
+    let try_match = |needle: &str, ci: bool| -> Option<PathBuf> {
+        let eq = |a: &str, b: &str| if ci { a.eq_ignore_ascii_case(b) } else { a == b };
+        let matches = |id: &str, p: &Path| {
+            let alias = display_id_for(p, presets, init_model, init_alias);
+            let s = stem(p);
+            let fs = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+            let id_no_ext = id.strip_suffix(".gguf").unwrap_or(id);
+            eq(&alias, needle) || eq(&s, needle) || eq(fs, needle) || eq(id, needle) || eq(id_no_ext, needle)
+        };
+        if !ci {
+            return list.iter().find(|(id, p, _)| matches(id, p)).map(|m| m.1.clone());
+        }
+        let found: Vec<_> = list.iter().filter(|(id, p, _)| matches(id, p)).map(|m| m.1.clone()).collect();
+        (found.len() == 1).then(|| found.into_iter().next().unwrap())
+    };
+    if let Some(p) = try_match(want, false) { return Some(p); }
+    let stripped = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|pre| want.strip_prefix(pre));
+    if let Some(sub) = stripped && let Some(p) = try_match(sub, false) { return Some(p); }
+    try_match(want, true).or_else(|| stripped.and_then(|sub| try_match(sub, true)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_model_json(
+    id: &str,
+    path: Option<&Path>,
+    bytes: u64,
+    created: u64,
+    status_val: &str,
+    loaded: bool,
+    unloaded: bool,
+    n_ctx: usize,
+    n_ctx_train: Option<u64>,
+    efforts: &[String],
+    backend: &str,
+    max_completion_tokens: usize,
+    probed: &ProbedModel,
+) -> serde_json::Value {
+    let input_modalities = if probed.vision { json!(["text", "image"]) } else { json!(["text"]) };
+    let modality = if probed.vision { "text+image->text" } else { "text->text" };
+    let mut params = vec![
+        "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens",
+        "stop", "seed", "presence_penalty", "frequency_penalty", "repeat_penalty",
+    ];
+    if probed.tools { params.extend(["tools", "tool_choice"]); }
+    if probed.thinking || !efforts.is_empty() { params.extend(["reasoning", "reasoning_effort", "include_reasoning"]); }
+    if !probed.own { params.extend(["response_format", "structured_outputs"]); }
+    let mut obj = json!({
+        "id": id,
+        "name": probed.display_name.as_deref().unwrap_or(id),
+        "display_name": probed.display_name.as_deref().unwrap_or(id),
+        "object": "model",
+        "created": created,
+        "owned_by": "strata",
+        "context_length": n_ctx,
+        "max_model_len": n_ctx,
+        "max_input_tokens": n_ctx,
+        "max_output_tokens": max_completion_tokens,
+        "architecture": {
+            "modality": modality,
+            "input_modalities": input_modalities,
+            "output_modalities": ["text"],
+            "tokenizer": "GGUF",
+            "instruct_type": probed.instruct_type,
+            "family": probed.arch,
+            "quantization": probed.quantization,
+            "parameter_count": probed.parameter_count,
+            "vocab_size": probed.vocab_size,
+            "size_bytes": bytes,
+        },
+        "top_provider": {
+            "context_length": n_ctx,
+            "max_completion_tokens": max_completion_tokens,
+            "is_moderated": false,
+        },
+        "pricing": {
+            "prompt": "0",
+            "completion": "0",
+            "request": "0",
+            "image": "0",
+        },
+        "supported_parameters": params,
+        "capabilities": {
+            "completion": true,
+            "chat": true,
+            "tools": probed.tools,
+            "vision": probed.vision,
+            "thinking": probed.thinking || !efforts.is_empty(),
+            "reasoning": probed.thinking || !efforts.is_empty(),
+            "structured_outputs": !probed.own,
+        },
+        "status": {
+            "value": status_val,
+        },
+        "meta": {
+            "n_ctx": n_ctx,
+            "n_ctx_train": n_ctx_train,
+            "n_vocab": probed.vocab_size,
+            "arch": probed.arch,
+            "quantization": probed.quantization,
+            "bytes": bytes,
+            "reasoning_effort": efforts,
+            "tools": probed.tools,
+            "vision": probed.vision,
+            "loaded": loaded,
+            "unloaded": unloaded,
+        }
+    });
+    if !backend.is_empty() { obj["meta"]["backend"] = backend.into(); }
+    if let Some(p) = path && let Some(s) = p.file_name().and_then(|n| n.to_str()) {
+        obj["meta"]["file"] = s.into();
+    }
+    obj
+}
+
+#[allow(clippy::too_many_arguments)]
+fn model_list_json(
+    state: &serve::Stats,
+    created: u64,
+    admin: bool,
+    dir: &Path,
+    init_model: Option<&PathBuf>,
+    extra: &[PathBuf],
+    presets: &ModelPresets,
+    cache: &std::sync::Mutex<ModelMetaCache>,
+    base_engine: &Engine,
+    init_alias: Option<&str>,
+    base_ctx_explicit: bool,
+    base_max_tokens: Option<usize>,
+    sticky: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let list = offered(dir, init_model, extra);
+    let find_by_state = || {
+        list.iter().find(|(_, p, _)| {
+            (!state.file.is_empty() && stem(p) == state.file)
+                || state.model.as_deref().is_some_and(|m| display_id_for(p, presets, init_model.map(PathBuf::as_path), init_alias) == m)
+        })
+    };
+    let active_entry = find_by_state();
+    let mut seen: Vec<String> = Vec::new();
+    let mut data: Vec<serde_json::Value> = Vec::new();
+    if let Some(id) = &state.model {
+        let (path_opt, bytes) = match active_entry {
+            Some((_, p, b)) => (Some(p.as_path()), *b),
+            None => (None, 0),
+        };
+        let eff_engine = match path_opt {
+            Some(p) => {
+                let mut e = if sticky.is_null() { base_engine.clone() } else { base_engine.with(sticky).unwrap_or_else(|_| base_engine.clone()) };
+                if let Some(pr) = presets.get_for(p, id) { e = pr.apply(&e, p).unwrap_or(e); }
+                e
+            }
+            None => base_engine.clone(),
+        };
+        let probed = path_opt.map(|p| probe_gguf_meta(p, cache, &eff_engine)).unwrap_or_else(|| ProbedModel { tools: true, ..Default::default() });
+        let efforts = if state.efforts.is_empty() { &probed.efforts } else { &state.efforts };
+        let status_val = if state.loading { "loading" } else if state.unloaded { "unloaded" } else { "loaded" };
+        let preset_max = path_opt.and_then(|p| presets.get_for(p, id)).and_then(|pr| pr.max_tokens);
+        let max_out = preset_max.or(base_max_tokens).unwrap_or(state.ctx).min(state.ctx.max(1));
+        let f_created = path_opt.and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(created, |d| d.as_secs());
+        data.push(build_model_json(
+            id, path_opt, bytes, f_created, status_val, !state.loading && !state.unloaded, state.unloaded,
+            state.ctx, state.ctx_train.or(probed.ctx_train), efforts, &state.backend, max_out, &probed,
+        ));
+        seen.push(id.clone());
+        if !state.file.is_empty() { seen.push(state.file.clone()); }
+    }
+    if admin {
+        for (_, p, bytes) in &list {
+            let id = display_id_for(p, presets, init_model.map(PathBuf::as_path), init_alias);
+            let s = stem(p);
+            if seen.contains(&id) || seen.contains(&s) { continue; }
+            let mut eff_engine = if sticky.is_null() { base_engine.clone() } else { base_engine.with(sticky).unwrap_or_else(|_| base_engine.clone()) };
+            let preset = presets.get_for(p, &id);
+            let preset_ctx = preset.as_ref().is_some_and(|pr| pr.has_ctx());
+            if let Some(pr) = &preset { eff_engine = pr.apply(&eff_engine, p).unwrap_or(eff_engine); }
+            let probed = probe_gguf_meta(p, cache, &eff_engine);
+            let eff_explicit = base_ctx_explicit || !sticky["ctx"].is_null() || preset_ctx;
+            let n_ctx = if probed.own && !eff_explicit {
+                probed.ctx_train.map_or(eff_engine.ctx, |c| c as usize)
+            } else {
+                eff_engine.ctx
+            };
+            let max_out = preset.as_ref().and_then(|pr| pr.max_tokens).or(base_max_tokens).unwrap_or(n_ctx).min(n_ctx.max(1));
+            let f_created = std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(created, |d| d.as_secs());
+            let bk = eff_engine.backend.as_deref().unwrap_or(if eff_engine.gpu { "auto" } else { "cpu" });
+            data.push(build_model_json(
+                &id, Some(p.as_path()), *bytes, f_created, "unloaded", false, true,
+                n_ctx, probed.ctx_train, &probed.efforts, bk, max_out, &probed,
+            ));
+            seen.push(id);
+            seen.push(s);
+        }
+    }
+    data
+}
+
+fn find_model_json(data: &[serde_json::Value], want: &str) -> Option<serde_json::Value> {
+    let want = want.trim();
+    let no_ext = want.strip_suffix(".gguf").unwrap_or(want);
+    let stripped = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|p| want.strip_prefix(p));
+    let exact = |needle: &str| {
+        data.iter().find(|v| v["id"].as_str() == Some(needle) || v["meta"]["file"].as_str().is_some_and(|f| f == needle || f.strip_suffix(".gguf") == Some(needle)))
+    };
+    if let Some(v) = exact(want).or_else(|| exact(no_ext)).or_else(|| stripped.and_then(exact)) {
+        return Some(v.clone());
+    }
+    let ci = |needle: &str| {
+        let mut hits = data.iter().filter(|v| v["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(needle)));
+        let first = hits.next()?;
+        hits.next().is_none().then(|| first.clone())
+    };
+    ci(want).or_else(|| ci(no_ext)).or_else(|| stripped.and_then(ci))
+}
+
+fn merge_json_opts(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    let Some(so) = src.as_object() else { return };
+    if !dst.is_object() { *dst = serde_json::Value::Object(serde_json::Map::new()); }
+    let do_ = dst.as_object_mut().unwrap();
+    for (k, v) in so {
+        if v.is_null() { do_.remove(k); } else { do_.insert(k.clone(), v.clone()); }
+    }
+}
+
 /// A model `serve` has loaded.
 struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
 
@@ -4525,16 +5225,16 @@ struct Serving {
     max_tokens: usize,
     dir: PathBuf,
     /// The --model, offered beside the models folder.
-    /// `--alias`.
+    /// `--alias` (applies only to `--model`, not dynamically switched models).
     alias: Option<String>,
     model: Option<PathBuf>,
-    /// GGUF files outside the models folder that `/api/load` was given as `path`, offered until the server stops.
+    /// GGUF files outside the models folder that `/api/load` or `--models-preset` gave, offered until the server stops.
     extra: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
     /// The Hugging Face download running on its own thread, or the last one.
     dl: std::sync::Arc<std::sync::Mutex<hf::Progress>>,
     stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
-    /// Load options of the last /api/load (`Engine::with`), applied before the next model loads.
-    opts: std::sync::Mutex<serde_json::Value>,
+    /// Sticky options applied by the Web UI across loads.
+    sticky_opts: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
     /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
@@ -4543,6 +5243,18 @@ struct Serving {
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
+    /// `--models-preset` definitions and clean CLI baseline engine.
+    presets: std::sync::Arc<ModelPresets>,
+    base_engine: Engine,
+    base_ctx_explicit: bool,
+}
+
+/// Self-contained `/api/load` / `/models/load` transition payload, applied atomically only if this action wins.
+struct LoadReq {
+    path: PathBuf,
+    opts: serde_json::Value,
+    sticky: Option<serde_json::Value>,
+    idle: Option<u64>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -4550,8 +5262,8 @@ type Queued = (TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::H
 
 /// Why `Serving::serve` returned.
 enum Next {
-    /// POST /api/load asked for this model; its connection waits for the outcome.
-    Load(PathBuf, TcpStream),
+    /// POST /api/load or /models/load asked for this model; its connection waits for the outcome.
+    Load(LoadReq, TcpStream),
     /// An authenticated POST /api/unload; the outer loop answers after `serve_model` drops the runner.
     Unload(TcpStream),
     /// `--auto-unload`: no chat request for that long. The caller frees the model.
@@ -4597,6 +5309,10 @@ impl Serving {
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
             if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| l.path.as_path())).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
+                match l.as_deref() {
+                    Some(cur) => say!("switching model: {} -> {}", cur.name, self.name(&p)),
+                    None => say!("waking model: {}", self.name(&p)),
+                }
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -4627,25 +5343,33 @@ impl Serving {
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
     fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load(Relaxed) == 0 }
-    /// The model's name in `/v1/models` and the replies: `--alias`, else the file name without `.gguf`.
-    fn name(&self, p: &Path) -> String { self.alias.clone().unwrap_or_else(|| stem(p)) }
+    /// The model's name in `/v1/models` and the replies: per-model preset `alias`, `--alias` for `--model`, else
+    /// the file name without `.gguf`.
+    fn name(&self, p: &Path) -> String { display_id_for(p, &self.presets, self.model.as_deref(), self.alias.as_deref()) }
+    fn effective_max_tokens(&self, p: &Path, name: &str) -> usize {
+        self.presets.get_for(p, name).and_then(|pr| pr.max_tokens).unwrap_or(self.max_tokens)
+    }
     fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap()) }
-    /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
-    /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
-    /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
-    /// model has is answered by the loaded model.
+    /// The model a chat request names when it is not `loaded` and the server offers it (by alias, id, file name, or
+    /// offered path): the server unloads the active model and loads it for the request. Only an admin key may
+    /// (customer keys may not load models), and a name that no offered model has is answered by the loaded model.
     fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&Path>) -> Option<PathBuf> {
         #[derive(serde::Deserialize)]
         struct Named { model: Option<String> }
         let Ok(r) = q else { return None };
         if !self.wants_model(q) || !self.keys.read().unwrap().who(&r.auth).is_some_and(|w| w.admin) { return None; }
         let want = serde_json::from_slice::<Named>(&r.body).ok()?.model?;
-        // Before the folders are read: most requests name the loaded model.
-        // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
-        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want.as_str());
-        if loaded.is_some_and(|p| want == self.name(p) || named(p)) { return None; }
-        // ponytail: two files with one name in different folders: the first of the list is meant.
-        self.models().into_iter().find(|(id, p, _)| named(p) || want == *id).map(|m| m.1).filter(|p| Some(p.as_path()) != loaded)
+        if loaded.is_some_and(|p| {
+            let s = stem(p);
+            let fs = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+            let cur_name = self.name(p);
+            want == cur_name || want == s || want == fs || want.strip_suffix(".gguf").is_some_and(|w| w == cur_name || w == s || w == fs)
+        }) {
+            return None;
+        }
+        let target = resolve_offered_path(&self.models(), &self.presets, self.model.as_deref(), self.alias.as_deref(), &want)?;
+        if loaded.is_some_and(|p| same_path(p, &target)) { return None; }
+        Some(target)
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -4653,7 +5377,7 @@ impl Serving {
     fn add(&self, p: &Path) -> anyhow::Result<()> {
         gguf_file(p)?;
         let mut x = self.extra.lock().unwrap();
-        if !x.iter().any(|q| q == p) { x.push(p.to_path_buf()); }
+        if !x.iter().any(|q| same_path(q, p)) { x.push(p.to_path_buf()); }
         Ok(())
     }
 }
@@ -4870,7 +5594,11 @@ impl Serving {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => {
+                            say!("switching model: {} -> {}", name, self.name(&p));
+                            *self.parked.lock().unwrap() = Some(x);
+                            wake = Some(p);
+                        }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
                             let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
@@ -5100,7 +5828,14 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let g = engine.open_model(model)?;
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
-    s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
+    let ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
+    {
+        let mut st = s.stats.lock().unwrap();
+        st.ctx_train = ctx_train;
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) {
+            st.ctx = rusting_strata::ctx_limit(ctx_train.unwrap_or(0) as usize);
+        }
+    }
     let tok = Tokenizer::from_gguf(&g)?;
     // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
     // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
@@ -5154,8 +5889,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
-        let b = json!({"loaded": l.name}).to_string();
-        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+        let b = json!({"status": "ok", "success": true, "loaded": l.name, "model": l.name}).to_string();
+        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
     let own_drafts = {
@@ -5323,14 +6058,7 @@ fn llama_timings(l: &serve::Last) -> serde_json::Value {
 /// The chat page, served by the connection threads of `strata serve`.
 use rusting_strata::serve::PAGE;
 
-/// The Messages API needs the main engine: for another model the request gets a 400, and true is returned.
-fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
-    let own = matches!(r, Runner::Own(_));
-    if own { serve::send(w, "400 Bad Request", "application/json", r#"{"error":{"message":"the Messages API is not available for this model; use /v1/chat/completions","type":"invalid_request_error"}}"#); }
-    own
-}
-
-enum Action { Load(PathBuf, TcpStream), Unload(TcpStream) }
+enum Action { Load(LoadReq, TcpStream), Unload(TcpStream) }
 
 /// A parallel request arrived after a model transition was already claimed. Keep the first action and give this
 /// caller an explicit response instead of silently dropping its connection.
@@ -5372,9 +6100,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     // The response head of a streamed chat that waited in the queue may be out already: then a refusal is one
     // error line of the stream.
     let head_sent = q.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
+    let anth_route = q.as_ref().ok().is_some_and(|r| r.path.split('?').next() == Some("/v1/messages"));
     let send = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
         let b = v.to_string();
-        if head_sent { return Ok(w.write_all(format!("data: {b}\n\n").as_bytes())?) }
+        if head_sent {
+            if anth_route {
+                return Ok(write!(w, "event: error\ndata: {}\n\n", json!({"type": "error", "error": {"type": "api_error", "message": v["error"]["message"].as_str().unwrap_or(&b)}}))?);
+            }
+            return Ok(write!(w, "data: {b}\n\ndata: [DONE]\n\n")?);
+        }
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
@@ -5428,8 +6162,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
-        // Answered once the model has loaded (or failed to).
-        ("POST", "/api/load") => {
+        // Answered once the model has loaded (or failed to). Accepts both `/api/load` (web UI) and `/models/load` /
+        // `/v1/models/load` (llama-server router mode).
+        ("POST", "/api/load" | "/v1/models/load" | "/models/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
             if let Err(err) = e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
@@ -5439,13 +6174,28 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // `path` names a file outside the models folder; it joins the list.
             let path = v["path"].as_str().map(PathBuf::from);
             if let Some(p) = &path && let Err(err) = s.add(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
-            match s.models().into_iter().find(|m| path.as_ref().map_or(m.0 == id, |p| &m.1 == p)) {
-                Some((_, p, _)) => {
-                    // `calibrate: true` measures the model first; it travels with the options to the load loop.
+            let list = s.models();
+            let found = match &path {
+                Some(p) => list.into_iter().find(|m| same_path(&m.1, p)).map(|m| m.1),
+                None => resolve_offered_path(&list, &s.presets, s.model.as_deref(), s.alias.as_deref(), id),
+            };
+            match found {
+                Some(p) => {
+                    let has_opts = v["options"].as_object().is_some_and(|o| !o.is_empty());
+                    if v["calibrate"] != true && !has_opts && idle.is_null()
+                        && let Some(loaded) = l.as_ref() && same_path(&loaded.path, &p)
+                    {
+                        return send(&mut w, "200 OK", json!({"status": "ok", "success": true, "loaded": loaded.name, "model": loaded.name, "already_loaded": true}));
+                    }
                     let mut o = v["options"].clone();
                     if v["calibrate"] == true { if !o.is_object() { o = json!({}); } o["calibrate"] = true.into(); }
-                    if let Some(n) = idle.as_u64() { *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n)); }
-                    *s.opts.lock().unwrap() = o; *next = Some(Action::Load(p, w)); Ok(())
+                    let req = LoadReq {
+                        path: p,
+                        opts: o,
+                        sticky: has_opts.then(|| v["options"].clone()),
+                        idle: idle.as_u64(),
+                    };
+                    *next = Some(Action::Load(req, w)); Ok(())
                 }
                 None => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no model {id:?} in {}", s.dir.display()), "type": "not_found"}})),
             }
@@ -5545,7 +6295,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         // The prompt's tokens as the model would see them, template and tools included.
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            if anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            if matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Messages API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
+            }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
@@ -5574,7 +6326,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", p @ ("/v1/chat/completions" | "/v1/messages")) => {
             let anth = p == "/v1/messages";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
+            if anth && matches!(l.r, Runner::Own(_)) {
+                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Messages API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
+            }
             let mut _live = term::Live::start();
             let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
@@ -5602,9 +6356,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Err(err) = serve::Usage::add(&usage_file(), key_name, last) { say!("stats: {err:#}"); }
             };
             // A model outside the main engine answers the request itself (greedy; it fails before it writes).
+            let model_max_tokens = s.effective_max_tokens(&l.path, name);
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
-                if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
+                if model_max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(model_max_tokens).min(model_max_tokens)); }
                 say!("request: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
@@ -5631,7 +6386,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 };
             }
-            if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
@@ -5708,7 +6462,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
+            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(model_max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
@@ -5742,8 +6496,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let res = (|| -> anyhow::Result<(Vec<u32>, bool)> {
                 let logits;
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
-                // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
-                if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
+                // The head goes out before the prompt runs (unless `Queued` already sent it while waiting for load/switch),
+                // and comments follow it while the prompt runs (`serve::alive`).
+                if req.stream && !head_sent { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
@@ -7058,5 +7813,121 @@ mod effort_levels_tests {
         assert!(c.get(4).is_none());
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn models_preset_parses_sections_defaults_and_applies_overrides() {
+        let dir = std::env::temp_dir().join(format!("strata-models-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let qwen4_path = dir.join("Qwen4-35B.gguf");
+        std::fs::write(&qwen4_path, b"GGUF").unwrap();
+
+        let text = "
+[*]
+kv = \"q8\"
+ctx = 65536
+max_tokens = 8192
+
+[Qwen4-35B]
+alias = \"qwen4-chat\"
+ctx = 131072
+kv = \"q4\"
+reasoning_effort = \"high\"
+max_tokens = 16384
+";
+        let presets = ModelPresets::parse(text, &dir).unwrap();
+        let base = <Cli as Parser>::parse_from(["rustingstrata", "serve", "--gpu"]).cmd.and_then(|c| match c {
+            Cmd::Serve { engine, .. } => Some(engine),
+            _ => None,
+        }).unwrap();
+
+        let other_path = dir.join("Qwen3-Next.gguf");
+        let p_next = presets.get_for(&other_path, "Qwen3-Next").unwrap();
+        let e_next = p_next.apply(&base, &other_path).unwrap();
+        assert_eq!((e_next.ctx, e_next.kv.as_str(), p_next.max_tokens), (65536, "q8", Some(8192)));
+
+        let p_q4 = presets.get_for(&qwen4_path, "qwen4-chat").unwrap();
+        let e_q4 = p_q4.apply(&base, &qwen4_path).unwrap();
+        assert_eq!((e_q4.ctx, e_q4.kv.as_str(), e_q4.reasoning_effort.as_deref(), p_q4.max_tokens),
+            (131072, "q4", Some("high"), Some(16384)));
+        assert_eq!(presets.alias_for(&qwen4_path).as_deref(), Some("qwen4-chat"));
+
+        assert!(ModelPresets::parse("[bad]\nno_such_key = 1\n", &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_offered_path_matches_alias_stem_prefix_and_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("strata-resolve-{}", std::process::id()));
+        let qnext = dir.join("Qwen3.8-Flash-Next-IQ3_XXS.gguf");
+        let q4 = dir.join("Qwen4-35B-A3B-00001-of-00002.gguf");
+        let list = vec![
+            ("Qwen3.8-Flash-Next-IQ3_XXS.gguf".into(), qnext.clone(), 100),
+            ("hf/unsloth/Qwen4/Qwen4-35B-A3B-00001-of-00002.gguf".into(), q4.clone(), 200),
+        ];
+        let presets = ModelPresets::parse("[Qwen4-35B-A3B]\nalias = \"qwen4-fast\"\n", &dir).unwrap();
+
+        assert_eq!(resolve_offered_path(&list, &presets, None, None, "qwen4-fast").as_ref(), Some(&q4));
+        assert_eq!(resolve_offered_path(&list, &presets, None, None, "Qwen4-35B-A3B").as_ref(), Some(&q4));
+        assert_eq!(resolve_offered_path(&list, &presets, None, None, "Qwen3.8-Flash-Next-IQ3_XXS").as_ref(), Some(&qnext));
+        assert_eq!(resolve_offered_path(&list, &presets, None, None, "strata/Qwen3.8-Flash-Next-IQ3_XXS").as_ref(), Some(&qnext));
+        assert_eq!(resolve_offered_path(&list, &presets, None, None, "qwen3.8-flash-next-iq3_xxs").as_ref(), Some(&qnext));
+        assert!(resolve_offered_path(&list, &presets, None, None, "unknown-model").is_none());
+    }
+
+    #[test]
+    fn percent_decode_and_model_list_metadata_follow_aggregator_standards() {
+        assert_eq!(percent_decode("hf%2Forg%2FQwen4%20Test"), "hf/org/Qwen4 Test");
+
+        let dir = std::env::temp_dir().join(format!("strata-mlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Write a tiny valid GGUF header with qwen35moe architecture and 262144 trained context.
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend(3u32.to_le_bytes());
+        gguf.extend(0u64.to_le_bytes());
+        gguf.extend(3u64.to_le_bytes());
+        let push_str = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+        push_str(&mut gguf, "general.architecture"); gguf.extend(8u32.to_le_bytes()); push_str(&mut gguf, "qwen35moe");
+        push_str(&mut gguf, "qwen35moe.context_length"); gguf.extend(4u32.to_le_bytes()); gguf.extend(262144u32.to_le_bytes());
+        push_str(&mut gguf, "general.file_type"); gguf.extend(4u32.to_le_bytes()); gguf.extend(15u32.to_le_bytes()); // Q4_K_M
+        let model_path = dir.join("Qwen3.5-35B.gguf");
+        std::fs::write(&model_path, &gguf).unwrap();
+
+        let base = <Cli as Parser>::parse_from(["rustingstrata", "serve", "--gpu", "--ctx", "65536"]).cmd.and_then(|c| match c {
+            Cmd::Serve { engine, .. } => Some(engine),
+            _ => None,
+        }).unwrap();
+        let presets = ModelPresets::default();
+        let cache = std::sync::Mutex::new(ModelMetaCache::default());
+        let state = serve::Stats::default();
+        let list = model_list_json(&state, 1000, true, &dir, None, &[], &presets, &cache, &base, None, true, Some(16384), &serde_json::Value::Null);
+        assert_eq!(list.len(), 1);
+        let item = &list[0];
+        assert_eq!(item["id"], "Qwen3.5-35B");
+        assert_eq!(item["context_length"], 65536);
+        assert_eq!(item["max_model_len"], 65536);
+        assert_eq!(item["max_output_tokens"], 16384);
+        assert_eq!(item["architecture"]["family"], "qwen35moe");
+        assert_eq!(item["architecture"]["quantization"], "Q4_K_M");
+        assert_eq!(item["status"]["value"], "unloaded");
+        assert_eq!(item["meta"]["n_ctx"], 65536);
+        assert_eq!(item["meta"]["n_ctx_train"], 262144);
+        assert_eq!(item["capabilities"]["tools"], true);
+        assert_eq!(item["capabilities"]["thinking"], true);
+        assert!(item["supported_parameters"].as_array().unwrap().iter().any(|v| v == "reasoning_effort"));
+
+        // Non-admin customer key sees empty list when no model is loaded.
+        let cust = model_list_json(&state, 1000, false, &dir, None, &[], &presets, &cache, &base, None, true, None, &serde_json::Value::Null);
+        assert!(cust.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

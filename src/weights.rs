@@ -808,8 +808,7 @@ static PRELOADING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Whether every read `preload` asked for is queued: from then on a readahead request for a part of the model adds
 /// nothing. False until then, and always when the model does not fit in RAM.
 pub fn preloaded() -> bool {
-    static FITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && *FITS.get_or_init(fits_ram)
+    PRELOADING.load(std::sync::atomic::Ordering::Relaxed) == 0 && fits_ram()
 }
 
 /// Drops the whole pages of `b` (MADV_DONTNEED): bytes now on the GPU, whose host copy competes with the experts that
