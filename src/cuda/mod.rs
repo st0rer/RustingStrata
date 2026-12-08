@@ -3111,9 +3111,11 @@ impl Drop for CudaSharedHost {
 fn remap_anon(pa: usize, len: usize) -> bool {
     unsafe extern "C" {
         fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
     }
     const PROT_RW: i32 = 0x1 | 0x2;
     const MAP_PRIVATE_ANON_FIXED: i32 = 0x02 | 0x20 | 0x10;
+    const MADV_HUGEPAGE: i32 = 14;
     let mut tmp = Vec::<u8>::with_capacity(len);
     unsafe {
         std::ptr::copy_nonoverlapping(pa as *const u8, tmp.as_mut_ptr(), len);
@@ -3121,6 +3123,7 @@ fn remap_anon(pa: usize, len: usize) -> bool {
         let r = mmap(pa as *mut _, len, PROT_RW, MAP_PRIVATE_ANON_FIXED, -1, 0);
         if r as usize != pa { return false; }
         std::ptr::copy_nonoverlapping(tmp.as_ptr(), pa as *mut u8, len);
+        madvise(pa as *mut _, len, MADV_HUGEPAGE);
     }
     true
 }

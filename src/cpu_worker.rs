@@ -189,12 +189,15 @@ impl CpuWorker {
         // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
         let mut threads = rayon::current_num_threads();
         let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        let coord_cores = cores.clone();
         if let Some(c) = &cores { threads = c.len(); pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
             .build()?;
-        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
+        let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
+            if let Some(c) = coord_cores.as_deref() { pin_coordinator(c); }
+            pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
             // the reads in flight together instead of one page fault at a time per compute thread.
@@ -298,7 +301,8 @@ impl CpuWorker {
 
                 }
             }
-        }))?;
+            })
+        })?;
         Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
@@ -467,13 +471,35 @@ fn set_win_affinity(ga: GroupAffinity) {
     unsafe { SetThreadGroupAffinity(GetCurrentThread(), &ga, std::ptr::null_mut()); }
 }
 
+#[cfg(target_os = "linux")]
+fn set_low_timer_slack() {
+    unsafe extern "C" { fn prctl(op: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32; }
+    const PR_SET_TIMERSLACK: i32 = 29;
+    unsafe { prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0); }
+}
+
 fn pin_to(cpu: CoreTarget) {
     #[cfg(target_os = "linux")]
-    set_affinity(&[cpu]);
+    { set_affinity(&[cpu]); set_low_timer_slack(); }
     #[cfg(windows)]
     set_win_affinity(cpu);
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpu;
+}
+
+/// Pin `strata-cpu-experts` coordinator across worker cores so it never inherits Core 0 from `pin_host()`.
+fn pin_coordinator(cores: &[CoreTarget]) {
+    if cores.is_empty() { return; }
+    #[cfg(target_os = "linux")]
+    { set_affinity(cores); set_low_timer_slack(); }
+    #[cfg(windows)]
+    {
+        let g = cores[0].group;
+        let mask = cores.iter().filter(|c| c.group == g).fold(0usize, |acc, c| acc | c.mask);
+        if mask != 0 {
+            set_win_affinity(GroupAffinity { mask, group: g, reserved: [0; 3] });
+        }
+    }
 }
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
@@ -483,6 +509,7 @@ fn pin_host() {
         let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
         let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
         if !cpus.is_empty() { set_affinity(&cpus); }
+        set_low_timer_slack();
     }
     #[cfg(windows)]
     {

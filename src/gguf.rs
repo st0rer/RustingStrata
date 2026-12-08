@@ -318,7 +318,7 @@ impl Gguf {
         let mmap = unsafe { Mmap::map(&f)? };
         // Expert rows are 2 MB apart in a file the page cache reads at random: huge pages save TLB misses.
         #[cfg(target_os = "linux")]
-        if std::env::var_os("STRATA_HUGEPAGE").is_some() {
+        if std::env::var_os("STRATA_HUGEPAGE").is_some_and(|v| v != "0") {
             let _ = mmap.advise(memmap2::Advice::HugePage);
         }
         let mut mmap = Map(Bytes::File(mmap), path.to_path_buf(), false);

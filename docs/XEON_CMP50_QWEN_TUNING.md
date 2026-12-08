@@ -47,3 +47,71 @@ cargo build --release --features cuda
 - Add `--tail-skip 4` (automatically activates `MOE_BMASS` during speculative verify while keeping `t = 0`, shared experts, and top-4 routing weights intact), or set `$env:STRATA_MOE_BMASS = "1"` with `--tail-skip 0` to keep `t = 0` decode 100% lossless and prune only `t >= 1` speculative CPU singletons.
 - Add `--arena` if benchmarking steady-state Windows heap/KV stability, and keep `--prefill-cpu` off unless prompt prefill is VRAM-bound.
 - Verify on Windows/BIOS: Power Plan = **High Performance** (keeps unlocked all-core Turbo active without C-state wake jitter), DDR3 running at full **1866 MT/s Quad-Channel** (`4` channels populated, NUMA/Node Interleaving off since single-socket 2696 v3).
+
+---
+
+## CachyOS Linux Deep Tuning (`linux-cachyos` + Btrfs + ZRAM + BORE / `sched_ext`)
+
+### Engine-level Linux Fixes Included
+- **Coordinator Core 0 Isolation & Timer Slack ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**: `strata-cpu-experts` now explicitly moves off Core 0 (`pin_coordinator`) onto worker cores `1..=17`, and Linux host/worker threads set `PR_SET_TIMERSLACK = 1000` ns so `wait_done` / `wait_req` sleeps don't suffer Linux's default 50 µs timer slack.
+- **HugePage Anonymous Remapping for CUDA Pinning ([`src/cuda/mod.rs`](../src/cuda/mod.rs))**: When `STRATA_MLOCK_EXPERTS=1` triggers `remap_anon` for `cuMemHostRegister_v2`, it now issues `madvise(..., MADV_HUGEPAGE)` to back CUDA-pinned MoE pages with 2 MB Transparent HugePages (reducing Haswell 64-entry dTLB / 1024-entry STLB misses).
+- **`STRATA_HUGEPAGE=0` Fix ([`src/gguf.rs`](../src/gguf.rs))**: Respects `STRATA_HUGEPAGE=0` cleanly instead of treating any set env var as enabled.
+
+### CachyOS System Setup & Launch Recipe
+
+1. **Btrfs `compress=zstd` Trap (CachyOS Default)**:
+   - On compressed Btrfs, any GGUF larger than ~120 GB (or streamed without `--arena`) decompresses chunks repeatedly in kernel space (~2× slower CPU MoE decode).
+   - Before placing models in your directory, disable Btrfs CoW/compression on that folder (only affects new files created/copied inside it):
+     ```bash
+     mkdir -p ~/models
+     chattr +C ~/models   # disables CoW and compression for newly copied GGUF files
+     ```
+   - Never store GGUF files in `/tmp` on CachyOS (`/tmp` is `tmpfs` in RAM and doubles RAM consumption).
+
+2. **ZRAM (`vm.swappiness`) + `RLIMIT_MEMLOCK` + 2 MB HugePages (128 GB DDR3)**:
+   - CachyOS enables ZRAM with high `vm.swappiness` (often 100–150), which can compress/swap idle anonymous MoE pages into CPU ZRAM!
+   - Grant unlimited `mlock` for `STRATA_MLOCK_EXPERTS=1` (`/etc/security/limits.d/99-strata.conf`):
+     ```text
+     * soft memlock unlimited
+     * hard memlock unlimited
+     ```
+   - Verify THP allows `madvise`:
+     ```bash
+     cat /sys/kernel/mm/transparent_hugepage/enabled  # want [always] or [madvise]
+     ```
+
+3. **CMP 50HX Persistence Mode & `nvidia-open` / `linux-cachyos-nvidia-open`**:
+   ```bash
+   sudo systemctl enable --now nvidia-persistenced
+   sudo nvidia-smi -pm 1
+   ```
+   Test `STRATA_MOE_PREFETCH=1` on Linux vs unset to check if `TU102`'s 5.5 MB L2 benefits on your exact quant.
+
+4. **Scheduler (`BORE` / `sched_ext` + `ananicy-cpp`) & CPU Frequency**:
+   - Keep CachyOS CPU performance mode active (`cpupower frequency-set -g performance` or `powerprofilesctl set performance`) so E5-2696 v3 stays in all-core Turbo without C6 wake latency.
+   - If using `sched_ext` on CachyOS, `scx_bpfland` or default `BORE` with `-p` / `nice -n -5` gives low Core-0 CUDA latency; ensure `ananicy-cpp` does not demote `rustingstrata`.
+
+5. **Recommended CachyOS Launch Command (Qwen 4 / Qwen Flash Next)**:
+   ```bash
+   # Build locally on Xeon E5-2696 v3 (targets native Haswell AVX2+FMA+F16C; optional LLD linker):
+   RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+
+   # Launch with mlock + 2 MB THP arena + Core-0 CUDA isolation + BMASS:
+   STRATA_MLOCK_EXPERTS=1 \
+   STRATA_HUGEPAGE=1 \
+   STRATA_MOE_PREFETCH=1 \
+   ./target/release/rustingstrata serve \
+     --model ~/models/<qwen4-or-flash-next.gguf> \
+     --gpu \
+     --ctx 32768 \
+     --kv q8 \
+     --chunk 1024 \
+     --arena \
+     --pin \
+     --threads 17 \
+     --cache-ram 8192 \
+     --spec-type ngram-simple \
+     --tail-skip 4
+   ```
+   *(If exact unpruned `t = 0` logits are desired instead of `--tail-skip 4`, drop `--tail-skip 4` and pass `STRATA_MOE_BMASS=1` so only speculative `t >= 1` CPU singletons are pruned.)*
+
