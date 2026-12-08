@@ -194,9 +194,13 @@ impl CpuWorker {
         if let Some(c) = &cores { threads = c.len(); pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
-            .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
+            .start_handler(move |i| {
+                crate::ops::enable_ftz_daz();
+                if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) }
+            })
             .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
+            crate::ops::enable_ftz_daz();
             if let Some(c) = coord_cores.as_deref() { pin_coordinator(c); }
             pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
@@ -349,6 +353,30 @@ impl CpuWorker {
         let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
         unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+    }
+
+    /// Zero-alloc fast path of `routing`: fills `ids_out` with routed expert IDs and returns `(hits, misses)`.
+    pub fn routing_tally(&self, il: usize, raw: &mut Vec<u32>, ids_out: &mut Vec<i32>) -> (usize, usize) {
+        let b = il * self.layout.stride;
+        let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
+        let words = (3 * k).next_multiple_of(4);
+        let mut stack_raw = [0u32; 128];
+        let v: &mut [u32] = if words <= stack_raw.len() {
+            &mut stack_raw[..words]
+        } else {
+            raw.resize(words, 0);
+            &mut raw[..words]
+        };
+        unsafe { read_wc((self.host as *const u32).add(b + IDS), v) };
+        ids_out.clear();
+        ids_out.reserve(k);
+        let mut misses = 0usize;
+        for j in 0..k {
+            ids_out.push(v[j] as i32);
+            if (v[2 * k + j] as i32) < 0 { misses += 1; }
+        }
+        (k - misses, misses)
     }
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.

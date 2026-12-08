@@ -175,30 +175,59 @@ pub fn ngram_simple_draft_eos(
 pub fn suffix_draft_with_order(tokens: &[u32], sampled: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, usize) {
     let cur_len = tokens.len();
     if max_draft == 0 || cur_len < 6 { return (Vec::new(), 0); }
-    for n in [16usize, 12, 8, 6, 4] {
+    const ORDERS: [usize; 5] = [16, 12, 8, 6, 4];
+    let p1 = tokens[cur_len - 1];
+    let p2 = tokens[cur_len - 2];
+    let mut clean: [Option<(usize, usize, usize)>; 5] = [None; 5];
+    let mut fallback: [Option<(usize, usize, usize)>; 5] = [None; 5];
+    let mut hits3 = [0usize; 2];
+    let mut nh3 = 0usize;
+    let check_hit3 = cur_len > 10 && max_draft >= 4;
+
+    // Single backward scan replacing 6 full scans across n = [16, 12, 8, 6, 4] and n = 3:
+    // every order >= 3 shares the 3-token suffix [p2, p1, sampled].
+    for end in (3..=cur_len - 2).rev() {
+        if tokens[end] != sampled || tokens[end - 1] != p1 || tokens[end - 2] != p2 { continue; }
+        if check_hit3 && end <= cur_len - 5 && nh3 < 2 {
+            hits3[nh3] = end + 1;
+            nh3 += 1;
+        }
+        let max_d = 16.min(end).min(cur_len);
+        let mut ml = 3usize;
+        while ml < max_d && tokens[end - ml] == tokens[cur_len - ml] {
+            ml += 1;
+        }
+        if ml < 4 { continue; }
+        let avail = cur_len - 1 - end;
+        let copy_max = 48.min(avail);
+        let take = copy_max.min(max_draft);
+        for (idx, &n) in ORDERS.iter().enumerate() {
+            if ml < n || end < n || cur_len <= n + 1 { continue; }
+            if clean[idx].is_some() { continue; }
+            if !eos.is_empty() && tokens[end + 1..end + 1 + take].iter().any(|t| eos.contains(t)) {
+                if fallback[idx].is_none() {
+                    fallback[idx] = Some((end, take, copy_max));
+                }
+            } else {
+                clean[idx] = Some((end, take, copy_max));
+            }
+        }
+        if clean[0].is_some() { break; }
+    }
+
+    for (idx, &n) in ORDERS.iter().enumerate() {
         if cur_len <= n + 1 { continue; }
-        let d = ngram_simple_draft_eos(tokens, sampled, n, 48, max_draft, eos);
-        if d.len() >= n.min(4).min(max_draft) {
-            return (d, n);
+        if let Some((end, take, copy_max)) = clean[idx].or(fallback[idx]) {
+            if copy_max >= n.min(max_draft) && take >= n.min(4).min(max_draft) {
+                return (tokens[end + 1..end + 1 + take].to_vec(), n);
+            }
         }
     }
-    if cur_len > 10 && max_draft >= 4 {
-        let p = &tokens[cur_len - 2..cur_len];
-        let mut hits = [0usize; 2];
-        let mut nh = 0usize;
-        for j in (1..=cur_len - 7).rev() {
-            if tokens[j] == p[0] && tokens[j + 1] == p[1] && tokens[j + 2] == sampled {
-                hits[nh] = j + 3;
-                nh += 1;
-                if nh == 2 { break; }
-            }
-        }
-        if nh == 2 && hits[0] + 4 <= cur_len && hits[1] + 4 <= cur_len {
-            let avail = (cur_len - hits[0]).min(cur_len - hits[1]).min(max_draft);
-            let same = (0..avail).take_while(|&i| tokens[hits[0] + i] == tokens[hits[1] + i]).count();
-            if same >= 4 {
-                return (tokens[hits[0]..hits[0] + same].to_vec(), 3);
-            }
+    if check_hit3 && nh3 == 2 && hits3[0] + 4 <= cur_len && hits3[1] + 4 <= cur_len {
+        let avail = (cur_len - hits3[0]).min(cur_len - hits3[1]).min(max_draft);
+        let same = (0..avail).take_while(|&i| tokens[hits3[0] + i] == tokens[hits3[1] + i]).count();
+        if same >= 4 {
+            return (tokens[hits3[0]..hits3[0] + same].to_vec(), 3);
         }
     }
     (Vec::new(), 0)
@@ -1879,5 +1908,51 @@ mod tests {
         assert!(dtc.usable());
         let d = dtc.draft(&ctx, 4, 4);
         assert_eq!(d.first().copied(), Some(22), "ApexDtc must synthesize rename quote_parcel (22) at second occurrence, got {d:?}");
+    }
+
+    #[test]
+    fn suffix_single_pass_matches_multipass_reference() {
+        fn ref_multi(tokens: &[u32], sampled: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, usize) {
+            let cur_len = tokens.len();
+            if max_draft == 0 || cur_len < 6 { return (Vec::new(), 0); }
+            for n in [16usize, 12, 8, 6, 4] {
+                if cur_len <= n + 1 { continue; }
+                let d = ngram_simple_draft_eos(tokens, sampled, n, 48, max_draft, eos);
+                if d.len() >= n.min(4).min(max_draft) { return (d, n); }
+            }
+            if cur_len > 10 && max_draft >= 4 {
+                let p = &tokens[cur_len - 2..cur_len];
+                let mut hits = [0usize; 2];
+                let mut nh = 0usize;
+                for j in (1..=cur_len - 7).rev() {
+                    if tokens[j] == p[0] && tokens[j + 1] == p[1] && tokens[j + 2] == sampled {
+                        hits[nh] = j + 3;
+                        nh += 1;
+                        if nh == 2 { break; }
+                    }
+                }
+                if nh == 2 && hits[0] + 4 <= cur_len && hits[1] + 4 <= cur_len {
+                    let avail = (cur_len - hits[0]).min(cur_len - hits[1]).min(max_draft);
+                    let same = (0..avail).take_while(|&i| tokens[hits[0] + i] == tokens[hits[1] + i]).count();
+                    if same >= 4 { return (tokens[hits[0]..hits[0] + same].to_vec(), 3); }
+                }
+            }
+            (Vec::new(), 0)
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as u32) % 9
+        };
+        for case in 0..80 {
+            let len = 5 + (case % 90);
+            let toks: Vec<u32> = (0..len).map(|_| next_u32()).collect();
+            let sampled = next_u32();
+            let max_d = 1 + (case % 16);
+            let eos = if case % 3 == 0 { [8u32].as_slice() } else { &[] };
+            assert_eq!(suffix_draft_with_order(&toks, sampled, max_d, eos), ref_multi(&toks, sampled, max_d, eos), "case {case}");
+        }
     }
 }

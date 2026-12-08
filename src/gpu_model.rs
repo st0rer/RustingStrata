@@ -36,6 +36,7 @@ use std::time::Duration;
 
 /// Hits and misses of one layer's routing read from the mailbox (a slot < 0 is an expert on the CPU). R1 prints
 /// their sum per run; `record` and the hit rate use the same numbers.
+#[cfg(test)]
 fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
     let misses = routing.iter().filter(|x| x.2 < 0).count();
     (routing.len() - misses, misses)
@@ -3239,8 +3240,14 @@ impl<'a> GpuModel<'a> {
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
     pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        static DFLASH_BLOCK_OV: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+            std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok())
+        });
+        static DFLASH_STEPS_OV: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("STRATA_DFLASH_STEPS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4)
+        });
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
-        let ov = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok());
+        let ov = *DFLASH_BLOCK_OV;
         let max_k = self.tail().dflash.as_ref().map_or(0, |df| {
             let blk = match ov {
                 Some(v) => v,
@@ -3305,11 +3312,7 @@ impl<'a> GpuModel<'a> {
             }
             // Optional looped multi-step DFlash refinement (`STRATA_DFLASH_STEPS=2..4`): re-anchors the prefix of
             // the diffusion block with Pass-1 predicted embeddings and re-runs the shared 6-layer block drafter.
-            let refine_steps = std::env::var("STRATA_DFLASH_STEPS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .clamp(1, 4);
+            let refine_steps = *DFLASH_STEPS_OV;
             if greedy && refine_steps > 1 && k_eff >= 4 {
                 let ne_df = t_emb.len();
                 let short_ids = if use_short { df.short.as_ref().map(|s| s.ids.as_slice()) } else { None };
@@ -3916,13 +3919,13 @@ impl<'a> GpuModel<'a> {
             self.hits += c.n_expert_used * nt;
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
-            let r = w.routing(c.n_layer);
+            let (mut raw, mut ids) = (Vec::new(), Vec::new());
+            let (hits, misses) = w.routing_tally(c.n_layer, &mut raw, &mut ids);
             self.mailbox_reads.set(self.mailbox_reads.get() + 1);
-            let (hits, misses) = tally(&r);
             self.hits += hits;
             self.misses += misses;
             debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-            cache.record(c.n_layer, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+            cache.record(c.n_layer, &ids);
         }
         Ok(d)
     }
@@ -4663,18 +4666,18 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            let (mut raw, mut ids) = (Vec::new(), Vec::with_capacity(k * TMAX));
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
                 if fast { self.hits += k * nt; continue; }
-                let r = w.routing(il);
+                let (hits, misses) = w.routing_tally(il, &mut raw, &mut ids);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
-                let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-                cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                cache.record(il, &ids);
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).

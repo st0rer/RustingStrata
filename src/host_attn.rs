@@ -310,7 +310,12 @@ fn pool() -> &'static rayon::ThreadPool {
     P.get_or_init(|| {
         let n = std::env::var("STRATA_HA_THREADS").ok().and_then(|v| v.parse().ok())
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
-        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("host-attn-{i}")).build().unwrap()
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("host-attn-{i}"))
+            .start_handler(|_| crate::ops::enable_ftz_daz())
+            .build()
+            .unwrap()
     })
 }
 

@@ -1081,7 +1081,13 @@ struct ImageInput {
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
 /// `threads`: that size is for that load only.
 fn global_pool(n: usize) {
-    if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
+    rusting_strata::ops::enable_ftz_daz();
+    if rayon::current_thread_index().is_none() {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .start_handler(|_| rusting_strata::ops::enable_ftz_daz())
+            .build_global();
+    }
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -2793,6 +2799,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
+                let _ = c.set_nodelay(true);
                 if stop.load(Relaxed) {
                     let b = json!({"error": {"message": "server is stopping, retry later", "type": "overloaded_error"}}).to_string();
                     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
@@ -3079,6 +3086,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
                 let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
                     Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
+                        .start_handler(|_| rusting_strata::ops::enable_ftz_daz())
                         .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
                     None => serve_model(&p, engine.clone(), &s, &mut w),
                 });
@@ -4493,8 +4501,8 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
 /// Reply text without the thinking part (the template drops it from history too).
 /// Streams one (reasoning, answer) pair as `reasoning_content` and `content` deltas.
 fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value, (r, a): (String, String)) -> anyhow::Result<()> {
-    if !r.is_empty() { write!(w, "data: {}\n\n", chunk(json!({"reasoning_content": r}), None))?; }
-    if !a.is_empty() { write!(w, "data: {}\n\n", chunk(json!({"content": a}), None))?; }
+    if !r.is_empty() { let s = format!("data: {}\n\n", chunk(json!({"reasoning_content": r}), None)); w.write_all(s.as_bytes())?; }
+    if !a.is_empty() { let s = format!("data: {}\n\n", chunk(json!({"content": a}), None)); w.write_all(s.as_bytes())?; }
     Ok(())
 }
 
@@ -5225,7 +5233,10 @@ fn open_browser(url: &str) {
 }
 
 /// One Messages API stream event.
-fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
+fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> {
+    let s = format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default());
+    Ok(w.write_all(s.as_bytes())?)
+}
 
 /// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
 fn split_think(open: bool, text: &str) -> (String, String) {
@@ -5363,7 +5374,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     let head_sent = q.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
     let send = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
         let b = v.to_string();
-        if head_sent { return Ok(write!(w, "data: {b}\n\n")?) }
+        if head_sent { return Ok(w.write_all(format!("data: {b}\n\n").as_bytes())?) }
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
@@ -5775,7 +5786,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         }
                         if tools && !anth {
                             for d in call_deltas(&tpl.partial_calls(&hold.text, &req.tools), &mut streamed, i) {
-                                write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
+                                let s = format!("data: {}\n\n", chunk(json!({"tool_calls": [d]}), None));
+                                w.write_all(s.as_bytes())?;
                                 last_stream_activity = Instant::now();
                             }
                         }
@@ -5886,7 +5898,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
                 match &calls {
-                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) { write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?; },
+                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) {
+                        let s = format!("data: {}\n\n", chunk(json!({"tool_calls": [d]}), None));
+                        w.write_all(s.as_bytes())?;
+                    },
                     // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
                     None => {
                         let (r, a) = think.feed(hold.rest());
@@ -5897,7 +5912,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let mut last = chunk(json!({}), Some(finish));
                 last["usage"] = usage;
                 last["timings"] = timings;
-                Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
+                Ok(w.write_all(format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes())?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
                     let (r, a) = split_think(think_open, &hold.text);

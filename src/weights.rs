@@ -468,9 +468,13 @@ impl<'a> Weights<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn madvise(p: usize, n: usize, advice: i32) {
+fn madvise_ret(p: usize, n: usize, advice: i32) -> i32 {
     unsafe extern "C" { fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32; }
-    unsafe { madvise(p as *mut _, n, advice) };
+    unsafe { madvise(p as *mut _, n, advice) }
+}
+#[cfg(target_os = "linux")]
+fn madvise(p: usize, n: usize, advice: i32) {
+    let _ = madvise_ret(p, n, advice);
 }
 #[cfg(not(target_os = "linux"))]
 fn madvise(_: usize, _: usize, _: i32) {}
@@ -543,6 +547,17 @@ pub fn will_need(p: usize, n: usize) {
             a += l;
         }
     }
+}
+
+/// Faults and populates PTEs synchronously for startup `preload` on Linux 5.14+ (`MADV_POPULATE_READ = 22`),
+/// eliminating first-token minor page faults; falls back cleanly to `will_need` on older kernels or Windows.
+fn populate_read(p: usize, n: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let a = p & !4095;
+        if madvise_ret(a, p + n - a, 22) == 0 { return; }
+    }
+    will_need(p, n);
 }
 
 /// Bytes of the GGUF files this process has mapped now.
@@ -775,7 +790,7 @@ pub fn preload(b: &[u8], read: bool) {
             std::thread::scope(|s| for _ in 0..k { s.spawn(|| loop {
                 let a = next.fetch_add(2 << 20, std::sync::atomic::Ordering::Relaxed);
                 if a >= n { break; }
-                will_need(p + a, (2 << 20).min(n - a));
+                populate_read(p + a, (2 << 20).min(n - a));
             }); });
             PRELOADING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1087,8 +1102,32 @@ unsafe fn sgemm_nt_avx2(x: &[f32], w: &[f32], out: &mut [f32], m: usize, n: usiz
         t += 3;
     }
     while t < m {
-        for r in 0..n {
+        let xp = unsafe { x.as_ptr().add(t * k) };
+        let mut r = 0;
+        while r + 4 <= n {
+            let wp = [
+                unsafe { w.as_ptr().add(r * k) },
+                unsafe { w.as_ptr().add((r + 1) * k) },
+                unsafe { w.as_ptr().add((r + 2) * k) },
+                unsafe { w.as_ptr().add((r + 3) * k) },
+            ];
+            let mut c = [_mm256_setzero_ps(); 4];
+            let mut p = 0;
+            while p < k8 {
+                let xv = unsafe { _mm256_loadu_ps(xp.add(p)) };
+                for rj in 0..4 { c[rj] = _mm256_fmadd_ps(xv, unsafe { _mm256_loadu_ps(wp[rj].add(p)) }, c[rj]); }
+                p += 8;
+            }
+            for rj in 0..4 {
+                let mut sum = unsafe { hsum256(c[rj]) };
+                for q in k8..k { sum += unsafe { *xp.add(q) * *wp[rj].add(q) }; }
+                out[t * out_stride + r + rj] = sum * scale;
+            }
+            r += 4;
+        }
+        while r < n {
             out[t * out_stride + r] = dot(&x[t * k..(t + 1) * k], &w[r * k..(r + 1) * k]) * scale;
+            r += 1;
         }
         t += 1;
     }

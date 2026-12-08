@@ -1,5 +1,18 @@
 //! Scalar f32 reference math.
 
+/// Enables x86_64 MXCSR FTZ (bit 15) and DAZ (bit 6) on the calling thread to prevent 100+ cycle
+/// Haswell FP-assist microcode stalls on subnormal attention weights and near-zero activations.
+#[inline]
+pub fn enable_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut mxcsr = 0u32;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+        mxcsr |= (1 << 15) | (1 << 6);
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly, preserves_flags));
+    }
+}
+
 pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
@@ -98,17 +111,42 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     }
 }
 
+#[inline(always)]
+fn f32_total_key(v: f32) -> i32 {
+    let b = v.to_bits() as i32;
+    b ^ (((b >> 31) as u32) >> 1) as i32
+}
+
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
+    if k == 0 || p.is_empty() { return Vec::new(); }
     let mut idx: Vec<usize> = (0..p.len()).collect();
-    idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
-    idx.truncate(k);
+    let cmp = |&a: &usize, &b: &usize| p[b].total_cmp(&p[a]).then(a.cmp(&b));
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, cmp);
+        idx.truncate(k);
+    }
+    idx.sort_unstable_by(cmp);
     idx
 }
 
 /// Index of the largest value; the first one on ties (same order as `top_k`).
 pub fn argmax(x: &[f32]) -> usize {
-    (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b })
+    if x.len() <= 32 {
+        return (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b });
+    }
+    let ch = x.chunks_exact(16);
+    let tail = ch.remainder().iter().fold(i32::MIN, |a, &v| a.max(f32_total_key(v)));
+    let best = ch
+        .fold([i32::MIN; 16], |mut a, c| {
+            for j in 0..16 {
+                a[j] = a[j].max(f32_total_key(c[j]));
+            }
+            a
+        })
+        .into_iter()
+        .fold(tail, i32::max);
+    x.iter().position(|&v| f32_total_key(v) == best).unwrap_or(0)
 }
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
@@ -387,5 +425,23 @@ mod tests {
                 assert!((x - y).abs() < 1e-5, "pos {pos}: {x} vs {y}");
             }
         }
+    }
+
+    #[test]
+    fn argmax_and_top_k_match_total_cmp_ties_and_extremes() {
+        let mut v = vec![-12.5f32; 131];
+        v[17] = 3.25;
+        v[88] = 3.25; // tie -> must pick first (17)
+        assert_eq!(argmax(&v), 17);
+        assert_eq!(top_k(&v, 3), vec![17, 88, 0]);
+
+        let zeros = [-0.0f32; 65];
+        let mut z = zeros;
+        z[40] = 0.0; // +0.0 > -0.0 in total_cmp
+        assert_eq!(argmax(&z), 40);
+
+        let mut with_nan = vec![1e9f32; 70];
+        with_nan[51] = f32::NAN;
+        assert_eq!(argmax(&with_nan), 51);
     }
 }

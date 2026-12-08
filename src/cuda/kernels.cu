@@ -6429,7 +6429,16 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
     if (threadIdx.x == 0) mb[1] = T;  // also read by routing() after the token
     // No miss: nobody waits on this layer. Raise only the skip flag, without the ~4 us system fence.
     if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
-    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    // Vectorized 128-bit WC stores reduce PCIe write transactions 4x when mb+h_off and h are 16-byte aligned.
+    int n_elem = nh * T;
+    if (((((u64)h | (u64)(mb + h_off)) & 15ull) == 0ull) && ((n_elem & 3) == 0)) {
+        const uint4* hs = (const uint4*)h;
+        uint4* md = (uint4*)(mb + h_off);
+        int n4 = n_elem >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) md[i] = hs[i];
+    } else {
+        for (int i = threadIdx.x; i < n_elem; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
