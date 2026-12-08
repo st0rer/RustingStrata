@@ -39,6 +39,23 @@ const FLINT_RE: [&str; 3] = [
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_RAON` (KRAFTON Raon-1 mini): CJK runs, space-joined words, 3-digit groups, NFC normalized.
 const RAON_RE: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+/// Owned lightweight tokenizer adapter for speculative draft synthesis (`ApexDtc`).
+#[derive(Clone)]
+pub struct DtcTok {
+    inner: tokenizers::Tokenizer,
+    pieces: std::sync::Arc<Vec<String>>,
+}
+
+impl DtcTok {
+    pub fn piece(&self, id: u32) -> &str {
+        self.pieces.get(id as usize).map_or("", String::as_str)
+    }
+
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.inner.encode(text, false).map(|e| e.get_ids().to_vec()).unwrap_or_default()
+    }
+}
+
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     eos: Vec<u32>,
@@ -190,6 +207,15 @@ impl Tokenizer {
     pub fn token_bytes(&self, id: u32) -> &[u8] {
         let all = self.bytes.get_or_init(|| (0..self.vocab_size() as u32).map(|i| self.bytes_of(i)).collect());
         all.get(id as usize).map_or(&[], |b| b.as_slice())
+    }
+
+    /// Owned lightweight tokenizer handle for `ApexDtc` identifier-rename drafting.
+    pub fn dtc_tok(&self) -> DtcTok {
+        let bytes = self.bytes.get_or_init(|| (0..self.vocab_size() as u32).map(|i| self.bytes_of(i)).collect());
+        DtcTok {
+            inner: self.inner.clone(),
+            pieces: std::sync::Arc::new(bytes.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect()),
+        }
     }
 
     /// The bytes of each token for a grammar: none for a special token, which a grammar never takes.

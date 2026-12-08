@@ -53,8 +53,63 @@ impl Model<'_> {
     }
 }
 
+/// 2-way set-associative cache for decoded PLE `f32` rows (`per_layer_token_embd.weight`):
+/// avoids redundant disk/OS page reads and dequantization on hot 2-gram/3-gram rows with bit-exact output.
+struct PleCache {
+    sets: usize,
+    tags: Vec<u64>,
+    mru: Vec<u8>,
+    vals: Vec<f32>,
+    d: usize,
+}
+
+impl PleCache {
+    fn new(slots: usize, d: usize) -> Option<Self> {
+        if slots < 2 || d == 0 { return None; }
+        let sets = (slots / 2).next_power_of_two();
+        let total = sets * 2;
+        Some(Self { sets, tags: vec![0; total], mru: vec![0; sets], vals: vec![0.0; total * d], d })
+    }
+
+    #[inline]
+    fn set_of(&self, row: u64) -> usize {
+        ((row.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & (self.sets - 1)
+    }
+
+    fn get(&mut self, row: u64, dst: &mut [f32]) -> bool {
+        let s = self.set_of(row);
+        let key = row + 1;
+        for w in 0..2 {
+            let slot = 2 * s + w;
+            if self.tags[slot] == key {
+                self.mru[s] = w as u8;
+                dst.copy_from_slice(&self.vals[slot * self.d..(slot + 1) * self.d]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn put(&mut self, row: u64, src: &[f32]) {
+        let s = self.set_of(row);
+        let way = 1usize - (self.mru[s] as usize & 1);
+        let slot = 2 * s + way;
+        self.tags[slot] = row + 1;
+        self.vals[slot * self.d..(slot + 1) * self.d].copy_from_slice(src);
+        self.mru[s] = way as u8;
+    }
+}
+
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    cache: Option<std::sync::Mutex<PleCache>>,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -521,7 +576,12 @@ impl<'a> Model<'a> {
                 let (f, at) = g.file_of(i);
                 crate::weights::DirectRows::open(f, at, t.row_bytes())
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let cache_slots = std::env::var("STRATA_PLE_CACHE_ROWS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(16_384);
+            let cache = PleCache::new(cache_slots, cfg.n_embd_ple).map(std::sync::Mutex::new);
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct, cache };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -873,24 +933,37 @@ impl<'a> Model<'a> {
 
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
-        let rows = self.ple_rows(prev, token);
-        if rows.is_empty() { return Vec::new() }
         let mut emb = vec![0f32; self.cfg.n_embd];
-        self.ple_read(&rows, &mut emb);
+        self.ple_embed_into(prev, token, &mut emb);
+        if self.ple.is_none() { return Vec::new(); }
         emb
+    }
+
+    /// Write the PLE input of `token` directly into `out` (`out.len() == self.cfg.n_embd`) without allocating a `Vec`.
+    pub fn ple_embed_into(&self, prev: &mut [i64; 2], token: u32, out: &mut [f32]) {
+        let rows = self.ple_rows(prev, token);
+        if rows.is_empty() { return; }
+        self.ple_read(&rows, out);
     }
 
     pub fn ple_read(&self, rows: &[u64], out: &mut [f32]) {
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         debug_assert_eq!(out.len(), rows.len() * d, "ple_read: {} rows into {} values", rows.len(), out.len());
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        let ple = self.ple.as_ref();
+        let direct = ple.and_then(|p| p.direct.as_ref());
+        let mut cache = ple.and_then(|p| p.cache.as_ref()).and_then(|m| m.lock().ok());
         let mut buf = Vec::new();
-        for (r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(*r as usize, &mut buf)) {
+        for (&r, e) in rows.iter().zip(out.chunks_exact_mut(d)) {
+            if let Some(c) = cache.as_deref_mut() && c.get(r, e) {
+                continue;
+            }
+            match direct.map(|f| f.read(r as usize, &mut buf)) {
                 Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(*r as usize, e) }
-                None => table.row(*r as usize, e),
+                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
+                None => table.row(r as usize, e),
+            }
+            if let Some(c) = cache.as_deref_mut() {
+                c.put(r, e);
             }
         }
     }
@@ -2197,5 +2270,20 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ple_row_cache_hits_and_evicts_exact_bits() {
+        let mut c = PleCache::new(4, 3).unwrap();
+        let r10 = [1.25f32, -0.5, 3.75];
+        let r20 = [-2.0f32, 0.125, 4.5];
+        c.put(10, &r10);
+        c.put(20, &r20);
+        let mut got = [0.0f32; 3];
+        assert!(c.get(10, &mut got));
+        assert_eq!(got.map(f32::to_bits), r10.map(f32::to_bits));
+        assert!(c.get(20, &mut got));
+        assert_eq!(got.map(f32::to_bits), r20.map(f32::to_bits));
+        assert!(!c.get(30, &mut got));
     }
 }

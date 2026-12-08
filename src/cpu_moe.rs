@@ -3512,14 +3512,39 @@ pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
 }
 
+/// Cache-line padded atomic counter to prevent cross-core RFO false sharing on 18+ core Xeon ring buses.
+#[repr(align(64))]
+struct PaddedAtomic(std::sync::atomic::AtomicUsize);
+
+impl PaddedAtomic {
+    fn new(v: usize) -> Self { Self(std::sync::atomic::AtomicUsize::new(v)) }
+}
+
+impl std::ops::Deref for PaddedAtomic {
+    type Target = std::sync::atomic::AtomicUsize;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+trait AsAtomic { fn as_atomic(&self) -> &std::sync::atomic::AtomicUsize; }
+impl AsAtomic for std::sync::atomic::AtomicUsize {
+    fn as_atomic(&self) -> &std::sync::atomic::AtomicUsize { self }
+}
+impl AsAtomic for PaddedAtomic {
+    fn as_atomic(&self) -> &std::sync::atomic::AtomicUsize { &self.0 }
+}
+
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
-fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per_expert: usize) -> Option<(usize, usize)> {
+fn claim_down<A: AsAtomic>(
+    chunks: &[A],
+    cursor: &mut usize,
+    per_expert: usize,
+) -> Option<(usize, usize)> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let mut spins = 0u32;
     loop {
         let mut pending = false;
         for expert in (*cursor..chunks.len()).chain(0..*cursor) {
-            let count = &chunks[expert];
+            let count = chunks[expert].as_atomic();
             let mut left = count.load(Acquire);
             while left != 0 && left != usize::MAX {
                 match count.compare_exchange_weak(left, left - 1, Relaxed, Relaxed) {
@@ -3566,8 +3591,8 @@ pub struct DecodeExpertScratch {
     combined: Vec<f32>,
     input: Vec<Q8K>,
     activation: Vec<Q8K>,
-    left: Vec<std::sync::atomic::AtomicUsize>,
-    down_chunks: Vec<std::sync::atomic::AtomicUsize>,
+    left: Vec<PaddedAtomic>,
+    down_chunks: Vec<PaddedAtomic>,
 }
 
 impl DecodeExpertScratch {
@@ -3598,8 +3623,8 @@ impl DecodeExpertScratch {
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
         self.output.resize(self.output.len().max(k * ne), 0.0);
         self.activation.resize_with(self.activation.len().max(k * blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
-        self.left.resize_with(self.left.len().max(k), || AtomicUsize::new(0));
-        self.down_chunks.resize_with(self.down_chunks.len().max(k), || AtomicUsize::new(0));
+        self.left.resize_with(self.left.len().max(k), || PaddedAtomic::new(0));
+        self.down_chunks.resize_with(self.down_chunks.len().max(k), || PaddedAtomic::new(0));
         let (left, down_chunks) = (&self.left[..k], &self.down_chunks[..k]);
         for counter in left { counter.store(ga, Relaxed); }
         for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
@@ -3728,16 +3753,18 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let (n, ff, ne, k) = (c.n_expert, c.n_ff_exp, c.n_embd, pairs.len());
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by_key(|&p| pairs[p].1);
-    let groups: Vec<&[usize]> = order.chunk_by(|&a, &b| pairs[a].1 == pairs[b].1).collect();
+    let mut groups: Vec<&[usize]> = order.chunk_by(|&a, &b| pairs[a].1 == pairs[b].1).collect();
+    // LPT scheduling (Veltra APEX_FLOW): largest token groups first so tail latency stays flat across 17-18 cores.
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
     let toks: Vec<Vec<usize>> = groups.iter().map(|g| g.iter().map(|&p| pairs[p].0).collect()).collect();
     let starts: Vec<usize> = groups.iter().scan(0, |a, g| { let s = *a; *a += g.len(); Some(s) }).collect();
     let ng = groups.len();
     let xq: Vec<Vec<Q8K>> = hs.par_iter().map(|x| quantize_q8k(x)).collect();
-    let (dg, dg4, dg8) = (int_dot(gate.ty).unwrap(), int_dot4(gate.ty), int_dot8(gate.ty));
+    let (dg, dg2, dg4, dg8) = (int_dot(gate.ty).unwrap(), int_dot2(gate.ty), int_dot4(gate.ty), int_dot8(gate.ty));
     // Eight tokens at a time read the activations with 128 added (`int_dot8_off`), where the type has that kernel.
     let dgo = int_dot16_off(gate.ty).zip(int_dot8_off(gate.ty));
     let xqf: Vec<Vec<Q8K>> = if dgo.is_some() { xq.par_iter().map(|x| x.iter().map(flip).collect()).collect() } else { Vec::new() };
-    let (dd, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
+    let (dd, dd2, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot2(down.ty), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
     const CH: usize = 32;
     let (ga, da) = ((2 * ff).div_ceil(CH), ne.div_ceil(CH));
     // tmp: per group, gate rows then up rows, each the group's tokens (as group_rows lays them out).
@@ -3745,8 +3772,8 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
     let mut dtmp = vec![0f32; k * ne];
     let (tp, dp) = (SendPtr(tmp.as_mut_ptr()), SendPtr(dtmp.as_mut_ptr()));
     let aq: Vec<std::sync::OnceLock<Vec<Vec<Q8K>>>> = (0..ng).map(|_| std::sync::OnceLock::new()).collect();
-    let left: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(ga)).collect();
-    let down_chunks: Vec<AtomicUsize> = (0..ng).map(|_| AtomicUsize::new(usize::MAX)).collect();
+    let left: Vec<PaddedAtomic> = (0..ng).map(|_| PaddedAtomic::new(ga)).collect();
+    let down_chunks: Vec<PaddedAtomic> = (0..ng).map(|_| PaddedAtomic::new(usize::MAX)).collect();
     let next_a = AtomicUsize::new(0);
     let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
     on_pool(|| {
@@ -3757,10 +3784,25 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let (gi, ch) = (i / ga, i % ga);
             let (e, gl, at) = (pairs[groups[gi][0]].1, groups[gi].len(), starts[gi]);
             let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-            for r in ch * CH..((ch + 1) * CH).min(2 * ff) {
-                let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
-                let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
-                row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
+            let s_gu = ch * CH;
+            let e_gu = ((ch + 1) * CH).min(2 * ff);
+            if gl == 1 {
+                let x1 = &xq[toks[gi][0]][..];
+                if s_gu < ff {
+                    unsafe { dot_row_range(&ge.data, rbg, ge.scale, s_gu, e_gu.min(ff), x1, tp.0.add(2 * ff * at), dg, dg2); }
+                }
+                if e_gu > ff {
+                    unsafe { dot_row_range(&ue.data, rbg, ue.scale, s_gu.saturating_sub(ff), e_gu - ff, x1, tp.0.add(2 * ff * at + ff), dg, dg2); }
+                }
+            } else {
+                for r in s_gu..e_gu {
+                    let (t, rr, half_end) = if r < ff { (&ge, r, e_gu.min(ff)) } else { (&ue, r - ff, e_gu - ff) };
+                    if rr + 2 < half_end {
+                        unsafe { prefetch_row(t.data.as_ptr().add((rr + 2) * rbg), rbg); }
+                    }
+                    let o = unsafe { std::slice::from_raw_parts_mut(tp.0.add(2 * ff * at + r * gl), gl) };
+                    row_group(&t.data[rr * rbg..(rr + 1) * rbg], &toks[gi], &xq, o, t.scale, dg, dg4, dg8, dgo.map(|(a, b)| (a, b, &xqf[..])), None);
+                }
             }
             if left[gi].fetch_sub(1, AcqRel) == 1 {
                 let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
@@ -3774,10 +3816,19 @@ pub fn expert_rows_fused(m: &Model, il: usize, hs: &[Vec<f32>], pairs: &[(usize,
             let (e, gl, at) = (pairs[groups[gi][0]].1, groups[gi].len(), starts[gi]);
             let de = down.expert(e, n);
             let xs = aq[gi].get().unwrap();
-            let idx: Vec<usize> = (0..gl).collect();
-            for r in ch * CH..((ch + 1) * CH).min(ne) {
-                let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
-                row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+            let s_d = ch * CH;
+            let e_d = ((ch + 1) * CH).min(ne);
+            if gl == 1 {
+                unsafe { dot_row_range(&de.data, rbd, de.scale, s_d, e_d, &xs[0], dp.0.add(ne * at), dd, dd2); }
+            } else {
+                let idx: Vec<usize> = (0..gl).collect();
+                for r in s_d..e_d {
+                    if r + 2 < e_d {
+                        unsafe { prefetch_row(de.data.as_ptr().add((r + 2) * rbd), rbd); }
+                    }
+                    let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                    row_group(&de.data[r * rbd..(r + 1) * rbd], &idx, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+                }
             }
         }
     });

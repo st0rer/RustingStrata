@@ -917,6 +917,416 @@ pub fn ngram_cache_filter_vocab(cache: &mut NgramCacheMap, n_vocab: usize) -> us
 // Unified Drafter (`NgramDrafter`) owned by `GpuModel`
 // ---------------------------------------------------------------------------
 
+/// Codec interface used by `ApexDtc` to map token IDs <-> UTF-8 text spans for identifier-rename drafting.
+pub trait DtcCodec: Send + Sync {
+    fn piece(&self, id: u32) -> &[u8];
+    fn encode(&self, text: &str) -> Vec<u32>;
+}
+
+impl DtcCodec for crate::tokenizer::DtcTok {
+    fn piece(&self, id: u32) -> &[u8] { crate::tokenizer::DtcTok::piece(self, id).as_bytes() }
+    fn encode(&self, text: &str) -> Vec<u32> { crate::tokenizer::DtcTok::encode(self, text) }
+}
+
+/// Veltra `ApexDtc`: online diff-tracking source cursor + whole-word identifier rename synthesizer.
+/// Only affects proposed speculative drafts; target verification remains 100% lossless.
+pub struct ApexDtc {
+    codec: Option<std::sync::Arc<dyn DtcCodec>>,
+    done: usize,
+    start: usize,
+    cur: isize,
+    run: usize,
+    vrun: usize,
+    prerun: usize,
+    div: bool,
+    ds: usize,
+    doff: usize,
+    fol: Option<std::sync::Arc<DtcOcc>>,
+    fk: usize,
+    fsi: usize,
+    foi: usize,
+    fam: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), usize>,
+    fams: Vec<DtcFam>,
+    occ: std::collections::HashMap<usize, std::sync::Arc<DtcOcc>>,
+}
+
+struct DtcFam {
+    old_w: Vec<u8>,
+    seen: i32,
+    fail: i32,
+    need: i32,
+    bad: std::collections::HashSet<usize>,
+}
+
+struct DtcOcc {
+    old: Vec<u32>,
+    nw: Vec<u32>,
+    right: Option<u32>,
+    fam_idx: usize,
+}
+
+impl ApexDtc {
+    const K_G: usize = 3;
+    const K_W: usize = 48;
+    const K_MIN_RUN: usize = 8;
+    const K_RUN: usize = 3;
+    const K_ACQ: usize = 8;
+    const K_KEEP: usize = 8;
+    const K_RATIO: i32 = 2;
+    const K_MIN_WORD: usize = 3;
+    const K_MAX_OLD: usize = 48;
+    const K_MAX_NEW: usize = 64;
+    const K_MAX_FAM: usize = 64;
+
+    pub fn new(codec: Option<std::sync::Arc<dyn DtcCodec>>, start: usize) -> Self {
+        Self {
+            codec,
+            done: start,
+            start,
+            cur: -1,
+            run: 0,
+            vrun: 0,
+            prerun: 0,
+            div: false,
+            ds: 0,
+            doff: 0,
+            fol: None,
+            fk: 0,
+            fsi: 0,
+            foi: 0,
+            fam: std::collections::BTreeMap::new(),
+            fams: Vec::new(),
+            occ: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn reset(&mut self, start: usize) {
+        self.done = start;
+        self.start = start;
+        self.cur = -1;
+        self.run = 0;
+        self.vrun = 0;
+        self.prerun = 0;
+        self.div = false;
+        self.ds = 0;
+        self.doff = 0;
+        self.fol = None;
+        self.fk = 0;
+        self.fsi = 0;
+        self.foi = 0;
+        self.fam.clear();
+        self.fams.clear();
+        self.occ.clear();
+    }
+
+    pub fn feed(&mut self, ctx: &[u32]) {
+        while self.done < ctx.len() {
+            let q = self.done;
+            self.done += 1;
+            self.step(ctx, q);
+        }
+    }
+
+    /// Anchor cursor onto a suffix match of `m` tokens whose continuation starts at `src`.
+    pub fn anchor(&mut self, m: usize, src: usize) {
+        if self.fol.is_some() { return; }
+        let srci = src as isize;
+        if m >= Self::K_ACQ && (self.cur < 0 || self.div || (m > self.run && srci != self.cur)) {
+            self.cur = srci;
+            self.run = m;
+            self.vrun = m.min(8);
+            self.div = false;
+        } else if srci == self.cur && !self.div && m > self.run {
+            self.run = m;
+        }
+    }
+
+    pub fn usable(&self) -> bool { self.cur >= 0 && !self.div && self.run >= Self::K_RUN }
+
+    fn lookup(&self, ctx: &[u32], i: usize) -> Option<std::sync::Arc<DtcOcc>> {
+        if i >= ctx.len() { return None; }
+        let o = self.occ.get(&i)?;
+        let n = o.old.len();
+        if i + n > ctx.len() || &ctx[i..i + n] != o.old.as_slice() { return None; }
+        if n == 0 && o.right != Some(ctx[i]) { return None; }
+        let f = self.fams.get(o.fam_idx)?;
+        (f.seen >= f.need && f.seen > Self::K_RATIO * f.fail).then(|| std::sync::Arc::clone(o))
+    }
+
+    fn kept(&mut self, ctx: &[u32], end: usize) {
+        if end == 0 { return; }
+        let last = ctx[end - 1];
+        let max_n = self.vrun.min(8);
+        for n in 0..=max_n {
+            let pos = if n > 0 { if end < n { continue; } end - n } else { end - 1 };
+            let Some(o) = self.occ.get(&pos) else { continue };
+            if o.old.len() != n { continue; }
+            if n > 0 {
+                if pos + n > ctx.len() || &ctx[pos..pos + n] != o.old.as_slice() { continue; }
+            } else if o.right != Some(last) {
+                continue;
+            }
+            if let Some(f) = self.fams.get_mut(o.fam_idx) {
+                if f.bad.insert(pos) { f.fail += 1; }
+            }
+        }
+    }
+
+    fn step(&mut self, ctx: &[u32], q: usize) {
+        let t = ctx[q];
+        if let Some(r) = self.fol.clone() {
+            if self.fk < r.nw.len() && t == r.nw[self.fk] {
+                self.fk += 1;
+                self.run += 1;
+                if self.fk == r.nw.len() {
+                    self.cur = (self.fsi + r.old.len()) as isize;
+                    self.fol = None;
+                    self.vrun = 0;
+                    if let Some(f) = self.fams.get_mut(r.fam_idx) { f.seen += 1; }
+                }
+                return;
+            }
+            if let Some(f) = self.fams.get_mut(r.fam_idx) { f.fail += 1; }
+            self.fol = None;
+            self.div = true;
+            self.ds = self.fsi;
+            self.doff = self.foi;
+            self.prerun = self.run.saturating_sub(self.fk);
+            self.run = 0;
+        }
+        if self.cur >= 0 && !self.div {
+            let cu = self.cur as usize;
+            if let Some(r) = self.lookup(&ctx[..q], cu) {
+                let valid = !(r.old.is_empty() && !r.nw.is_empty() && t != r.nw[0]);
+                if valid && !r.nw.is_empty() && t == r.nw[0] {
+                    self.fk = 1;
+                    self.fsi = cu;
+                    self.foi = q;
+                    self.run += 1;
+                    if r.nw.len() == 1 {
+                        self.cur = (cu + r.old.len()) as isize;
+                        self.fol = None;
+                        self.vrun = 0;
+                        if let Some(f) = self.fams.get_mut(r.fam_idx) { f.seen += 1; }
+                    } else {
+                        self.fol = Some(r);
+                    }
+                    return;
+                }
+                if r.nw.is_empty() {
+                    let n = r.old.len();
+                    if cu + n < q && ctx[cu + n] == t {
+                        if let Some(f) = self.fams.get_mut(r.fam_idx) { f.seen += 1; }
+                        self.cur = (cu + n + 1) as isize;
+                        self.run += 1;
+                        self.vrun = 1;
+                        return;
+                    }
+                }
+            }
+            if cu < q && ctx[cu] == t {
+                self.cur = (cu + 1) as isize;
+                self.run += 1;
+                self.vrun += 1;
+                if !self.occ.is_empty() { self.kept(ctx, cu + 1); }
+                return;
+            }
+            if cu >= q {
+                self.cur = -1;
+                self.run = 0;
+                return;
+            }
+            self.div = true;
+            self.ds = cu;
+            self.doff = q;
+            self.prerun = self.run;
+            self.run = 0;
+        }
+        if !self.div { return; }
+        let oe = q + 1;
+        if oe >= self.doff + Self::K_G && self.doff >= Self::K_G {
+            let max_j = (self.ds + Self::K_W).min(self.doff - Self::K_G);
+            let needle = &ctx[oe - Self::K_G..oe];
+            if self.ds <= max_j {
+                for j in self.ds..=max_j {
+                    if &ctx[j..j + Self::K_G] != needle { continue; }
+                    let (no, nn) = (j - self.ds, (oe - Self::K_G) - self.doff);
+                    let mut a = 0usize;
+                    while a < no && a < nn && ctx[self.ds + a] == ctx[self.doff + a] { a += 1; }
+                    let mut b = 0usize;
+                    while b < no - a && b < nn - a && ctx[j - 1 - b] == ctx[oe - Self::K_G - 1 - b] { b += 1; }
+                    if (no > a + b || nn > a + b) && self.prerun >= Self::K_MIN_RUN {
+                        self.textlearn(ctx, self.ds + a, no - a - b, self.doff + a, nn - a - b);
+                    }
+                    self.cur = (j + Self::K_G) as isize;
+                    self.run = if self.prerun >= Self::K_MIN_RUN { Self::K_KEEP + Self::K_G } else { Self::K_G };
+                    self.vrun = Self::K_G;
+                    self.div = false;
+                    break;
+                }
+            }
+        }
+        if self.div && oe > self.doff + Self::K_W + Self::K_G {
+            self.div = false;
+            self.cur = -1;
+            self.run = 0;
+        }
+    }
+
+    fn isw(b: u8) -> bool { b >= 0x80 || b.is_ascii_alphanumeric() || b == b'_' }
+
+    fn bytes_of(&self, ids: &[u32]) -> Vec<u8> {
+        let Some(c) = &self.codec else { return Vec::new(); };
+        let mut out = Vec::new();
+        for &id in ids { out.extend_from_slice(c.piece(id)); }
+        out
+    }
+
+    fn findw(data: &[u8], w: &[u8], mut frm: usize) -> Option<usize> {
+        if w.is_empty() || frm + w.len() > data.len() { return None; }
+        while let Some(rel) = data[frm..].windows(w.len()).position(|win| win == w) {
+            let b = frm + rel;
+            let e = b + w.len();
+            let wl = b == 0 || !Self::isw(data[b - 1]) || !Self::isw(w[0]);
+            let wr = e == data.len() || !Self::isw(data[e]) || !Self::isw(w[w.len() - 1]);
+            if wl && wr { return Some(b); }
+            frm = b + 1;
+            if frm + w.len() > data.len() { break; }
+        }
+        None
+    }
+
+    fn textlearn(&mut self, ctx: &[u32], x: usize, no: usize, y: usize, nn: usize) {
+        if self.codec.is_none() || self.fams.len() >= Self::K_MAX_FAM { return; }
+        let c = 3usize.min(x).min(y);
+        let r = 2usize.min(ctx.len().saturating_sub(y + nn)).min(y.saturating_sub(x + no));
+        let s_bytes = self.bytes_of(&ctx[x - c..x + no + r]);
+        let mut d_ids = ctx[y - c..y + nn].to_vec();
+        d_ids.extend_from_slice(&ctx[x + no..x + no + r]);
+        let d_bytes = self.bytes_of(&d_ids);
+        let (ls, ld) = (s_bytes.len(), d_bytes.len());
+        let mut p = 0usize;
+        while p < ls && p < ld && s_bytes[p] == d_bytes[p] { p += 1; }
+        let mut q = 0usize;
+        while q < ls - p && q < ld - p && s_bytes[ls - 1 - q] == d_bytes[ld - 1 - q] { q += 1; }
+        while p > 0 && Self::isw(s_bytes[p - 1]) && ((p < ls && Self::isw(s_bytes[p])) || (p < ld && Self::isw(d_bytes[p]))) { p -= 1; }
+        while q > 0 && Self::isw(s_bytes[ls - q]) && ((ls > q && Self::isw(s_bytes[ls - q - 1])) || (ld > q && Self::isw(d_bytes[ld - q - 1]))) { q -= 1; }
+        if ls <= p + q || ld <= p + q { return; }
+        let wo = &s_bytes[p..ls - q];
+        let wn = &d_bytes[p..ld - q];
+        if wo.len() < Self::K_MIN_WORD || wo.len() > Self::K_MAX_OLD || wn.len() > Self::K_MAX_NEW { return; }
+        if !Self::isw(wo[0]) || !Self::isw(wo[wo.len() - 1]) { return; }
+        if !wo.iter().any(|&ch| ch.is_ascii_alphabetic() || ch == b'.' || ch >= 0x80) { return; }
+        let key = (wo.to_vec(), wn.to_vec());
+        if let Some(&idx) = self.fam.get(&key) {
+            self.fams[idx].seen += 1;
+            return;
+        }
+        for f in &mut self.fams {
+            if f.old_w.as_slice() == wo { f.fail += 1; }
+        }
+        let out_bytes = if y >= self.start { self.bytes_of(&ctx[self.start..y]) } else { Vec::new() };
+        let need = if Self::findw(&out_bytes, wo, 0).is_some() { 2 } else { 1 };
+        let fam_idx = self.fams.len();
+        self.fams.push(DtcFam { old_w: key.0.clone(), seen: 1, fail: 0, need, bad: std::collections::HashSet::new() });
+        self.fam.insert(key.clone(), fam_idx);
+        self.synth(ctx, fam_idx, &key.0, &key.1);
+    }
+
+    fn synth(&mut self, ctx: &[u32], fam_idx: usize, wo: &[u8], wn: &[u8]) {
+        let Some(codec) = self.codec.clone() else { return; };
+        let mut off = Vec::with_capacity(ctx.len() + 1);
+        let mut data = Vec::new();
+        for &t in ctx {
+            off.push(data.len());
+            data.extend_from_slice(codec.piece(t));
+        }
+        off.push(data.len());
+        let mut pos = 0usize;
+        while let Some(b) = Self::findw(&data, wo, pos) {
+            let e = b + wo.len();
+            let x = off.partition_point(|&o| o <= b).saturating_sub(1);
+            let y = off.partition_point(|&o| o < e);
+            if y <= x || y > ctx.len() { break; }
+            let old = &ctx[x..y];
+            let mut merged = Vec::with_capacity((b - off[x]) + wn.len() + (off[y] - e));
+            merged.extend_from_slice(&data[off[x]..b]);
+            merged.extend_from_slice(wn);
+            merged.extend_from_slice(&data[e..off[y]]);
+            if let Ok(text) = std::str::from_utf8(&merged) {
+                let nw = codec.encode(text);
+                let (no, nn) = (old.len(), nw.len());
+                let mut a = 0usize;
+                while a < no && a < nn && old[a] == nw[a] { a += 1; }
+                let mut c = 0usize;
+                while c < no - a && c < nn - a && old[no - 1 - c] == nw[nn - 1 - c] { c += 1; }
+                if (no > a + c || nn > a + c) && x + a < ctx.len() {
+                    let old_s = old[a..no - c].to_vec();
+                    let right = old_s.is_empty().then_some(ctx[x + a]);
+                    self.occ.insert(x + a, std::sync::Arc::new(DtcOcc {
+                        old: old_s,
+                        nw: nw[a..nn - c].to_vec(),
+                        right,
+                        fam_idx,
+                    }));
+                }
+            }
+            pos = b + wo.len();
+        }
+    }
+
+    pub fn draft(&self, ctx: &[u32], k: usize, probe: usize) -> Vec<u32> {
+        if !self.usable() || k == 0 || ctx.is_empty() { return Vec::new(); }
+        let from = self.cur as usize;
+        if from >= ctx.len() { return Vec::new(); }
+        let mut out = Vec::with_capacity(k);
+        let mut i = from;
+        let mut period = ctx.len() - from;
+        let mut ins: Option<usize> = None;
+        let mut cut: Option<usize> = None;
+        if let Some(r) = &self.fol {
+            if from == self.cur as usize && self.fk < r.nw.len() {
+                out.extend_from_slice(&r.nw[self.fk..]);
+                i += r.old.len();
+                period = ctx.len().saturating_sub(i);
+                if r.old.is_empty() { ins = Some(i); }
+            }
+        }
+        if period == 0 { period = ctx.len() - from; }
+        while out.len() < k {
+            if i >= ctx.len() {
+                out.push(ctx[from + (i - from) % period]);
+                i += 1;
+                continue;
+            }
+            if let Some(r) = self.lookup(ctx, i) {
+                if !r.old.is_empty() || ins != Some(i) {
+                    out.extend_from_slice(&r.nw);
+                    if cut.is_none() && self.fams.get(r.fam_idx).is_some_and(|f| f.seen < 2) {
+                        cut = Some(out.len() + probe);
+                    }
+                    if !r.old.is_empty() { i += r.old.len(); } else { ins = Some(i); }
+                    continue;
+                }
+            }
+            out.push(ctx[i]);
+            i += 1;
+        }
+        if let Some(c) = cut { out.truncate(k.min(c)); } else { out.truncate(k); }
+        out
+    }
+}
+
+/// Locate the most recent end index (after `order` matching tokens ending with `sampled`) in `history`.
+fn find_suffix_src_end(history: &[u32], sampled: u32, order: usize) -> Option<usize> {
+    if order < 2 || history.len() < order { return None; }
+    let tail = &history[history.len() - (order - 1)..];
+    let limit = history.len() - (order - 1);
+    (0..limit).rev().find(|&p| {
+        history[p..p + order - 1] == *tail && history.get(p + order - 1) == Some(&sampled)
+    }).map(|p| p + order)
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
@@ -938,6 +1348,7 @@ pub struct NgramDrafter {
     apex_cost: [f64; 17],
     apex_ms1: f64,
     apex_last: Vec<u32>,
+    dtc: Option<ApexDtc>,
 }
 
 const APEX_COST_DEFAULT: [f64; 17] = [
@@ -988,6 +1399,9 @@ impl NgramDrafter {
             .types
             .contains(&SpecType::NgramMod)
             .then(|| NgramMod::new(cfg.mod_n_match, cfg.mod_n_min, cfg.draft_max));
+        let dtc_on = std::env::var_os("STRATA_APEX_DTC").is_none_or(|v| v != "0");
+        let codec: Option<std::sync::Arc<dyn DtcCodec>> = tok.map(|t| std::sync::Arc::new(t.dtc_tok()) as std::sync::Arc<dyn DtcCodec>);
+        let dtc = dtc_on.then(|| ApexDtc::new(codec, 0));
 
         Ok(Self {
             cfg,
@@ -1009,6 +1423,7 @@ impl NgramDrafter {
             apex_cost: APEX_COST_DEFAULT,
             apex_ms1: 0.0,
             apex_last: Vec::new(),
+            dtc,
         })
     }
 
@@ -1040,11 +1455,15 @@ impl NgramDrafter {
         if let Some(m) = &mut self.map_k4v {
             m.begin(&[]);
         }
+        if let Some(d) = &mut self.dtc {
+            d.reset(0);
+        }
     }
 
     /// Initialize or replace history with `prompt` (called by `prefill` and `prefill_cached`).
     pub fn begin(&mut self, prompt: &[u32]) {
-        if !prompt.starts_with(&self.history) {
+        let fresh = !prompt.starts_with(&self.history);
+        if fresh {
             self.flush_dynamic_context();
             self.nc_context.clear();
             self.cache_size = 0;
@@ -1055,6 +1474,10 @@ impl NgramDrafter {
         self.last_draft_len = 0;
         self.last_matched_n = 0;
         self.short_cooldown = 0;
+        if let Some(d) = &mut self.dtc {
+            if fresh { d.reset(prompt.len()); }
+            d.feed(&self.history);
+        }
         if let Some(m) = &mut self.map_k {
             m.begin(&self.history);
         }
@@ -1204,6 +1627,25 @@ impl NgramDrafter {
         if let Some(pos) = out.iter().position(|t| self.eos.contains(t)) {
             out.truncate(pos + 1);
         }
+        if let Some(dtc) = self.dtc.as_mut() {
+            dtc.feed(&self.history);
+            if self.last_matched_n >= 8 {
+                if let Some(src_end) = find_suffix_src_end(&self.history, sampled, self.last_matched_n) {
+                    dtc.anchor(self.last_matched_n, src_end);
+                }
+            }
+            if out.is_empty() && dtc.usable() {
+                let mut ctx = self.history.clone();
+                ctx.push(sampled);
+                dtc.feed(&ctx);
+                let dtc_draft = dtc.draft(&ctx, cap, 4);
+                if !dtc_draft.is_empty() {
+                    self.last_used = Some(SpecType::Suffix);
+                    self.last_matched_n = dtc.run.min(16);
+                    out = dtc_draft;
+                }
+            }
+        }
         if self.cfg.n_vocab > 0 {
             if let Some(pos) = out.iter().position(|&t| (t as usize) >= self.cfg.n_vocab) {
                 out.truncate(pos);
@@ -1258,6 +1700,9 @@ impl NgramDrafter {
             _ => {}
         }
         self.history.extend_from_slice(accepted_tokens);
+        if let Some(dtc) = self.dtc.as_mut() {
+            dtc.feed(&self.history);
+        }
     }
 
     /// Persist the dynamic lookup cache to disk if configured.
@@ -1395,5 +1840,44 @@ mod tests {
         d.begin(&hist);
         let trimmed = d.draft(8, 12);
         assert!(trimmed.len() < 12, "expected ApexChain cost-aware trim below 12, got {}", trimmed.len());
+    }
+
+    #[test]
+    fn apex_dtc_bridges_inline_edit_and_synthesizes_rename() {
+        struct WordTok(Vec<String>);
+        impl DtcCodec for WordTok {
+            fn piece(&self, id: u32) -> &[u8] {
+                self.0.get(id as usize).map_or(b"", String::as_bytes)
+            }
+            fn encode(&self, text: &str) -> Vec<u32> {
+                text.split(' ')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|w| {
+                        let key = format!(" {w}");
+                        self.0.iter().position(|v| v == &key).map(|i| i as u32)
+                    })
+                    .collect()
+            }
+        }
+        let mut vocab: Vec<String> = (0..21).map(|i| format!(" w{i}")).collect();
+        vocab.push(" parcel_price".into()); // 21
+        vocab.push(" quote_parcel".into()); // 22
+        let codec = std::sync::Arc::new(WordTok(vocab));
+        let mut prompt: Vec<u32> = (1..=10).collect();
+        prompt.push(21);
+        prompt.extend([11, 12, 13, 21, 14, 15, 16, 17, 18]);
+
+        let mut dtc = ApexDtc::new(Some(codec), prompt.len());
+        dtc.feed(&prompt);
+        let mut ctx = prompt.clone();
+        ctx.extend(1..=10);
+        dtc.feed(&ctx);
+        dtc.anchor(10, 10);
+        assert!(dtc.usable());
+        ctx.extend([22, 11, 12, 13]);
+        dtc.feed(&ctx);
+        assert!(dtc.usable());
+        let d = dtc.draft(&ctx, 4, 4);
+        assert_eq!(d.first().copied(), Some(22), "ApexDtc must synthesize rename quote_parcel (22) at second occurrence, got {d:?}");
     }
 }

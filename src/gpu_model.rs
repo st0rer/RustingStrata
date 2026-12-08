@@ -1892,10 +1892,12 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&rows.iter().flat_map(|r| self.m.embed(r.1).repeat(hc)).collect::<Vec<f32>>(), &self.x, 0)?;
         if self.ple_ring.is_some() {
             // Each row's PLE n-gram context is its own slot's (`put_embed` used the current slot's).
-            let pe: Vec<f32> = rows.iter().flat_map(|&(s, t, _)| {
+            let ne = self.m.cfg.n_embd;
+            let mut pe = vec![0.0f32; rows.len() * ne];
+            for (r, &(s, t, _)) in rows.iter().enumerate() {
                 let prev = if s == self.cur { &mut self.ple_prev } else { &mut self.seqs[s].ple_prev };
-                self.m.ple_embed(prev, t)
-            }).collect();
+                self.m.ple_embed_into(prev, t, &mut pe[r * ne..(r + 1) * ne]);
+            }
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
         let res = self.rows_pass(rows, &pos).and_then(|_| {
@@ -2097,7 +2099,11 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&emb, &self.x, 0)?;
         if self.ple_ring.is_some() {
             self.ple_undo = (self.ple_prev, tokens.to_vec());
-            let pe: Vec<f32> = tokens.iter().flat_map(|&t| self.m.ple_embed(&mut self.ple_prev, t)).collect();
+            let ne = self.m.cfg.n_embd;
+            let mut pe = vec![0.0f32; tokens.len() * ne];
+            for (i, &t) in tokens.iter().enumerate() {
+                self.m.ple_embed_into(&mut self.ple_prev, t, &mut pe[i * ne..(i + 1) * ne]);
+            }
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
         self.note_short_tokens(tokens);
@@ -4243,10 +4249,12 @@ impl<'a> GpuModel<'a> {
                         let (sel, sst) = match (qsa, &self.qsa) {
                             (Some(a), Some(b)) => {
                                 mv2(&a.qp, &a.kp, "iq", "ik")?;
-                                for (r, &(sl, _)) in self.rows.iter().enumerate() {
-                                    g.qsa_pool(at("ik", r, QSA_D), b.ring[sl].addr() + a.ring, a.pool[sl].addr(), a.kn.ptr, step + 8 * r as u64, 1, c.n_rot, c.rope_base, eps, 0)?;
-                                }
-                                g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
+                                g.batch(&mut || {
+                                    for (r, &(sl, _)) in self.rows.iter().enumerate() {
+                                        g.qsa_pool(at("ik", r, QSA_D), b.ring[sl].addr() + a.ring, a.pool[sl].addr(), a.kn.ptr, step + 8 * r as u64, 1, c.n_rot, c.rope_base, eps, 0)?;
+                                    }
+                                    g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)
+                                })?;
                                 for (r, &(sl, _)) in self.rows.iter().enumerate() {
                                     // rope_neox turns row t by position step[0] + t: one call a row, each at its own slot's.
                                     g.rope_neox(at("iqn", r, QSA_H * QSA_D), QSA_D, QSA_H, QSA_H, c.n_rot, rope + 8 * r as u64, c.rope_base)?;
@@ -4292,8 +4300,10 @@ impl<'a> GpuModel<'a> {
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
-                            g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, kd)?;
-                            g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
+                            g.batch(&mut || {
+                                g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, kd)?;
+                                g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)
+                            })?;
                             // An image row's query turns by its M-RoPE positions, as in attention.
                             match (self.mrope, c.mrope_sections) {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
