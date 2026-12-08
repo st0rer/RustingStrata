@@ -165,8 +165,9 @@ __device__ __forceinline__ float f8_e4m3_to_f32(u8 x) {
     return (x & 0x80u) ? -mag : mag;
 }
 template <> __device__ __forceinline__ void deq8<43>(const u8* b, int sub, float* o) {  // F8_E4M3
-    const u8* p = b + 8 * sub;
-    for (int i = 0; i < 8; i++) o[i] = f8_e4m3_to_f32(p[i]);
+    uint2 q = ldu64_cs(b + 8 * sub);
+    for (int i = 0; i < 4; i++) o[i] = f8_e4m3_to_f32((u8)(q.x >> (8 * i)));
+    for (int i = 0; i < 4; i++) o[4 + i] = f8_e4m3_to_f32((u8)(q.y >> (8 * i)));
 }
 template <> __device__ __forceinline__ void deq8<8>(const u8* b, int sub, float* o) {  // Q8_0, 8 blocks of 34
     const u8* p = b + 34 * (sub >> 2);
@@ -550,6 +551,16 @@ __device__ __forceinline__ uint2 ld8a2(const u8* p) {
     u32 sh = ((size_t)p & 2) * 8, a0 = ldu32(a), a1 = ldu32(a + 4), a2 = ldu32((const u8*)(((size_t)p + 7) & ~(size_t)3));
     return make_uint2(__funnelshift_r(a0, a1, sh), __funnelshift_r(a1, a2, sh));
 }
+// 3-input bitwise LUT (lop3.b32): (a & mask) | b in one PTX instruction (truth table 0xEA).
+__device__ __forceinline__ u32 lop3_or(u32 a, u32 mask, u32 b) {
+#if STRATA_HIP
+    return (a & mask) | b;
+#else
+    u32 r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(r) : "r"(a), "r"(mask), "r"(b));
+    return r;
+#endif
+}
 // Byte j of the result is 0xFF when bit j of s is set (j < 4).
 __device__ __forceinline__ u32 smask4(u32 s) { return ((s * 0x00204081u) & 0x01010101u) * 0xFFu; }
 // Bytes of g negated where s has bits: ~g + 1 per byte, one 32-bit add since no grid byte is 0 (no carries).
@@ -612,8 +623,8 @@ template <> struct QI<11> {  // Q3_K (110 bytes: rows 2-aligned)
         uint2 Q = ld8a2(q), H = ld8a2(h);
         u32 q0 = Q.x, q1 = Q.y, h0 = H.x, h1 = H.y;
         int qs = 2 * j, hb = 4 * n + j;  // value = 2 low bits + 4 * high bit - 4
-        lo = (int)__vsub4(((q0 >> qs) & 0x03030303u) | (((h0 >> hb) & 0x01010101u) << 2), 0x04040404u);
-        hi = (int)__vsub4(((q1 >> qs) & 0x03030303u) | (((h1 >> hb) & 0x01010101u) << 2), 0x04040404u);
+        lo = (int)__vsub4(lop3_or(q0 >> qs, 0x03030303u, ((h0 >> hb) << 2) & 0x04040404u), 0x04040404u);
+        hi = (int)__vsub4(lop3_or(q1 >> qs, 0x03030303u, ((h1 >> hb) << 2) & 0x04040404u), 0x04040404u);
     }
 };
 template <> struct QI<12> {  // Q4_K (144 bytes)
@@ -637,11 +648,11 @@ template <> struct QI<13> {  // Q5_K (176 bytes)
     static constexpr bool MIN = true;
     __device__ static void get(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
         int e = sub * 8, j = e >> 6, h = (e >> 5) & 1, l = e & 31, bit = 2 * j + h;
-        k4_dm<false>(b, bit, d, m);
+        k4_dm<true>(b, bit, d, m);
         const u8* qh = b + 16 + l;
         const u8* q = b + 48 + 32 * j + l;
-        lo = (int)(((ldu32_cs(q) >> (4 * h)) & 0x0F0F0F0Fu) | (((ldu32_cs(qh) >> bit) & 0x01010101u) << 4));
-        hi = (int)(((ldu32_cs(q + 4) >> (4 * h)) & 0x0F0F0F0Fu) | (((ldu32_cs(qh + 4) >> bit) & 0x01010101u) << 4));
+        lo = (int)lop3_or(ldu32_cs(q) >> (4 * h), 0x0F0F0F0Fu, ((ldu32_cs(qh) >> bit) << 4) & 0x10101010u);
+        hi = (int)lop3_or(ldu32_cs(q + 4) >> (4 * h), 0x0F0F0F0Fu, ((ldu32_cs(qh + 4) >> bit) << 4) & 0x10101010u);
     }
 };
 template <> struct QI<14> {  // Q6_K (210 bytes: rows 2-aligned)
@@ -654,8 +665,8 @@ template <> struct QI<14> {  // Q6_K (210 bytes: rows 2-aligned)
         uint2 L = ld8a2(ql), H = ld8a2(qh);
         u32 l0 = L.x, l1 = L.y, h0 = H.x, h1 = H.y;
         int ns = 4 * (qt >> 1), hs = 2 * qt;
-        u32 a = ((l0 >> ns) & 0x0F0F0F0Fu) | (((h0 >> hs) & 0x03030303u) << 4);
-        u32 c = ((l1 >> ns) & 0x0F0F0F0Fu) | (((h1 >> hs) & 0x03030303u) << 4);
+        u32 a = lop3_or(l0 >> ns, 0x0F0F0F0Fu, ((h0 >> hs) << 4) & 0x30303030u);
+        u32 c = lop3_or(l1 >> ns, 0x0F0F0F0Fu, ((h1 >> hs) << 4) & 0x30303030u);
         lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
     }
 };
@@ -670,8 +681,8 @@ __device__ __forceinline__ void h6_get(const H6& r, int qt, int t, int& lo, int&
     const uint2 L = qt & 1 ? r.l1 : r.l0;
     const int ns = 4 * (qt >> 1), hs = 2 * qt, j = (t >> 1) + 2 * qt;
     d = h2f((u16)r.d) * (float)(signed char)(((j & 4 ? r.s.y : r.s.x) >> (8 * (j & 3))) & 0xFF);
-    u32 a = ((L.x >> ns) & 0x0F0F0F0Fu) | (((r.h.x >> hs) & 0x03030303u) << 4);
-    u32 c = ((L.y >> ns) & 0x0F0F0F0Fu) | (((r.h.y >> hs) & 0x03030303u) << 4);
+    u32 a = lop3_or(L.x >> ns, 0x0F0F0F0Fu, ((r.h.x >> hs) << 4) & 0x30303030u);
+    u32 c = lop3_or(L.y >> ns, 0x0F0F0F0Fu, ((r.h.y >> hs) << 4) & 0x30303030u);
     lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
 }
 // IQ1: weight = dl * (g +- 1/8) = (dl / 8) * (8 g +- 1), an exact int8 in {-9, -7, -1, 1, 7, 9}.
@@ -1066,8 +1077,8 @@ template <> struct QR<8> {  // Q8_0: the scale and the 8 quant bytes as 2-byte l
     u32 d, a, b, c, e;
     __device__ __forceinline__ void load(const u8* p, int sub) {
         const u8* q = p + 34 * (sub >> 2);
-        d = ld16(q); q += 2 + (sub & 3) * 8;
-        a = ld16(q); b = ld16(q + 2); c = ld16(q + 4); e = ld16(q + 6);
+        d = ld16_cs(q); q += 2 + (sub & 3) * 8;
+        a = ld16_cs(q); b = ld16_cs(q + 2); c = ld16_cs(q + 4); e = ld16_cs(q + 6);
     }
     __device__ __forceinline__ void dec(int, int& lo, int& hi, float& dd, float&) const {
         dd = h2f((u16)d); lo = (int)(a | (b << 16)); hi = (int)(c | (e << 16));
@@ -1078,8 +1089,8 @@ template <> struct QR<12> {
     u32 dm, w0, w1, w2, q0, q1;
     __device__ __forceinline__ void load(const u8* p, int sub) {
         int e = sub * 8, j = e >> 6, l = e & 31;
-        dm = ldu32(p); w0 = ldu32(p + 4); w1 = ldu32(p + 8); w2 = ldu32(p + 12);
-        q0 = ldu32(p + 16 + 32 * j + l); q1 = ldu32(p + 20 + 32 * j + l);
+        dm = ldu32_cs(p); w0 = ldu32_cs(p + 4); w1 = ldu32_cs(p + 8); w2 = ldu32_cs(p + 12);
+        q0 = ldu32_cs(p + 16 + 32 * j + l); q1 = ldu32_cs(p + 20 + 32 * j + l);
     }
     __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const {
         int e = sub * 8, j = e >> 6, h = (e >> 5) & 1;
@@ -1092,15 +1103,15 @@ template <> struct QR<13> {
     u32 dm, w0, w1, w2, h0, h1, q0, q1;
     __device__ __forceinline__ void load(const u8* p, int sub) {
         int e = sub * 8, j = e >> 6, l = e & 31;
-        dm = ldu32(p); w0 = ldu32(p + 4); w1 = ldu32(p + 8); w2 = ldu32(p + 12);
-        h0 = ldu32(p + 16 + l); h1 = ldu32(p + 20 + l);
-        q0 = ldu32(p + 48 + 32 * j + l); q1 = ldu32(p + 52 + 32 * j + l);
+        dm = ldu32_cs(p); w0 = ldu32_cs(p + 4); w1 = ldu32_cs(p + 8); w2 = ldu32_cs(p + 12);
+        h0 = ldu32_cs(p + 16 + l); h1 = ldu32_cs(p + 20 + l);
+        q0 = ldu32_cs(p + 48 + 32 * j + l); q1 = ldu32_cs(p + 52 + 32 * j + l);
     }
     __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& d, float& m) const {
         int e = sub * 8, j = e >> 6, h = (e >> 5) & 1, bit = 2 * j + h;
         k4_dm_w(dm, w0, w1, w2, bit, d, m);
-        lo = (int)(((q0 >> (4 * h)) & 0x0F0F0F0Fu) | (((h0 >> bit) & 0x01010101u) << 4));
-        hi = (int)(((q1 >> (4 * h)) & 0x0F0F0F0Fu) | (((h1 >> bit) & 0x01010101u) << 4));
+        lo = (int)lop3_or(q0 >> (4 * h), 0x0F0F0F0Fu, ((h0 >> bit) << 4) & 0x10101010u);
+        hi = (int)lop3_or(q1 >> (4 * h), 0x0F0F0F0Fu, ((h1 >> bit) << 4) & 0x10101010u);
     }
 };
 
@@ -4993,11 +5004,41 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
     } else if constexpr (M == 2) {
         int w = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
-        float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[w / 2 + i];
-            int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
-            o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+        unsigned d = *(const u16*)(r + hd / 2 + 2 * (w / 32)) * 0x10001u;
+        // Pack nibbles (0..15) as f16 (1024 + q) via exponent 0x64, then sub 1032 and mul by d in f16x2 (no I2F).
+        auto deq_nib = [&](unsigned u, unsigned sel) {
+            unsigned h = __byte_perm(u, 0x64646464u, sel), out_h;
+#if STRATA_HIP
+            typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+            unsigned c64 = 0x64086408u;
+            f16x2 hh = *(f16x2*)&h, cc = *(f16x2*)&c64, dd = *(f16x2*)&d, rr;
+            rr[0] = (hh[0] - cc[0]) * dd[0];
+            rr[1] = (hh[1] - cc[1]) * dd[1];
+            out_h = *(unsigned*)&rr;
+#else
+            asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(h), "r"(0x64086408u));
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(out_h) : "r"(h), "r"(d));
+#endif
+            return out_h;
+        };
+        if (PER % 8 == 0 && hd % 64 == 0) {
+            for (int i = 0; i < PER / 8; i++) {
+                unsigned x = *(const unsigned*)(r + w / 2 + 4 * i);
+                unsigned lo = x & 0x0F0F0F0Fu, hi = (x >> 4) & 0x0F0F0F0Fu;
+                unsigned u0 = __byte_perm(lo, hi, 0x5140), u1 = __byte_perm(lo, hi, 0x7362);
+                o[4 * i]     = deq_nib(u0, 0x4140); o[4 * i + 1] = deq_nib(u0, 0x4342);
+                o[4 * i + 2] = deq_nib(u1, 0x4140); o[4 * i + 3] = deq_nib(u1, 0x4342);
+            }
+        } else if constexpr (PER == 4) {
+            unsigned x = *(const u16*)(r + w / 2);
+            unsigned u0 = __byte_perm(x & 0x0F0Fu, (x >> 4) & 0x0F0Fu, 0x5140);
+            o[0] = deq_nib(u0, 0x4140); o[1] = deq_nib(u0, 0x4342);
+        } else {
+            for (int i = 0; i < PER / 2; i++) {
+                unsigned b = r[w / 2 + i];
+                unsigned u0 = (b & 0x0Fu) | ((b & 0xF0u) << 4);
+                o[i] = deq_nib(u0, 0x4140);
+            }
         }
     } else if constexpr (M == 1) {
         int w = off % hd;
