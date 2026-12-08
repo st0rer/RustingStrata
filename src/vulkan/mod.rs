@@ -3,7 +3,7 @@
 //! command buffer, which a host copy or `sync` submits and waits for. Every op ends with a full compute and transfer
 //! barrier, which also orders it before the work of later submissions.
 
-use crate::backend::{ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, SAME_X};
+use crate::backend::{BATCHED, ATT_SPLITS, ATT_SPLITS_1, Backend, Buf, GpuTensor, SAME_X};
 use crate::quant::GgmlType;
 use anyhow::{Context, anyhow, ensure};
 use ash::vk;
@@ -44,7 +44,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_16", include_bytes!("spv/gemmi_16.spv")),
     ("gemmi_dp", include_bytes!("spv/gemmi_dp.spv")),
     ("gemmi_s", include_bytes!("spv/gemmi_s.spv")),
+    ("gemm_red", include_bytes!("spv/gemm_red.spv")),
     ("gemmi_s_16", include_bytes!("spv/gemmi_s_16.spv")),
+    ("gemmi_s2", include_bytes!("spv/gemmi_s2.spv")),
+    ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
@@ -54,6 +57,12 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
+    ("attn_sel", include_bytes!("spv/attn_sel.spv")),
+    ("vit_attn", include_bytes!("spv/vit_attn.spv")),
+    ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
+    ("vit_norm", include_bytes!("spv/vit_norm.spv")),
+    ("vit_bias", include_bytes!("spv/vit_bias.spv")),
+    ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
@@ -86,13 +95,20 @@ const SPV: &[(&str, &[u8])] = &[
     ("situ_q", include_bytes!("spv/situ_q.spv")),
     ("softcap", include_bytes!("spv/softcap.spv")),
     ("swiglu", include_bytes!("spv/swiglu.spv")),
+    ("swiglu_clamp", include_bytes!("spv/swiglu_clamp.spv")),
     // quant_xq under another name, so that it gets no barrier inside a batch: its output is read after the batch.
     ("swiglu_q", include_bytes!("spv/quant_xq.spv")),
 ];
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
-/// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, and a fixed q8 buffer for `<= TMAX` graphed forwards.
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>);
+/// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
+/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, std::sync::OnceLock<Buf>);
+
+/// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
+/// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
+const SPLIT_WG: usize = 448;
+const SPLIT_SCR: usize = SPLIT_WG * 64 * 64 * 4;
 
 /// The IQ lookup tables in one buffer, and the `tables.glsl` that names each at its offset from the buffer's address
 /// (spec constants 3 and 4). As GLSL const arrays the tables went to per-thread local memory on NVIDIA, which made
@@ -139,6 +155,8 @@ const BAR: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(7), 
 const BAR_AMD: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::from_raw(0xc7), vk::MemoryPropertyFlags::from_raw(0xc6),
     vk::MemoryPropertyFlags::from_raw(7), vk::MemoryPropertyFlags::from_raw(0xe), vk::MemoryPropertyFlags::from_raw(6)];
 
+/// How long a waiting submit polls its fence before it sleeps in the driver.
+const SPIN: std::time::Duration = std::time::Duration::from_micros(300);
 /// How long the host waits for a submission before it tells MoE combines still waiting for the CPU worker to give up
 /// (err[2], see `Inner::submit`).
 const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
@@ -169,6 +187,9 @@ struct Inner {
     wave64: bool,
     /// Use double-precision quantizer reciprocals (`RCP_D`, spec constant 13) on AMD devices even in wave32.
     rcp_d: bool,
+    /// Decode attention never switches to its long-context kernel (attn_decode_gqa): the AMD proprietary driver gives
+    /// NaN from it on Vega. AMD devices off RADV, unless STRATA_ATT_GQA_MIN is set.
+    gqa1: bool,
     /// VK_KHR_cooperative_matrix with the 16 x 16 x 16 f16 / f32 shape is enabled (`gemm_f`, `attn_prefill`).
     coop: bool,
     /// Without cooperative matrices: run the tiled `attn_prefill_tile` (one KV-head tile shared by 32 query/head tasks)
@@ -176,6 +197,9 @@ struct Inner {
     dp_tile: bool,
     /// Int8 cooperative matrix K-dimension (`32` for NVIDIA `16x16x32`, `16` for AMD RDNA3/3.5 `16x16x16`, `0` = off).
     coop_i8: u32,
+    /// Without int8 cooperative matrices, GEMMs of quantized weights run as gemmi_dp (int8 dot products), else as
+    /// gemm_f_dp (`gemm_raw`): false without hardware int8 dot products, except on RADV.
+    dp4: bool,
     /// VK_AMD_device_coherent_memory is enabled (the mailbox uses `BAR_AMD`).
     amd_coherent: bool,
     /// An AMD GPU without it: the CPU expert mailbox cannot work (the GPU caches it), so a timeout names the fix.
@@ -185,8 +209,10 @@ struct Inner {
     cr: Option<ash::ext::conditional_rendering::Device>,
     /// Specialization constant 0 of kernels that quantize x: llama.cpp q8_K numerics (`--llama-numerics`).
     llama: u32,
-    /// Specialization constant 15 of every kernel: KV cache mode (0 = f16, 1 = q8, 2 = q4).
-    kv_mode: u32,
+    /// Specialization constants 15 and 16 of every kernel: independent K and V cache modes
+    /// (0 = f16, 1 = q8, 2 = q4, 3 = q2, 4 = turbo4, 5 = turbo3, 6 = turbo2).
+    kv_k_mode: u32,
+    kv_v_mode: u32,
     /// `maxComputeSharedMemorySize` of the device (or STRATA_VK_SMEM_LIMIT, a test hook): no pipeline may need more
     /// `Workgroup` bytes than this (`Vk::pipeline`), or the driver accepts it and faults at dispatch (Xid 13 on Volta).
     smem_limit: u32,
@@ -363,7 +389,12 @@ fn features<'a>(f11: &'a mut vk::PhysicalDeviceVulkan11Features<'static>, f12: &
 impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
-        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
+        let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
+        // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
+        ensure!((kv_k_mode < 4 && kv_v_mode < 4) || std::env::var_os("STRATA_VK_TURBO").is_some(),
+            "--kv turbo* is not ready on Vulkan yet; use the CUDA backend or --kv q8/q4");
+        ensure!(!(crate::cuda::kv_mode() > 0 && crate::cuda::llama_numerics()), "--kv q8/q4/turbo* does not combine with --llama-numerics (its attention reads f16 KV)");
         // RADV hides VK_AMD_device_coherent_memory on RDNA4 (RX 9000) unless this driconf option is set, and without
         // it the GPU caches the CPU expert mailbox: MoE combines miss the worker's answer and wait until they give up.
         // Mesa reads the option from the environment when the device is created; other drivers ignore it.
@@ -395,7 +426,7 @@ impl Vk {
             unsafe { instance.destroy_instance(None) };
             return Err(anyhow!("no usable Vulkan device {device} ({} usable; {})", usable.len(), why.join("; "))).context("Vulkan init");
         };
-        eprintln!("vulkan device {device}: {name}");
+        crate::say!("vulkan device {device}: {name}");
         // ponytail: the instance leaks if device setup below fails; it is a one-time startup error.
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut sg)) };
@@ -420,6 +451,20 @@ impl Vk {
             else if shape(32, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 32 }
             else if shape(16, vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32) { 16 }
             else { 0 };
+        // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
+        // 4 x int8 dot instruction (Vega 10 / gfx900: it came with gfx906) has the driver emulate it. The AMD
+        // proprietary driver does that so slowly that its float GEMM is 11x faster there (issue #133: prefill 30 vs
+        // 340 tok/s on a Vega 56), so gemm_raw takes gemm_f_dp, as llama.cpp does. RADV keeps gemmi_dp there, as before
+        // 1.4.2: since gemm_f_dp became the default, a Vega 64 hangs in long agentic runs (issue #148). STRATA_VK_DP4=0
+        // or 1 overrides the choice.
+        let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp).push_next(&mut drv)) };
+        let dp4 = match std::env::var("STRATA_VK_DP4").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0 || drv.driver_id == vk::DriverId::MESA_RADV,
+        };
         // The tiled fallback needs a 1024-thread workgroup and 32 KB of shared memory (see attn_prefill_tile.comp).
         let dev_props = unsafe { instance.get_physical_device_properties(pd) };
         let limits = dev_props.limits;
@@ -438,7 +483,7 @@ impl Vk {
         };
         if amd_coherent { exts.push(ash::amd::device_coherent_memory::NAME.as_ptr()) }
         let amd_plain = !amd_coherent && unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x1002;
-        if amd_plain { eprintln!("warning: this AMD GPU has no VK_AMD_device_coherent_memory; experts on the CPU will make decode slow (the GPU \
+        if amd_plain { crate::say!("warning: this AMD GPU has no VK_AMD_device_coherent_memory; experts on the CPU will make decode slow (the GPU \
             does not see the CPU worker's answers in time)"); }
         let mut fcr = vk::PhysicalDeviceConditionalRenderingFeaturesEXT::default();
         let cond = has(ash::ext::conditional_rendering::NAME) && std::env::var_os("STRATA_VK_NO_COND").is_none() && {
@@ -468,9 +513,32 @@ impl Vk {
         let tf = unsafe { instance.get_physical_device_queue_family_properties(pd) }.iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
             .filter(|_| std::env::var_os("STRATA_VK_NO_TQ").is_none()).map(|i| i as u32);
-        let qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
-        let dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
-            .enabled_extension_names(&exts).push_next(&mut f), None) }.with_context(|| format!("create device {name}"))?;
+        // STRATA_VK_PRIORITY=low|medium|high: the compute queue's global priority, so a desktop on the same GPU stays
+        // smooth (low). Without the driver extension it is ignored with a warning.
+        let gp = std::env::var("STRATA_VK_PRIORITY").ok().and_then(|v| match v.as_str() {
+            "low" => Some(vk::QueueGlobalPriorityKHR::LOW),
+            "medium" => Some(vk::QueueGlobalPriorityKHR::MEDIUM),
+            "high" => Some(vk::QueueGlobalPriorityKHR::HIGH),
+            _ => { crate::say!("warning: STRATA_VK_PRIORITY={v} is not low, medium or high; ignored"); None }
+        });
+        let gp_ext = [ash::khr::global_priority::NAME, ash::ext::global_priority::NAME].into_iter().find(|n| has(n));
+        if gp.is_some() && gp_ext.is_none() { crate::say!("warning: this driver has no queue priorities; STRATA_VK_PRIORITY ignored"); }
+        let gp = gp.filter(|_| gp_ext.is_some());
+        let mut gpi = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default().global_priority(gp.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
+        let mut qi: Vec<_> = [qf].into_iter().chain(tf).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
+        let base_exts = exts.len();
+        if let (Some(_), Some(n)) = (gp, gp_ext) { qi[0] = qi[0].push_next(&mut gpi); exts.push(n.as_ptr()); }
+        let mut dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+            .enabled_extension_names(&exts).push_next(&mut f), None) };
+        if gp.is_some() && dev.is_err() {
+            // High priority may need privileges (VK_ERROR_NOT_PERMITTED): the default queue then.
+            crate::say!("warning: the driver refused STRATA_VK_PRIORITY ({:?}); default priority", dev.as_ref().err().unwrap());
+            qi[0] = vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio);
+            exts.truncate(base_exts);
+            dev = unsafe { instance.create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&qi)
+                .enabled_extension_names(&exts).push_next(&mut f), None) };
+        }
+        let dev = dev.with_context(|| format!("create device {name}"))?;
         let queue = unsafe { dev.get_device_queue(qf, 0) };
         let tq = tf.map(|f| unsafe { dev.get_device_queue(f, 0) });
         let tpool = unsafe { dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(tf.unwrap_or(qf)), None) }?;
@@ -483,11 +551,12 @@ impl Vk {
         // device with Xid 13). STRATA_VK_SMEM_LIMIT pretends the device reports another value, so a test can exercise
         // the refusal without a doctored shader.
         let mut smem_limit = unsafe { instance.get_physical_device_properties(pd) }.limits.max_compute_shared_memory_size;
-        // The AMD proprietary driver on Windows reports 32768 on RDNA3/4 cards (cooperative matrices), which really have
-        // 64 KB (issue #20; vulkaninfo agrees with the driver, Linux RADV reports 65536). No kernel needs more than 49152.
+        // The AMD proprietary driver on Windows reports 32768 on RDNA3/4 cards (cooperative matrices) and on GCN (Vega,
+        // issue #133), which really have 64 KB (issue #20; vulkaninfo agrees with the driver, Linux RADV reports 65536).
+        // No kernel needs more than 49152.
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
         unsafe { instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut drv)) };
-        if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && coop && smem_limit == 32768 { smem_limit = 49152; }
+        if drv.driver_id == vk::DriverId::AMD_PROPRIETARY && smem_limit == 32768 { smem_limit = 49152; }
         if let Ok(v) = std::env::var("STRATA_VK_SMEM_LIMIT") { smem_limit = v.parse().context("STRATA_VK_SMEM_LIMIT")?; }
         let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(qf);
         let pool = unsafe { dev.create_command_pool(&pool_info, None) }?;
@@ -502,7 +571,8 @@ impl Vk {
         let cr = cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &dev));
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, coop, dp_tile, coop_i8, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_mode: crate::cuda::kv_mode(), smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let gqa1 = rcp_d && drv.driver_id != vk::DriverId::MESA_RADV && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, igpu, gfx11, wave64, rcp_d, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -520,6 +590,7 @@ impl Vk {
             Buf::new(0, 0, ()),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
@@ -528,7 +599,7 @@ impl Vk {
         v.htod(&t, &v.2, 0)?;
         if v.0.cr.is_some() && !v.cond_test()? {
             v.0.st().no_cond = true;
-            eprintln!("note: Vulkan conditional rendering failed its self-test; a CPU expert worker that is slow on \
+            crate::say!("note: Vulkan conditional rendering failed its self-test; a CPU expert worker that is slow on \
                 a layer will be an error");
         }
         // One line with what the device has, so a pasted bug report shows it.
@@ -538,9 +609,10 @@ impl Vk {
         let yn = |b: bool| if b { "yes" } else { "no" };
         let amd = if v.0.amd_plain || v.0.amd_coherent { format!(", device-coherent memory {}", yn(v.0.amd_coherent)) } else { String::new() };
         let i8_s = match v.0.coop_i8 { 32 => "yes (16x16x32)", 16 => "yes (16x16x16)", _ => "no" };
-        eprintln!("vulkan: {name} ({} {}){amd}, cooperative matrix f16 {} int8 {i8_s}, conditional rendering {}, maxComputeSharedMemorySize {}",
-            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
-        if !v.0.coop { eprintln!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
+        let igpu_s = if v.0.igpu { ", iGPU unified" } else { "" };
+        crate::detail!("vulkan: {name} ({} {}){amd}{igpu_s}, cooperative matrix f16 {} int8 {i8_s}, int8 dot product {}, conditional rendering {}, maxComputeSharedMemorySize {}",
+            s(&drv.driver_name), s(&drv.driver_info), yn(v.0.coop), yn(v.0.dp4), yn(v.0.cr.is_some() && !v.0.st().no_cond), v.0.smem_limit);
+        if !v.0.coop { crate::detail!("vulkan: prefill attention: {} (no cooperative matrices)", if v.0.dp_tile { "tiled" } else { "per-query" }); }
         Ok(v)
     }
 
@@ -705,6 +777,8 @@ impl Inner {
             let e = st.err.2 as *mut u32;
             let give_up = if self.cr.is_some() && !st.no_cond { GIVE_UP } else { 8 * GIVE_UP };
             let t0 = std::time::Instant::now();
+            // A short round trip (a matvec of one token) ends before a sleeping thread would wake: poll first.
+            while t0.elapsed() < SPIN && !unsafe { self.dev.get_fence_status(st.fence) }? { std::hint::spin_loop(); }
             loop {
                 match unsafe { self.dev.wait_for_fences(&[st.fence], true, 20_000_000) } {
                     Err(vk::Result::TIMEOUT) => if t0.elapsed() >= give_up && !e.is_null() { unsafe { e.add(2).write_volatile(1) } },
@@ -810,15 +884,16 @@ impl Inner {
         if let Some(&p) = st.pipes.get(&(name, spec.to_vec())) { return Ok(p); }
         let code = SPV.iter().find(|s| s.0 == name).with_context(|| format!("no Vulkan kernel {name}"))?.1;
         // One choke point for Workgroup shared memory: the driver creates such a pipeline and faults at dispatch.
-        spv_smem::check_shared_memory(name, spec, self.kv_mode, self.smem_limit)?;
+        spv_smem::check_shared_memory(name, spec, self.kv_k_mode, self.kv_v_mode, self.smem_limit)?;
         let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
         let m = unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }?;
         let n = spec.len() as u32;
         let entries: Vec<_> = (0..n).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(4 * i).size(4))
             .chain([vk::SpecializationMapEntry::default().constant_id(15).offset(4 * n).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n + 4).size(4),
-                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 8).size(4)]).collect();
-        let data: Vec<u8> = spec.iter().chain([&self.kv_mode, &(self.wave64 as u32), &(self.rcp_d as u32)]).flat_map(|v| v.to_le_bytes()).collect();
+                    vk::SpecializationMapEntry::default().constant_id(16).offset(4 * n + 4).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(14).offset(4 * n + 8).size(4),
+                    vk::SpecializationMapEntry::default().constant_id(13).offset(4 * n + 12).size(4)]).collect();
+        let data: Vec<u8> = spec.iter().chain([&self.kv_k_mode, &self.kv_v_mode, &(self.wave64 as u32), &(self.rcp_d as u32)]).flat_map(|v| v.to_le_bytes()).collect();
         let si = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
         let mut sub = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&si);
@@ -867,20 +942,31 @@ impl Arg for f32 { fn put(&self, v: &mut Vec<u8>) { v.extend(self.to_le_bytes())
 impl Vk {
     /// As the CUDA one: both kernels run, the step decides which one works, then attn_merge combines the splits (and
     /// writes out quantized into xq when not null).
-    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
         ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
-        let (per, pz) = ((hd / 32) as u32, (nh * ATT_SPLITS * (hd + 2)) as u32);
+        let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
         if self.0.llama != 0 {  // one head per workgroup, merged as the attn_decode splits (empty ones weigh 0)
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
+        // gqa1: the one-head-per-block kernel at every position, the one tested clean on that driver.
+        let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
-        let args: [&dyn Arg; 14] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32)];
+        let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
         let wide = (nt >= 2) as u32;
         if gq_min != 0 { self.run("attn_decode", &[0, per, 1, 0, wide], [nh * nt, ATT_SPLITS_1, 1], &args)?; }
-        if gq_min != i32::MAX { self.run("attn_decode", &[0, per, g as u32, 1, wide], [nh / g * nt, ATT_SPLITS, 1], &args)?; }
-        self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &gq_min, &xq, &sink])
+        if gq_min != i32::MAX { self.run("attn_decode", &[0, per, g as u32, 1, wide], [nh / g * nt, splits, 1], &args)?; }
+        self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(splits as u32), &(ATT_SPLITS_1 as u32), &gq_min, &xq, &sink])
+    }
+    /// rms_norm with rope and (kc, or kvt with v) the K/V store; see rms_norm.comp.
+    fn rope_rows(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64, kvt: u64) -> anyhow::Result<()> {
+        if kc != 0 || (kvt != 0 && v != 0) {
+            let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+            ensure!(!turbo || n % 128 == 0, "turbo KV cache: head_dim {n} is not a multiple of 128");
+        }
+        let ts = (base as f64).powf(-2.0 / n_rot as f64);
+        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &ts, &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc, &kvt])
     }
     /// Record kernel `name` over `groups` workgroups with push constants `args`.
     fn run(&self, name: &'static str, spec: &[u32], groups: [usize; 3], args: &[&dyn Arg]) -> anyhow::Result<()> {
@@ -988,14 +1074,14 @@ impl Vk {
         ensure!(cols % 64 == 0, "{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name());
         if n_tiles == 0 { return Ok(()); }
         let (spec, grid, nk) = (self.wspec(ty), [rows.div_ceil(64), n_tiles, 1], (cols / 64) as u32);
-        let (same, act) = (act & SAME_X != 0, act & !(SAME_X | crate::backend::GEMM_ONLY_SMALL | crate::backend::GEMM_ONLY_LARGE));
+        let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         let mut q8 = self.q8_mutex(n_x, cols).lock().unwrap();
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);  // as on CUDA
         let reuse = same && q8.1 == key;
         // A gemm inside a batch cannot quantize x (the quantize and the gemm would not be ordered): when the cached
         // q8 rows are not x's (or, without SAME_X, may not be), use the f16 kernel (as on CUDA).
         let int8 = crate::cuda::Gpu::mmq(ty) && cols.is_multiple_of(128);
-        let f = !int8 || (!reuse && self.0.st().batch);
+        let f = !int8 || (!reuse && self.0.st().batch) || (self.0.coop_i8 == 0 && !self.0.dp4);
         // A dense GEMM of few workgroups runs as gemm_fs/gemmi_s (cooperative matrices only), 32 positions a
         // workgroup (as on CUDA).
         let sm = tiles == 0 && grid[0] * grid[1] < 112 && if f { self.0.coop } else { self.0.coop_i8 != 0 };
@@ -1013,6 +1099,23 @@ impl Vk {
         // Only SAME_X promises that x still holds what was quantized (as on CUDA).
         if !same { q8.1 = None; }
         let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        // A step of a batch of requests (at most 64 rows of x): gemmi_s, K split over ks workgroups so that the few
+        // weight-row tiles fill the device, each slice into the scratch, then gemm_red sums them (as gemmd on CUDA).
+        if batched && tiles == 0 && xrow == 0 && nd <= 64 && self.0.coop_i8 != 0 && !self.0.st().batch {
+            // More than 32 positions: gemmi_s2, one tile of 64, so each weight is decoded once.
+            let s2 = nd > 32;
+            let g = [rows.div_ceil(64), nd.div_ceil(if s2 { 64 } else { 32 }), 1];
+            let ks = (SPLIT_WG / (g[0] * g[1])).clamp(1, 8).min(nk as usize / 4).max(1);
+            let (sk, scr) = if ks > 1 { (ks, self.5.get_or_init(|| self.alloc(SPLIT_SCR).expect("split-K scratch")).addr()) } else { (1, y) };
+            let (ys, a) = if ks > 1 { (rows, 0) } else { (y_stride, act) };
+            let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &scr, &(nd as u32), &(ys as u32), tail[0], tail[1], &a, tail[3]];
+            self.run(match (s2, self.0.coop_i8 == 32) { (false, true) => "gemmi_s", (false, false) => "gemmi_s_16", (true, true) => "gemmi_s2", (true, false) => "gemmi_s2_16" }, &spec, [g[0], g[1], sk], &args)?;
+            if ks > 1 {
+                self.run("gemm_red", &[], [(rows * nd).div_ceil(256), 1, 1],
+                    &[&scr, &y, &(rows as u32), &(nd as u32), &(y_stride as u32), &(ks as u32), &act])?;
+            }
+            return Ok(());
+        }
         let args: [&dyn Arg; 11] = [&tiles, &wd, &xq, &xrow, &y, &(nd as u32), &(y_stride as u32), tail[0], tail[1], tail[2], tail[3]];
         let (gk, gks) = match self.0.coop_i8 { 32 => ("gemmi", "gemmi_s"), 16 => ("gemmi_16", "gemmi_s_16"), _ => ("gemmi_dp", "gemmi_dp") };
         self.run(if self.0.coop_i8 == 0 { "gemmi_dp" } else if sm { gks } else { gk }, &spec, grid, &args)?;
@@ -1032,6 +1135,8 @@ fn gemv_cols(llama: u32, ty: GgmlType, cols: usize) -> anyhow::Result<u32> {
 #[allow(unused_variables)]
 impl Backend for Vk {
     fn name(&self) -> &'static str { "vulkan" }
+    // The int8 GEMM runs only with int8 cooperative matrices or dot products (`gemm_raw`); tests pick the reference by it.
+    fn mmq(&self, ty: GgmlType) -> bool { (self.0.coop_i8 != 0 || self.0.dp4) && crate::cuda::Gpu::mmq(ty) }
     fn device(&self) -> String {
         let p = unsafe { self.0.instance.get_physical_device_properties(self.0.pd) };
         p.device_name_as_c_str().map_or(String::new(), |s| s.to_string_lossy().into_owned())
@@ -1043,6 +1148,7 @@ impl Backend for Vk {
             self.2.clone(),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
         Ok(Box::new(v))
@@ -1147,20 +1253,40 @@ impl Backend for Vk {
     }
 
     /// Free from `VK_EXT_memory_budget` when the driver has it, else the heap size less this backend's buffers.
+    /// On an iGPU (e.g. AMD Radeon 890M), `Inner::buffer` falls back from the small BIOS DEVICE_LOCAL carveout to the
+    /// unified HOST (GTT) heap, so sum all unique DEVICE+HOST heaps and cap `free` by available host RAM to avoid OOM.
     fn mem_info(&self) -> anyhow::Result<(usize, usize)> {
         let m = &self.0.mem;
-        let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
-            .context("no device-local heap")?;
-        let total = m.memory_heaps[h].size as usize;
-        if !self.0.budget { return Ok((total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum()), total)); }
-        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
-        unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
-        let _ = p;
-        Ok((b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize, total))
+        let heaps = if self.0.igpu {
+            igpu_heaps(m)
+        } else {
+            let h = (0..m.memory_heap_count as usize).find(|&h| m.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .context("no device-local heap")?;
+            vec![h]
+        };
+        anyhow::ensure!(!heaps.is_empty(), "no device-local heap");
+        let total: usize = heaps.iter().map(|&h| m.memory_heaps[h].size as usize).fold(0usize, usize::saturating_add);
+        let free = if !self.0.budget {
+            total.saturating_sub(self.0.st().bufs.values().map(|b| b.1).sum())
+        } else {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { self.0.instance.get_physical_device_memory_properties2(self.0.pd, &mut p) };
+            let _ = p;
+            heaps.iter().map(|&h| b.heap_budget[h].saturating_sub(b.heap_usage[h]) as usize).fold(0usize, usize::saturating_add)
+        };
+        let free = if self.0.igpu {
+            let capped = crate::memory::available_ram().map_or(free, |avail| free.min(avail as usize));
+            capped.min(total)
+        } else {
+            free.min(total)
+        };
+        Ok((free, total))
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.0.flush(&mut self.0.st()) }
+
+    fn batch_overlaps(&self) -> bool { true }
 
     /// A reusable command buffer per key, submitted without waiting. `STRATA_NO_GRAPH` runs `f` every time instead.
     fn batch(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -1234,6 +1360,14 @@ impl Backend for Vk {
         unsafe { self.0.dev.free_command_buffers(st.gpool, &[c]) };
         Ok(())
     }
+    fn graph_clear(&self) -> anyhow::Result<()> {
+        let mut st = self.0.st();
+        if st.graphs.is_empty() { return Ok(()) }
+        self.0.flush(&mut st)?;
+        let cs: Vec<_> = st.graphs.drain().map(|(_, c)| c).collect();
+        unsafe { self.0.dev.free_command_buffers(st.gpool, &cs) };
+        Ok(())
+    }
 
     fn moe_mailbox_optional(&self) -> bool { true }
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
@@ -1245,7 +1379,10 @@ impl Backend for Vk {
     }
     fn preflight(&self, types: &[GgmlType], verbose: bool) -> anyhow::Result<()> { Vk::preflight(self, types, verbose) }
     fn kv_words(&self, n: usize) -> usize {
-        match self.0.kv_mode { 0 => n, 1 => n * 17 / 32, 2 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+        match self.0.kv_k_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
+    }
+    fn kv_words_v(&self, n: usize) -> usize {
+        match self.0.kv_v_mode { 0 => n, 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => unreachable!() }
     }
 
     fn gemm(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32) -> anyhow::Result<()> {
@@ -1329,14 +1466,22 @@ impl Backend for Vk {
         self.rms_norm_q(x, x_stride, w, out, out_stride, n, rows, eps, 0, 0)
     }
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64])
+        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &xq, &(x_stride as u32), &(out_stride as u32), &(n as u32), &eps, &0u64, &0f64, &0u32, &0u32, &res, &0u64, &0u64, &0u64, &0u64])
     }
     fn rms_norm_rope(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
         self.rms_norm_rope_kv(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, 0, 0, 0)
     }
     fn rms_norm_rope_kv(&self, x: u64, x_stride: usize, w: u64, out: u64, n: usize, rows: usize, eps: f32, per: usize, n_rot: usize, step: u64, base: f32, v: u64, kc: u64, vc: u64) -> anyhow::Result<()> {
-        let ts = (base as f64).powf(-2.0 / n_rot as f64);
-        self.run("rms_norm", &[self.0.llama], [rows, 1, 1], &[&x, &w, &out, &0u64, &(x_stride as u32), &(n as u32), &(n as u32), &eps, &step, &ts, &(per as u32), &(n_rot as u32), &0u64, &v, &kc, &vc])
+        self.rope_rows(x, x_stride, w, out, n, rows, eps, per, n_rot, step, base, v, kc, vc, 0)
+    }
+    fn kv_rows(&self) -> bool { self.0.llama == 0 }  // attn_decode_llama has no kvt
+    fn rms_norm_rope_qk_rows(&self, q: u64, q_stride: usize, qw: u64, qo: u64, nh: usize, k: u64, kw: u64, ko: u64, nkv: usize, hd: usize, eps: f32, n_rot: usize,
+                             step: u64, base: f32, v: u64, kvt: u64, nt: usize) -> anyhow::Result<()> {
+        self.rope_rows(q, q_stride, qw, qo, hd, nt * nh, eps, nh, n_rot, step, base, 0, 0, 0, kvt)?;
+        self.rope_rows(k, hd, kw, ko, hd, nt * nkv, eps, nkv, n_rot, step, base, v, 0, 0, kvt)
+    }
+    fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
+        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
     }
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
         // One workgroup per row reads 1 MB (a 248320-token vocabulary) in ~25 us; 64 per row share it. The partials go
@@ -1355,6 +1500,7 @@ impl Backend for Vk {
     }
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> { self.run("add", &[], [n.div_ceil(256), 1, 1], &[&x, &y, &(n as u32)]) }
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()> { self.run("swiglu", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32)]) }
+    fn swiglu_clamp(&self, g: u64, u: u64, n: usize, lim: f32) -> anyhow::Result<()> { self.run("swiglu_clamp", &[], [n.div_ceil(256), 1, 1], &[&g, &u, &(n as u32), &lim]) }
     fn situ(&self, y: u64, n: usize, rows: usize, scale: u64, beta: f32, lb: f32) -> anyhow::Result<()> {
         self.run("situ", &[], [(n * rows).div_ceil(256), 1, 1], &[&y, &scale, &(n as u32), &(rows as u32), &beta, &lb])
     }
@@ -1388,12 +1534,13 @@ impl Backend for Vk {
         pos0: usize, log_alpha: f32, log_floor: f32,
     ) -> anyhow::Result<()> {
         ensure!(w <= 128, "ink_clip_n: w={w} > 128");
-        ensure!(self.0.kv_mode == 0 || dst == 0 || w % 32 == 0, "ink_clip_n: quantized KV requires w % 32 == 0 (got {w})");
+        let quant = |m: u32| m > 0;
+        ensure!(!(quant(self.0.kv_k_mode) || quant(self.0.kv_v_mode)) || dst == 0 || w % 32 == 0, "ink_clip_n: quantized KV requires w % 32 == 0 (got {w})");
         let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
         let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
         self.run("ink_clip", &[], [rows, nt, 1], &[
             &x, &scale, &dst, &0u64, &(w as u32), &thr, &eps, &mul,
-            &(dst_at0 as u32), &(ring as u32), &(pos0 as u32), &log_alpha, &fl,
+            &(dst_at0 as u32), &(ring as u32), &(pos0 as u32), &log_alpha, &fl, &0u32,
         ])
     }
     fn ink_clip_pos(
@@ -1403,12 +1550,44 @@ impl Backend for Vk {
         pos_ptr: u64, log_alpha: f32, log_floor: f32,
     ) -> anyhow::Result<()> {
         ensure!(w <= 128, "ink_clip_pos: w={w} > 128");
-        ensure!(self.0.kv_mode == 0 || dst == 0 || w % 32 == 0, "ink_clip_pos: quantized KV requires w % 32 == 0 (got {w})");
+        ensure!(!(self.0.kv_k_mode > 0 || self.0.kv_v_mode > 0) || dst == 0 || w % 32 == 0, "ink_clip_pos: quantized KV requires w % 32 == 0 (got {w})");
         let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
         let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
         self.run("ink_clip", &[], [rows, nt, 1], &[
             &x, &scale, &dst, &pos_ptr, &(w as u32), &thr, &eps, &mul,
-            &0u32, &(ring as u32), &0u32, &log_alpha, &fl,
+            &0u32, &(ring as u32), &0u32, &log_alpha, &fl, &0u32,
+        ])
+    }
+    fn ink_clip_n_v(
+        &self, x: u64, scale: u64, w: usize, rows: usize, nt: usize,
+        thr: f32, eps: f32, mul: f32,
+        dst: u64, dst_at0: usize, dst_ring: usize,
+        pos0: usize, log_alpha: f32, log_floor: f32,
+    ) -> anyhow::Result<()> {
+        ensure!(w <= 128, "ink_clip_n: w={w} > 128");
+        let quant = self.0.kv_k_mode > 0 || self.0.kv_v_mode > 0;
+        ensure!(!quant || dst == 0 || w % 32 == 0, "ink_clip_n: quantized KV requires w % 32 == 0 (got {w})");
+        let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        self.run("ink_clip", &[], [rows, nt, 1], &[
+            &x, &scale, &dst, &0u64, &(w as u32), &thr, &eps, &mul,
+            &(dst_at0 as u32), &(ring as u32), &(pos0 as u32), &log_alpha, &fl, &1u32,
+        ])
+    }
+    fn ink_clip_pos_v(
+        &self, x: u64, scale: u64, w: usize, rows: usize, nt: usize,
+        thr: f32, eps: f32, mul: f32,
+        dst: u64, dst_ring: usize,
+        pos_ptr: u64, log_alpha: f32, log_floor: f32,
+    ) -> anyhow::Result<()> {
+        ensure!(w <= 128, "ink_clip_pos: w={w} > 128");
+        let quant = self.0.kv_k_mode > 0 || self.0.kv_v_mode > 0;
+        ensure!(!quant || dst == 0 || w % 32 == 0, "ink_clip_pos: quantized KV requires w % 32 == 0 (got {w})");
+        let ring = if dst != 0 { dst_ring.max(1) } else { 1 };
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        self.run("ink_clip", &[], [rows, nt, 1], &[
+            &x, &scale, &dst, &pos_ptr, &(w as u32), &thr, &eps, &mul,
+            &0u32, &(ring as u32), &0u32, &log_alpha, &fl, &1u32,
         ])
     }
     fn ink_attn(&self, q: u64, r: u64, sink: u64, gate: u64, k: u64, v: u64, bias: u64, sc: u64, out: u64, rows: usize, at: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize) -> anyhow::Result<()> {
@@ -1431,6 +1610,29 @@ impl Backend for Vk {
             &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
         ])
     }
+    fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
+        let per = nh / nkv.max(1);
+        ensure!(hd % 32 == 0 && hd <= 256 && nkv > 0 && nh % nkv == 0 && (1..=8).contains(&per), "attn_sel: unsupported shape nh={nh} nkv={nkv} hd={hd}");
+        self.run("attn_sel", &[0, hd as u32, per as u32, (32 * per) as u32], [nt, nkv, 1], &[&q, &kc, &vc, &idx, &cnt, &out, &(nh as u32), &(nkv as u32), &(ns as u32), &scale])
+    }
+    fn vit_norm(&self, x: u64, out: u64, w: u64, b: u64, rows: usize, n: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("vit_norm", &[], [rows, 1, 1], &[&x, &out, &w, &b, &(n as u32), &eps])
+    }
+    fn vit_bias(&self, y: u64, stride: usize, bias: u64, rows: usize, cols: usize, act: i32) -> anyhow::Result<()> {
+        self.run("vit_bias", &[], [cols.div_ceil(256), rows, 1], &[&y, &bias, &(stride as u32), &(cols as u32), &act])
+    }
+    fn vit_rope(&self, x: u64, n: usize, nh: usize, hd: usize, m: usize, mx: usize, base: f32) -> anyhow::Result<()> {
+        let ts = base.powf(-2.0 / (hd / 2) as f32);
+        self.run("vit_rope", &[], [n, 1, 1], &[&x, &(nh as u32), &(hd as u32), &(m as u32), &(mx as u32), &ts])
+    }
+    fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
+        ensure!(hd > 0 && hd <= 128, "vit_attn: head dim {hd} not supported");
+        // Cooperative matrices: the head padded to 80 (STRATA_VIT_SCALAR=1 keeps the scalar kernel).
+        if self.0.coop && hd <= 80 && hd % 8 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none() {
+            return self.run("vit_attn_cm", &[], [n.div_ceil(64), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &(hd as u32), &scale]);
+        }
+        self.run("vit_attn", &[0, hd as u32], [n.div_ceil(32), nh, 1], &[&q, &k, &v, &out, &(n as u32), &(nh as u32), &scale])
+    }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {
         self.run("ink_ffn_sum", &[], [n.div_ceil(256), nt, 1], &[&acc, &d, &wts, &cpu, &(ne as u32), &(n as u32)])
     }
@@ -1438,17 +1640,25 @@ impl Backend for Vk {
         ensure!(n_expert <= 512 && k <= 32, "ink_route: n_expert={n_expert} k={k}");
         self.run("ink_route", &[], [rows, 1, 1], &[&logits, &bias, &ids, &wts, &gu_sc, &dn_sc, &gsc_out, &(n_expert as u32), &(k as u32), &exp_scale])
     }
-    fn hadamard(&self, x: u64, u: u64, s: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
-        // ponytail: a block is one workgroup, and 128 invocations is what every Vulkan device takes; a larger block
-        // needs maxComputeWorkGroupInvocations checked.
-        ensure!(block <= 128, "prism.hadamard.block_size {block}: at most 128 on Vulkan");
-        self.run("hadamard", &[self.0.llama, block as u32], [n / block, rows, 1], &[&x, &u, &s, &out, &(n as u32), &(1.0 / (block as f32).sqrt())])
+    fn hadamard(&self, x: u64, u: u64, s: u64, perm: u64, out: u64, n: usize, block: usize, rows: usize) -> anyhow::Result<()> {
+        // A block is one workgroup of at most 128 invocations (what every Vulkan device takes) and 16 KB of shared floats.
+        ensure!((2..=4096).contains(&block), "prism.hadamard.block_size {block}: 2 to 4096 on Vulkan");
+        self.run("hadamard", &[self.0.llama, block as u32, block.min(128) as u32], [n / block, rows, 1], &[&x, &u, &s, &perm, &out, &(n as u32), &(1.0 / (block as f32).sqrt())])
     }
     fn ssm_gates(&self, beta: u64, g: u64, dt_bias: u64, a: u64, n: usize, nv: usize) -> anyhow::Result<()> {
         self.run("ssm_gates", &[], [n.div_ceil(256), 1, 1], &[&beta, &g, &dt_bias, &a, &(n as u32), &(nv as u32)])
     }
     fn conv_silu(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, nn: usize, eps: f32) -> anyhow::Result<()> {
-        self.run("conv_silu", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &state, &w, &y, &(ch as u32), &(kw as u32), &(nn as u32), &eps])
+        self.run("conv_silu", &[], [ch.div_ceil(128), 1, 1], &[&qkv, &state, &w, &y, &(ch as u32), &(kw as u32), &(nn as u32), &eps, &0u64])
+    }
+    fn conv_silu_rows(&self, qkv: u64, tab: u64, states: &[u64], w: u64, y: u64, ch: usize, kw: usize, eps: f32) -> anyhow::Result<()> {
+        self.run("conv_silu", &[], [ch.div_ceil(128), states.len(), 1], &[&qkv, &0u64, &w, &y, &(ch as u32), &(kw as u32), &0u32, &eps, &tab])
+    }
+    fn deltanet_rows(&self, y: u64, tab: u64, states: &[u64], beta: u64, g: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, ych: usize) -> anyhow::Result<()> {
+        let rows = 512 / dk.max(1);
+        ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
+        self.run("deltanet", &[], [nv, dv.div_ceil(8 * rows), states.len()], &[&y, &0u64, &beta, &g, &o, &0u64, &0u64, &0u64, &tab, &(nk as u32), &(nv as u32),
+            &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &1u32, &(ych as u32), &0u32])
     }
     fn deltanet(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         self.deltanet_strided(y, s, beta, g, dt_bias, a, o, nk, nv, interleave, dk, dv, scale, t, ych, snap, nsnap, 1)
@@ -1458,7 +1668,7 @@ impl Backend for Vk {
         let rows = 512 / dk.max(1);  // state rows per subgroup
         ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
         let spec: &[u32] = if snap_stride > 1 { &[0, snap_stride as u32] } else { &[] };
-        self.run("deltanet", spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &(nk as u32), &(nv as u32),
+        self.run("deltanet", spec, [nv, dv.div_ceil(8 * rows), 1], &[&y, &s, &beta, &g, &o, &snap, &dt_bias, &a, &0u64, &(nk as u32), &(nv as u32),
             &(interleave as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &(nsnap as u32)])
     }
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
@@ -1551,22 +1761,26 @@ impl Backend for Vk {
     }
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each subgroup quantizes one 32-value block of one row.
-        ensure!(self.0.kv_mode == 0 || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        ensure!((self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
+        ensure!(!turbo || hd % 128 == 0, "turbo KV cache: head_dim {hd} is not a multiple of 128");
         self.run("kv_store", &[], [(n * t).div_ceil(256), 1, 1], &[&k, &v, &kc, &vc, &step, &(n as u32), &((n * t) as u32), &(hd as u32)])
     }
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win)
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS)
     }
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if self.0.llama != 0 { 0 } else { xq };
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win)?;
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS)?;
         Ok(xq)
     }
-    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        ensure!(off == 0, "vulkan: QSA under a sliding K/V window is not implemented");
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("qsa_pool", &[], [t / 4 + 1, 1, 1], &[&ik, &ring, &pool, &w, &step, &ts, &(t as u32), &(n_rot as u32), &eps])
     }
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize) -> anyhow::Result<()> {
+        // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
         self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
@@ -1574,7 +1788,8 @@ impl Backend for Vk {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
         self.run("router_topk", &[], [t, 1, 1], &[&p, &ids, &wts, &(n as u32), &(k as u32), &extra_scale, &(sigmoid as u32)])
     }
-    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool) -> anyhow::Result<()> {
+    fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
+        let _ = (hid, hmin);
         debug_assert_eq!(pid, 0, "the Vulkan backend has no next-layer prefetch");
         ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
         self.run("moe_route", &[], [1, 1, 1], &[&p, &table, &ids, &wts, &slots, &wh, &h, &mb, &step, &(n as u32), &(k as u32), &extra_scale, &(nh as u32), &(h_off as u32), &(t as u32), &(sigmoid as u32)])
@@ -1629,3 +1844,60 @@ impl Vk {
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
     }
 }
+
+/// Unique Vulkan heap indices usable by `DEVICE` or `HOST` allocations on an integrated GPU (excluding AMD uncached
+/// flags 0xc0). Matches `Inner::buffer`'s fallback from `DEVICE` to `HOST` on APUs with a small BIOS VRAM carveout.
+fn igpu_heaps(m: &vk::PhysicalDeviceMemoryProperties) -> Vec<usize> {
+    let ok = |f: vk::MemoryPropertyFlags, want| f.contains(want) && (f & vk::MemoryPropertyFlags::from_raw(0xc0) & !want).is_empty();
+    let mut heaps = Vec::new();
+    for i in 0..m.memory_type_count as usize {
+        let mt = m.memory_types[i];
+        let h = mt.heap_index as usize;
+        if h < m.memory_heap_count as usize
+            && DEVICE.iter().chain(HOST.iter()).any(|&w| ok(mt.property_flags, w))
+            && !heaps.contains(&h)
+        {
+            heaps.push(h);
+        }
+    }
+    heaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn igpu_heaps_combines_vram_and_gtt_without_duplicates_or_uncached() {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_heap_count = 3;
+        m.memory_heaps[0] = vk::MemoryHeap { size: 512 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        m.memory_heaps[1] = vk::MemoryHeap { size: 16 << 30, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_heaps[2] = vk::MemoryHeap { size: 256 << 20, flags: vk::MemoryHeapFlags::empty() };
+        m.memory_type_count = 5;
+        // Heap 0: DEVICE_LOCAL (512 MB BIOS carveout on Radeon 890M)
+        m.memory_types[0] = vk::MemoryType { property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL, heap_index: 0 };
+        // Heap 0 duplicate: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[1] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 0,
+        };
+        // Heap 1: GTT HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (16 GB unified LPDDR)
+        m.memory_types[2] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 1,
+        };
+        // Heap 2: AMD device-coherent / uncached only (flags 0xc0) — must be excluded
+        m.memory_types[3] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::from_raw(0xc6),
+            heap_index: 2,
+        };
+        // Heap 1 duplicate: HOST_VISIBLE | HOST_COHERENT
+        m.memory_types[4] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 1,
+        };
+        assert_eq!(igpu_heaps(&m), vec![0, 1]);
+    }
+}
+

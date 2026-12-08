@@ -43,15 +43,9 @@ impl Inkling2Opts {
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
         m.init_dspark_gpu();
-        m.spec_draft_max = if self.ngram_cfg.is_enabled() {
-            self.ngram_cfg.draft_max
-        } else if self.ngram_cfg.draft_max != 16 {
-            self.ngram_cfg.draft_max
-        } else if m.dspark.is_some() {
-            7
-        } else {
-            3
-        };
+        // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
+        // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
+        m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
         if self.ngram_cfg.is_enabled() {
             let mut cfg = self.ngram_cfg.clone();
             cfg.n_vocab = m.cfg.n_vocab;
@@ -77,6 +71,8 @@ const DONE: &str = "<|content_model_end_sampling|>";
 pub fn gpu_defaults() {
     crate::deepseek::chat::gpu_defaults();
     if std::env::var_os("STRATA_DS_GPU_FRACTION").is_none() { unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9") } }
+    // Local patch: with several GPUs the plain weights stay on GPU 0, where the device decode state lives.
+    if std::env::var_os("STRATA_DS_PLAIN_FIRST").is_none() { unsafe { std::env::set_var("STRATA_DS_PLAIN_FIRST", "1") } }
 }
 
 /// The template's `tojson(sort_keys=true, separators=(",", ":"))`.
@@ -156,11 +152,11 @@ pub fn render_with_effort(msgs: &[Msg], tools: &[Json], effort_level: &str) -> S
     s
 }
 
-/// Render a user or tool message, splitting any `<image>` markers or `m.images` into
+/// Render a user or tool message, splitting any image marks (`chat::IMAGE_MARK`) or `m.images` into
 /// `<|message_user|><|content_image|><|unused_200054|><|end_message|>` blocks per the GGUF Jinja template.
 fn render_user_or_tool(s: &mut String, rtok: &str, content: &str, n_images: usize) {
-    if content.contains("<image>") {
-        let parts: Vec<&str> = content.split("<image>").collect();
+    if content.contains(crate::chat::IMAGE_MARK) {
+        let parts: Vec<&str> = content.split(crate::chat::IMAGE_MARK).collect();
         for (i, part) in parts.iter().enumerate() {
             if i > 0 { *s += &format!("{rtok}{IMAGE}{IMAGE_PAD}{END}"); }
             if !part.is_empty() || (parts.len() == 1 && n_images == 0) {
@@ -249,7 +245,7 @@ pub fn decode_with(
     let id = |t: &str| tok.token_id(t);
     let (model, end) = (id(MODEL), id(END));
     let kinds = [(id(TEXT), Part::Text), (id(THINKING), Part::Think), (id(INVOKE), Part::Call)];
-    let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0;
+    let pure_greedy = smp.temp <= 0.0 && smp.repeat == 1.0 && smp.presence == 0.0 && smp.frequency == 0.0 && smp.dry_mult <= 0.0 && smp.limit.is_none();
     let pick_tok = |smp: &mut Sampler, l: &[f32]| -> u32 {
         if pure_greedy {
             crate::ops::argmax(l) as u32
@@ -312,6 +308,7 @@ pub fn decode_with(
             }
         }
         i += 1;
+        crate::term::decoded(1);
         if part == Some(Part::Think)
             && thinking_budget > 0
             && think_tokens >= thinking_budget
@@ -332,7 +329,7 @@ pub fn decode_with(
         if i < n {
             if let Some(t) = pending.pop_front() {
                 next = t;
-            } else if m.has_spec() && stops.is_empty() {
+            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
                 let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
                     thinking_budget.saturating_sub(think_tokens)
                 } else {
@@ -385,11 +382,11 @@ pub fn generate_image_opts(
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = opts.build_model(g, &tok)?;
     let seq = prompt_seq(&tok, prompt, images)?;
-    ensure!(!seq.is_empty() && seq.len() < m.max_ctx, "prompt is {} tokens, the limit is {}", seq.len(), m.max_ctx);
+    ensure!(!seq.is_empty() && seq.len() < m.max_ctx, "{}", crate::serve::too_long(seq.len(), m.max_ctx));
     let trace = std::env::var_os("STRATA_DS_TRACE").is_some();
     if trace {
         let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
-        eprintln!("prompt tokens: {ids:?}");
+        crate::say!("prompt tokens: {ids:?}");
     }
     let logits = m.prefill_embds(&seq);
     let (eos, mut out, mut shown) = (tok.eos_ids(), vec![], 0);
@@ -401,6 +398,7 @@ pub fn generate_image_opts(
     for i in 0..max_gen {
         if eos.contains(&next) { break; }
         out.push(next);
+        crate::term::decoded(1);
         let s = tok.decode(&out).unwrap_or_default();
         if !s.ends_with('\u{FFFD}') && s.len() > shown && s.is_char_boundary(shown) {
             print!("{}", &s[shown..]);
@@ -426,9 +424,9 @@ pub fn generate_image_opts(
         }
     }
     if m.drafts.0 > 0 {
-        eprintln!("\nspeculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
+        crate::say!("\nspeculative drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
-    if trace { eprintln!("\noutput tokens: {out:?}"); }
+    if trace { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())
 }
@@ -461,7 +459,7 @@ pub fn chat_image_opts(
     let stdin = std::io::stdin();
     let mut ended = true;
     loop {
-        print!("> ");
+        print!("{}", crate::term::prompt());
         std::io::stdout().flush()?;
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 { break; }
@@ -469,7 +467,7 @@ pub fn chat_image_opts(
         if line.is_empty() { continue; }
         let first_turn = m.toks.is_empty();
         let text = if first_turn {
-            let mut u = Msg::new("user", line);
+            let mut u = Msg::new("user", &line.replace("<image>", crate::chat::IMAGE_MARK));
             if let Some((grids, _)) = images && !line.contains("<image>") {
                 u.images = vec![String::new(); grids.len()];
             }
@@ -489,13 +487,14 @@ pub fn chat_image_opts(
         let mut smp = opts.sampler.clone();
         (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], |p, start, s| {
             if start && p != last {
-                print!("{}", match p { Part::Think => "\x1b[2m", _ if last == Part::Think => "\x1b[0m\n", _ => "\n" });
+                let on = crate::term::out();
+                print!("{}", match p { Part::Think if on => "\x1b[2m", Part::Think => "", _ if last == Part::Think && on => "\x1b[0m\n", _ => "\n" });
                 last = p;
             }
             print!("{s}");
             std::io::stdout().flush().is_ok()
         });
-        println!("{}", if last == Part::Think { "\x1b[0m" } else { "" });
+        println!("{}", if last == Part::Think && crate::term::out() { "\x1b[0m" } else { "" });
     }
     Ok(())
 }
@@ -509,42 +508,64 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     use serde_json::json;
     gpu_defaults();
     let mut m = opts.build_model(g, tok)?;
+    crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let projector = opts.mmproj.as_deref().map(crate::vision::VisionProjector::open).transpose()?;
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
-    let mut turn_ckpt: Option<(Checkpoint, Vec<f32>)> = None;
+    // The images in the model's state and in the checkpoint, by hash of their source, in prompt order: a prefix is
+    // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
+    let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
+    let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
-        let (mut grids, mut embs) = (vec![], vec![]);
+        let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
+        let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
-            let p = projector.as_ref().context("this server has no --mmproj")?;
-            let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
-            grids.push((nx, ny));
-            embs.push(feats);
+            let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
+            let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
+                Some(e) => e.clone(),
+                None => {
+                    let p = projector.as_ref().context("this server has no --mmproj")?;
+                    let (feats, nx, ny) = crate::vision::encode_image(p, &crate::vision::load_image(src)?)?;
+                    ((nx, ny), feats)
+                }
+            };
+            grids.push(e.0);
+            embs.push(e.1.clone());
+            hashes.push(h);
+            fresh.insert(h, e);
         }
+        encoded = fresh;
         let has_images = !grids.is_empty();
         let seq = prompt_seq(tok, &render_with_effort(&q.messages, &q.tools, &effort), has_images.then_some((&grids[..], &embs[..])))?;
         let ids: Vec<u32> = seq.iter().map(|&(t, _)| t).collect();
         ensure!(!ids.is_empty(), "cannot encode prompt");
-        ensure!(ids.len() < m.max_ctx, "prompt is {} tokens, the limit is {}", ids.len(), m.max_ctx);
+        ensure!(ids.len() < m.max_ctx, "{}", crate::serve::too_long(ids.len(), m.max_ctx));
+        // Images that start before `k` must be the cached ones.
+        let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
+        let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
-        let (keep, logits) = if !has_images && m.toks.len() < ids.len() && ids.starts_with(&m.toks) {
+        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
+        let (keep, logits) = crate::serve::alive(c, q.stream, || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
             let k = m.toks.len();
             (k, m.prefill_embds(&seq[k..]))
-        } else if !has_images && let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) {
+        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
             let k = ck.toks.len();
             m.restore(ck);
             (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
         } else {
             m.reset();
             (0, m.prefill_embds(&seq))
-        };
-        turn_ckpt = (!has_images).then(|| (m.checkpoint(), logits.clone()));
+        });
+        cur_imgs = hashes;
+        ckpt_imgs = cur_imgs.clone();
+        turn_ckpt = Some((m.checkpoint(), logits.clone()));
         let prefill_s = t.elapsed().as_secs_f64();
 
         let mut smp = opts.sampler.clone();
         if let Some(t) = q.temperature { smp.temp = t; }
         if let Some(k) = q.top_k { smp.top_k = k; }
         if let Some(p) = q.top_p { smp.top_p = p; }
+        if let Some(p) = q.min_p { smp.min_p = p; }
         if let Some(p) = q.presence_penalty { smp.presence = p; }
         if let Some(f) = q.frequency_penalty { smp.frequency = f; }
         if let Some(rp) = q.repeat_penalty { smp.repeat = rp; }
@@ -553,19 +574,21 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         if let Some(db) = q.dry_base { smp.dry_base = db; }
         if let Some(da) = q.dry_allowed_length { smp.dry_allowed = da; }
         if let Some(s) = q.seed { smp.rng = s.max(1); }
+        smp.limit = crate::grammar::Constraint::new(q, tok)?;
 
         let budget = q.thinking_budget.unwrap_or(opts.thinking_budget);
-        let n = q.max_tokens.unwrap_or(256).min(m.max_ctx - m.toks.len());
-        if q.stream { let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"); }
+        let n = q.max_tokens.unwrap_or(usize::MAX).min(m.max_ctx - m.toks.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
+        let mut alive = std::time::Instant::now();
+        let d0 = m.drafts;
         let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
                     if start { bodies.push(String::new()); }
                     *bodies.last_mut().unwrap() += s;
-                    return true;
+                    return !q.stream || crate::serve::held(c, &mut alive);
                 }
                 Part::Think => { reasoning += s; "reasoning_content" }
                 _ => { content += s; "content" }
@@ -578,20 +601,30 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stopped { "stop" } else { "length" };
+        let kind = crate::serve::draft_kind(
+            if m.dspark.is_some() { crate::serve::DraftModel::Dspark } else { crate::serve::DraftModel::None },
+            crate::serve::ngram_enabled(m.ngram.as_ref()),
+        );
+        let drafts = crate::serve::draft_delta(kind, d0, m.drafts);
+        let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done, drafts };
+        let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": count, "total_tokens": ids.len() + count, "prompt_tokens_details": {"cached_tokens": keep}});
         if q.stream {
             if !calls.is_empty() { let _ = write!(c, "data: {}\n\n", chunk(json!({"tool_calls": calls}), None)); }
-            let _ = write!(c, "data: {}\n\n", chunk(json!({}), Some(done)));
+            let mut last = chunk(json!({}), Some(done));
+            last["usage"] = usage.clone();
+            last["timings"] = timings;
+            let _ = write!(c, "data: {last}\n\n");
             if q.include_usage { let _ = write!(c, "data: {}\n\n", json!({"object": "chat.completion.chunk", "model": name, "choices": [], "usage": usage})); }
             let _ = write!(c, "data: [DONE]\n\n");
         } else {
             let mut message = json!({"role": "assistant", "content": content});
             if !reasoning.is_empty() { message["reasoning_content"] = reasoning.into(); }
             if !calls.is_empty() { message["tool_calls"] = calls.into(); }
-            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage});
+            let b = json!({"object": "chat.completion", "model": name, "choices": [{"index": 0, "message": message, "finish_reason": done}], "usage": usage, "timings": timings});
             crate::serve::send(c, "200 OK", "application/json", &b.to_string());
         }
-        Ok(crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: done })
+        Ok(d)
     }))
 }
 

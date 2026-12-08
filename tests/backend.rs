@@ -20,6 +20,20 @@ fn memory_ops_round_trip() {
     }
 }
 
+/// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
+/// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
+#[test]
+fn device_timer_reads_back() {
+    for (bk, g) in common::backends() {
+        let Some(mut t) = g.device_timer().unwrap() else { continue };
+        let a = g.zeros::<f32>(1 << 20).unwrap();
+        g.memset(&a).unwrap();
+        t.stop().unwrap();
+        let d = t.elapsed().unwrap();
+        assert!(d < std::time::Duration::from_secs(10), "{bk}: {d:?}");
+    }
+}
+
 #[test]
 fn large_copies_round_trip() {
     for (bk, g) in common::backends() {
@@ -90,12 +104,12 @@ fn shared_memory_matches_the_committed_spirv() {
 fn shared_memory_refusal_names_kernel_spec_bytes_and_limit() {
     use rusting_strata::vulkan::spv_smem::check_shared_memory;
     let spec = [0u32, 10, 84, 0, 0];
-    let e = format!("{:#}", check_shared_memory("gemmi_dp", &spec, 0, 40960).unwrap_err());
+    let e = format!("{:#}", check_shared_memory("gemmi_dp", &spec, 0, 0, 40960).unwrap_err());
     for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "49152", "40960", "maxComputeSharedMemorySize"] {
         assert!(e.contains(want), "{e:?} does not contain {want:?}");
     }
     // Exactly at the limit is accepted: the V100 reports 49152 and `gemmi_dp` with Q2_K needs 49152.
-    assert_eq!(check_shared_memory("gemmi_dp", &spec, 0, 49152).unwrap(), 49152);
+    assert_eq!(check_shared_memory("gemmi_dp", &spec, 0, 0, 49152).unwrap(), 49152);
 }
 
 /// The preflight over the reference model's weight types only (no weights uploaded): every pair must fit. Skips
@@ -103,7 +117,7 @@ fn shared_memory_refusal_names_kernel_spec_bytes_and_limit() {
 #[test]
 fn preflight_of_the_reference_model() {
     let Some(model) = common::model_path() else { return };
-    let Ok(g) = rusting_strata::vulkan::Vk::new(0) else { return eprintln!("SKIP: no Vulkan device"); };
+    let Ok(g) = common::vk_new() else { return eprintln!("SKIP: no Vulkan device"); };
     let gg = rusting_strata::gguf::Gguf::open(&model).unwrap();
     let types = rusting_strata::gpu_model::gpu_weight_types(&gg);
     assert!(!types.is_empty(), "no GPU weight type in {}", model.display());
@@ -173,5 +187,50 @@ fn batched_quantized_gemm_uses_prepared_x() {
         gemm(x.addr());
         gpu.put(&input2, &x, 0).unwrap();
         assert!(gemm(x.addr()) == want, "{backend}: GEMM used the quantization of the rows x held before");
+    }
+}
+
+/// Q8_0 dense GEMM speed for batched-decode widths (`--ignored`): GB/s of weight read per call.
+#[test]
+#[ignore]
+fn gemm_speed() {
+    use rusting_strata::backend::BATCHED;
+    use rusting_strata::quant::GgmlType;
+    use rusting_strata::weights::Tensor;
+    for (rows, cols) in [(12288usize, 2048usize), (2048, 6144), (4096, 4096)] {
+        let mut data = vec![0u8; GgmlType::Q8_0.row_bytes(cols as u64) * rows];
+        for (i, b) in data.chunks_mut(34).enumerate() {
+            b[0] = 0; b[1] = 0x20;
+            for (j, v) in b[2..].iter_mut().enumerate() { *v = ((i * 7 + j * 13) % 255) as u8; }
+        }
+        let t = Tensor { ty: GgmlType::Q8_0, cols, rows, data: &data, scale: 1.0 };
+        for (bk, g) in common::backends() {
+            let w = g.upload(&t).unwrap();
+            let x = common::up(&*g, &(0..64 * cols).map(|i| (i % 97) as f32 / 50.0 - 1.0).collect::<Vec<_>>());
+            let y = g.zeros::<f32>(64 * rows).unwrap();
+            for nt in [1usize, 2, 4, 8] {
+                let run = || if nt == 1 { g.gemv(&w, x.addr(), y.addr()).unwrap() } else { g.gemvn(&w, x.addr(), cols, y.addr(), rows, nt).unwrap() };
+                for _ in 0..50 { run(); }
+                g.sync().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..300 { run(); }
+                g.sync().unwrap();
+                let us = t0.elapsed().as_secs_f64() * 1e6 / 300.0;
+                println!("gemm_speed {bk} {rows}x{cols} gemv nt {nt}: {us:7.1} us, {:5.0} GB/s", data.len() as f64 / us / 1e3);
+            }
+            for n in [1usize, 8, 16, 32, 64] {
+                for flag in [0, BATCHED] {
+                    let run = || g.gemm_dense(&w, n, x.addr(), cols, y.addr(), rows, flag).unwrap();
+                    for _ in 0..50 { run(); }
+                    g.sync().unwrap();
+                    let it = 300;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..it { run(); }
+                    g.sync().unwrap();
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / it as f64;
+                    println!("gemm_speed {bk} {rows}x{cols} n {n:2} {}: {us:7.1} us, {:5.0} GB/s", if flag == 0 { "plain  " } else { "batched" }, data.len() as f64 / us / 1e3);
+                }
+            }
+        }
     }
 }

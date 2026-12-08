@@ -114,7 +114,7 @@ impl GpuDspark {
         let g = ds.gguf();
         let (n_layer, n_embd, n_head, n_head_kv) = (ds.n_layer, ds.n_embd, ds.n_head, ds.n_head_kv);
         let (head_dim, n_ff, rank, block_size) = (ds.head_dim, ds.n_ff, ds.rank, ds.block_size);
-        let (n_swa, eps, rope_theta, softcap) = (ds.n_swa, ds.eps, ds.rope_theta, ds.softcap);
+        let (n_swa, eps, rope_theta, softcap) = (ds.n_swa, ds.eps, ds.rope_theta, 0.0f32);
         let target_layers = ds.target_layers;
         let kw = n_head_kv * head_dim;
         let qd = n_head * head_dim;

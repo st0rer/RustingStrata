@@ -174,12 +174,19 @@ pub struct ClipModel {
 }
 
 impl ClipModel {
-    pub fn open(path: &Path) -> anyhow::Result<ClipModel> {
-        let g = Gguf::open(path)?;
+    pub fn open(path: &Path) -> anyhow::Result<ClipModel> { Self::of(Gguf::open(path)?, path) }
+
+    /// `open` of an opened file; `find_sibling` gives it `Gguf::head`, which asks what the file is without reading it.
+    fn of(g: Gguf, path: &Path) -> anyhow::Result<ClipModel> {
+        // A model GGUF with the vision tower embedded (clip.vision.* keys and v.* tensors next to the text
+        // model's) opens as its own projector; a separate file must say it is one.
+        if !has_embedded_vision(&g) {
+            let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or_default();
+            anyhow::ensure!(arch == "clip", "{}: not a CLIP projector (architecture {arch})", path.display());
+            anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
+                "{}: general.type is not mmproj", path.display());
+        }
         let cfg = ClipConfig::from_gguf(&g)?;
-        anyhow::ensure!(cfg.arch == "clip", "{}: not a CLIP projector (architecture {})", path.display(), cfg.arch);
-        anyhow::ensure!(g.meta.get("general.type").and_then(Value::as_str) == Some("mmproj"),
-            "{}: general.type is not mmproj", path.display());
         Ok(ClipModel { g, cfg })
     }
 
@@ -217,18 +224,31 @@ pub fn is_mmproj(path: &Path) -> bool {
     name.starts_with("mmproj") || name.contains("-mmproj") || name.contains("mmproj-")
 }
 
-/// Find `mmproj*.gguf` next to a text model.
+/// Find `mmproj*.gguf` next to a text model: the first one (by name) that opens as a projector this build
+/// knows. A file that does not (another model's projector, such as a `pixtral` one) is skipped with a
+/// warning, so a text-only run is not stopped by it; `--mmproj` still names a file explicitly.
 pub fn find_sibling(model: &Path) -> Option<std::path::PathBuf> {
     let dir = model.parent()?;
-    let mut found = None;
-    for e in std::fs::read_dir(dir).ok()? {
-        let p = e.ok()?.path();
-        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(&p) {
-            found = Some(p);
-            break;
-        }
-    }
-    found
+    let mut found: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && is_mmproj(p))
+        .collect();
+    found.sort();
+    found.into_iter().find(|p| match Gguf::head(p).and_then(|g| ClipModel::of(g, p)) {
+        Ok(_) => true,
+        Err(e) => { crate::say!("note: skipping {}: {e:#}", p.display()); false }
+    })
+}
+
+/// A text model GGUF that also carries a vision tower: `clip.vision.*` metadata under a non-clip architecture.
+fn has_embedded_vision(g: &Gguf) -> bool {
+    g.meta.get("general.architecture").and_then(Value::as_str).is_some_and(|a| a != "clip")
+        && g.meta.contains_key("clip.vision.embedding_length")
+}
+
+/// `model` itself when it embeds a vision tower (see `has_embedded_vision`), so no `--mmproj` is needed.
+pub fn embedded(model: &Path) -> Option<std::path::PathBuf> {
+    let g = Gguf::head(model).ok()?;
+    has_embedded_vision(&g).then(|| model.to_path_buf())
 }
 
 /// Validate that the projector's output width matches the text model's embedding width.

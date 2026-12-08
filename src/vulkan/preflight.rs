@@ -14,7 +14,7 @@ use std::time::Instant;
 impl Vk {
     /// The `Workgroup` bytes of kernel `name` with `spec` and this device's KV cache mode.
     pub fn shared_bytes(&self, name: &str, spec: &[u32]) -> Result<u32> {
-        spv_smem::shared_bytes(name, spec, self.0.kv_mode)
+        spv_smem::shared_bytes_split(name, spec, self.0.kv_k_mode, self.0.kv_v_mode)
     }
 
     /// Check the (kernel, specialization) pairs the weight types `types` reach (see `gpu_model::gpu_weight_types`)
@@ -30,13 +30,13 @@ impl Vk {
         let (mut n, mut worst) = (0usize, (0u32, "", Vec::new()));
         for (name, spec) in self.shared_memory_pairs(types) {
             if !checked.insert((name, spec.clone())) { continue; }
-            let bytes = spv_smem::check_shared_memory(name, &spec, self.0.kv_mode, self.0.smem_limit)?;
+            let bytes = spv_smem::check_shared_memory(name, &spec, self.0.kv_k_mode, self.0.kv_v_mode, self.0.smem_limit)?;
             n += 1;
-            if verbose { eprintln!("vulkan: preflight {name} {spec:?}: {bytes} bytes"); }
+            if verbose { crate::say!("vulkan: preflight {name} {spec:?}: {bytes} bytes"); }
             if bytes > worst.0 { worst = (bytes, name, spec); }
         }
-        eprintln!("vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
-            ({}) of {} allowed, {:.1} ms", worst.0, worst.1, self.0.smem_limit, t0.elapsed().as_secs_f64() * 1e3);
+        if verbose || crate::term::verbose() { crate::say!("vulkan: shared-memory preflight: {n} (kernel, specialization) pairs checked, largest {} bytes \
+            ({}) of {} allowed, {:.1} ms", worst.0, worst.1, self.0.smem_limit, t0.elapsed().as_secs_f64() * 1e3); }
         if !verbose {
             let mut st = self.0.st();
             for &ty in types {
@@ -75,7 +75,7 @@ impl Vk {
         let mut max = 0;
         for (name, spec) in self.shared_memory_pairs(types) {
             if !checked.insert((name, spec.clone())) { continue; }
-            max = max.max(spv_smem::check_shared_memory(name, &spec, self.0.kv_mode, self.0.smem_limit)?);
+            max = max.max(spv_smem::check_shared_memory(name, &spec, self.0.kv_k_mode, self.0.kv_v_mode, self.0.smem_limit)?);
         }
         Ok(max)
     }
@@ -89,14 +89,16 @@ impl Vk {
             let float = ty.float_x();
             let mut push = |name: &'static str, spec: Vec<u32>| pairs.push((name, spec));
             // gemm_raw: `f = !mmq(ty) || cols % 128 != 0`; the float kernel takes every type, the int8 one the rest.
-            if float || !crate::cuda::Gpu::mmq(ty) {
+            // Without int8 cooperative matrices or hardware int8 dot products every type takes the float kernel.
+            let no_i8 = self.0.coop_i8 == 0 && !self.0.dp4;
+            if float || !crate::cuda::Gpu::mmq(ty) || no_i8 {
                 if self.0.coop { push("gemm_f", ws.clone()); push("gemm_fs", ws.clone()); }
                 else { push("gemm_f_dp", ws.clone()); }
             }
             if !float {
                 if self.0.coop_i8 == 32 { push("gemmi", ws.clone()); push("gemmi_s", ws.clone()); }
                 else if self.0.coop_i8 == 16 { push("gemmi_16", ws.clone()); push("gemmi_s_16", ws.clone()); }
-                else { push("gemmi_dp", ws.clone()); }
+                else if !no_i8 { push("gemmi_dp", ws.clone()); }
                 for nt in 1..=4 { push("gemv_q", [&ws[..], &[nt]].concat()); }
                 for nm in [1u32, 4, 8, 17] { push("moe_gemv_q", [&ws[..], &[nm]].concat()); }
                 push("dequant", ws.clone());

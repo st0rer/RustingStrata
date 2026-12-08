@@ -8,6 +8,13 @@ pub fn model_path() -> Option<std::path::PathBuf> {
     if p.exists() { Some(p) } else { eprintln!("SKIP: model file missing"); None }
 }
 
+/// The released Qwen4-35B-A3B (arch `qwen4exp`, MTP block in the file), or `STRATA_QWEN4`; `None` when missing.
+pub fn qwen4_path() -> Option<std::path::PathBuf> {
+    let p: std::path::PathBuf = std::env::var_os("STRATA_QWEN4").map(Into::into).unwrap_or_else(||
+        "/home/vasylt/Code/rusting/models-qwen4/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf".into());
+    if p.exists() { Some(p) } else { eprintln!("SKIP: Qwen4 file missing"); None }
+}
+
 /// True for the default model, wherever it is stored (`STRATA_MODEL` pointing at a copy with the same file name
 /// counts); tests of its exact shapes and type mix skip those checks on any other.
 pub fn is_default_model(p: &std::path::Path) -> bool {
@@ -28,6 +35,27 @@ pub fn mmproj_path() -> Option<std::path::PathBuf> {
 pub fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An environment variable set until the guard drops, then put back as it was (also when the test panics). It borrows
+/// the `gpu_lock()` guard until then: model loads read these variables, and every test that loads one holds the lock.
+#[must_use = "the variable is put back as soon as the guard drops"]
+pub struct EnvVar<'a>(&'a std::sync::MutexGuard<'static, ()>, &'static str, Option<std::ffi::OsString>);
+
+impl<'a> EnvVar<'a> {
+    pub fn set(gpu: &'a std::sync::MutexGuard<'static, ()>, key: &'static str, value: &str) -> EnvVar<'a> {
+        let old = std::env::var_os(key);
+        // SAFETY: the caller holds the GPU lock, as do the tests that read these variables.
+        unsafe { std::env::set_var(key, value) }
+        EnvVar(gpu, key, old)
+    }
+}
+
+impl Drop for EnvVar<'_> {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`; the borrow keeps the lock held until here.
+        match &self.2 { Some(v) => unsafe { std::env::set_var(self.1, v) }, None => unsafe { std::env::remove_var(self.1) } }
+    }
 }
 
 use rusting_strata::backend::{Backend, Buf, Plain};
@@ -57,7 +85,7 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
         eprintln!("SKIP: cuda (filtered)");
     }
     if wanted("vulkan") {
-        match rusting_strata::vulkan::Vk::new(0) {
+        match vk_new() {
             Ok(g) => v.push(("vulkan", Box::new(g))),
             Err(e) if format!("{e}") == "Vulkan init" => eprintln!("SKIP: vulkan: {e:#}"),
             Err(e) => panic!("{e:#}"),
@@ -65,12 +93,30 @@ pub fn backends() -> Vec<(&'static str, Box<dyn Backend>)> {
     } else {
         eprintln!("SKIP: vulkan (filtered)");
     }
+    if wanted("hip") {
+        match rusting_strata::hip::Gpu::new(0) {
+            Ok(g) => v.push(("hip", Box::new(g))),
+            // A missing runtime and a missing hiprtc both carry "HIP init" in the chain, the second under more context.
+            Err(e) if e.chain().any(|c| c.to_string() == "HIP init") => eprintln!("SKIP: hip: {e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    } else {
+        eprintln!("SKIP: hip (filtered)");
+    }
     if let Some(sel) = sel {
-        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan")) {
+        for name in sel.iter().filter(|n| !matches!(n.as_str(), "cuda" | "vulkan" | "hip")) {
             eprintln!("SKIP: {name} (filtered)");
         }
     }
     v
+}
+
+/// `Vk::new(0)`, one at a time: with every test thread creating a Vulkan device at once, the NVIDIA driver failed some
+/// of them with "Initialization of an object has failed".
+pub fn vk_new() -> anyhow::Result<rusting_strata::vulkan::Vk> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rusting_strata::vulkan::Vk::new(0)
 }
 
 /// `backends()` less the named ones, for tests of ops a backend does not have yet.

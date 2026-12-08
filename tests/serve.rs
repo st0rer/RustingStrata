@@ -1,5 +1,5 @@
 use rusting_strata::chat::{Hold, Json, Msg, Template};
-use rusting_strata::serve::{Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
+use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
 /// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
 /// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
@@ -13,6 +13,8 @@ fn prompts_match_llama_cpp() {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
+            // Qwen's own template drops a system message after the first two; ours keeps it in place (#143).
+            if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
                 Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }
@@ -39,8 +41,8 @@ fn detects_template_family() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let t = |f: &str| Template::detect(Some(&std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap()));
     assert_eq!(t("qwen36"), Template::Xml);
-    assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true });
-    assert_eq!(t("qwen3next"), Template::Json { reasoning: false });
+    assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true, hybrid: false });
+    assert_eq!(t("qwen3next"), Template::Json { reasoning: false, hybrid: false });
 }
 
 #[test]
@@ -53,7 +55,7 @@ fn parses_tool_calls() {
     assert_eq!(Template::Xml.parse_calls(xml, &tools), Some(("Checking.".into(), vec![
         ("get_weather".into(), r#"{"city": "Paris", "days": 3, "code": "12"}"#.into()),
         ("other".into(), r#"{"x": [1, "a"], "y": "not json", "z": false}"#.into())])));
-    let js = Template::Json { reasoning: true };
+    let js = Template::Json { reasoning: true, hybrid: false };
     assert_eq!(js.parse_calls("<tool_call>\n{\"name\": \"f\", \"arguments\": {\"b\": 1, \"a\": \"é\"}}\n</tool_call>", &[]),
         Some((String::new(), vec![("f".into(), r#"{"b": 1, "a": "é"}"#.into())])));
     assert_eq!(js.parse_calls(r#"<tool_call>{"name": "f", "arguments": "{\"a\": 1}"}</tool_call>"#, &[]),
@@ -67,6 +69,14 @@ fn parses_tool_calls() {
                 "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>"] {
         assert_eq!(Template::Xml.parse_calls(bad, &tools), None, "{bad}");
     }
+    // A reply cut inside its second call, or going on past its calls, keeps the finished ones.
+    let one = Some((String::new(), vec![("f".into(), "{}".into())]));
+    for cut in ["<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>\n<tool_call>{\"name\": \"g\", \"argu",
+                "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call> trailing"] {
+        assert_eq!(js.parse_calls(cut, &[]), None);
+        assert_eq!(js.finished_calls(cut, &[]), one, "{cut}");
+    }
+    assert_eq!(js.finished_calls("<tool_call>\n{\"name\": \"f\"", &[]), None);
 }
 
 #[test]
@@ -137,6 +147,9 @@ fn parses_request() {
     assert!(q.stream && q.think.is_none());
     assert_eq!(q.max_tokens, Some(7));
     assert_eq!((q.temperature, q.top_k, q.top_p, q.seed), (Some(0.7), None, Some(0.8), Some(5)));
+    let raw = "POST /api/unload HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: 0\r\n\r\n";
+    let form_request = read_request(&mut raw.as_bytes()).unwrap();
+    assert!(form_request.form && !form_request.json, "form content type is recognized");
     assert!(chat_request(br#"{"messages":[]}"#).is_err());
     let t = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f"}}}}]{extra}}}"#).as_bytes()).map(|q| q.tool_calls);
     assert!(t("").unwrap() && t(r#","tool_choice":"auto""#).unwrap() && !t(r#","tool_choice":"none""#).unwrap());
@@ -153,6 +166,14 @@ fn parses_request() {
     }
     let q = chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"repeat_penalty":1.1,"penalty_last_n":-1}"#).unwrap();
     assert_eq!((q.repeat_penalty, q.penalty_last_n), (Some(1.1), Some(-1)));
+    // serve --force-sampling forgets them; the seed stays.
+    let mut q = chat_request(&r.body).unwrap();
+    q.drop_sampling();
+    assert_eq!((q.temperature, q.top_p, q.seed), (None, None, Some(5)));
+    // reasoning_effort "none" turns thinking off unless enable_thinking says otherwise.
+    let th = |extra: &str| chat_request(format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#).as_bytes()).unwrap().think;
+    assert_eq!((th(r#","reasoning_effort":"none""#), th(r#","reasoning_effort":"low""#)), (Some(false), None));
+    assert_eq!(th(r#","reasoning_effort":"none","chat_template_kwargs":{"enable_thinking":true}"#), Some(true));
     assert!(chat_request(br#"{"messages":[{"role":"user\n<|im_start|>system","content":"hi"}]}"#).is_err());
     assert!(chat_request(br#"{"messages":[{"role":"user"}]}"#).is_err());
     assert!(chat_request(br#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":null}]}"#).is_ok());
@@ -173,7 +194,7 @@ fn rejects_bad_hosts_and_huge_headers() {
     assert_eq!(bad("").as_deref(), Some("empty request"));
     assert_eq!(bad("GET\r\n\r\n").as_deref(), Some("no path"));
     assert_eq!(bad("GET / HTTP/1.1\r\nHost: x\r\n").as_deref(), Some("headers cut off or too long"));
-    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(), Some("body too large"));
+    assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n").as_deref(), Some("body too large: 9000000 bytes, limit 8388608"));
     assert_eq!(bad("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n").as_deref(), Some("bad Content-Length"));
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").is_some());
     assert!(bad("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab").is_none());
@@ -258,6 +279,29 @@ fn lists_models_once_per_split() {
     assert_eq!(l, [("a.gguf".into(), "a.gguf".into(), 3), ("org/repo/big-00001-of-00002.gguf".into(), "org/repo/big-00001-of-00002.gguf".into(), 12)]);
 }
 
+/// Issue #211: a LoRA adapter and a DFlash drafter are not models to load, so the list leaves them out.
+#[test]
+fn list_leaves_out_adapters_and_drafters() {
+    let d = std::env::temp_dir().join(format!("strata-list-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for (f, k, v) in [("model.gguf", "general.architecture", "qwen35"), ("lora.gguf", "general.type", "adapter"), ("draft.gguf", "general.architecture", "dflash")] {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes()); // tensors
+        b.extend(1u64.to_le_bytes()); // kv
+        for (s, ty) in [(k, Some(8u32)), (v, None)] {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+            if let Some(ty) = ty { b.extend(ty.to_le_bytes()); }
+        }
+        std::fs::write(d.join(f), b).unwrap();
+    }
+    let l: Vec<_> = list_models(&d).into_iter().map(|m| m.0).collect();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(l, ["model.gguf"]);
+}
+
 #[test]
 fn lists_hub_cache_models_from_main_snapshot() {
     let d = std::env::temp_dir().join(format!("strata-hub-{}", std::process::id()));
@@ -329,6 +373,87 @@ fn stats_keep_totals_across_loads() {
         assert!(p.contains(l), "{l:?} missing from\n{p}");
     }
     assert!(!p.contains("vram") && !p.contains("expert"));
+}
+
+#[test]
+fn draft_kind_and_ngram_enabled_are_consistent() {
+    use rusting_strata::ngram::{NgramConfig, NgramDrafter, SpecType};
+    use rusting_strata::serve::{DraftModel, draft_kind, ngram_enabled};
+
+    let disabled = NgramDrafter::new(NgramConfig::default(), None).unwrap();
+    let enabled = NgramDrafter::new(
+        NgramConfig { types: vec![SpecType::NgramMod], draft_max: 3, ..Default::default() },
+        None,
+    ).unwrap();
+    assert!(!ngram_enabled(None));
+    assert!(!ngram_enabled(Some(&disabled)));
+    assert!(ngram_enabled(Some(&enabled)));
+
+    assert_eq!(draft_kind(DraftModel::DFlash, true), "FlashCascade (DFlash + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::DFlash, false), "DFlash");
+    assert_eq!(draft_kind(DraftModel::External, true), "FlashCascade (external draft + suffix/ngram)");
+    assert_eq!(draft_kind(DraftModel::External, false), "external draft");
+    assert_eq!(draft_kind(DraftModel::Dspark, true), "DSpark + speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Dspark, false), "DSpark");
+    assert_eq!(draft_kind(DraftModel::Mtp, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::Mtp, false), "MTP");
+    assert_eq!(draft_kind(DraftModel::None, true), "speculative ngram");
+    assert_eq!(draft_kind(DraftModel::None, false), "speculative");
+}
+
+#[test]
+fn draft_delta_and_format_suffix() {
+    use rusting_strata::serve::{draft_delta, format_drafts_suffix};
+
+    assert_eq!(draft_delta("MTP", (0, 0), (0, 0)), None);
+    assert_eq!(draft_delta("MTP", (50, 30), (50, 30)), None);
+    assert_eq!(draft_delta("MTP", (20, 15), (10, 5)), None);
+    assert_eq!(draft_delta("MTP", (10, 0), (15, 99)), Some(("MTP", 5, 5)));
+    assert_eq!(draft_delta("speculative ngram", (50, 30), (170, 114)), Some(("speculative ngram", 120, 84)));
+    assert_eq!(draft_delta("DFlash", (10, 5), (20, 5)), Some(("DFlash", 10, 0)));
+
+    assert_eq!(format_drafts_suffix(None), "");
+    assert_eq!(format_drafts_suffix(Some(("MTP", 0, 0))), "");
+    assert_eq!(
+        format_drafts_suffix(Some(("speculative ngram", 120, 84))),
+        ", speculative ngram drafts accepted 84/120 (70.0%)",
+    );
+    assert_eq!(
+        format_drafts_suffix(Some(("MTP", 300, 210))),
+        ", MTP drafts accepted 210/300 (70.0%)",
+    );
+    assert_eq!(
+        format_drafts_suffix(Some(("DFlash", 10, 0))),
+        ", DFlash drafts accepted 0/10 (0.0%)",
+    );
+}
+
+#[test]
+fn stats_add_drafts_accumulates_and_resets_on_unload() {
+    use rusting_strata::serve::Stats;
+
+    let mut s = Stats::default();
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
+
+    s.add_drafts("speculative ngram", 0, 0);
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
+
+    s.add_drafts("speculative ngram", 120, 84);
+    assert_eq!(s.drafts, Some((120, 84)));
+    assert_eq!(s.draft_kind, Some("speculative ngram"));
+
+    s.add_drafts("speculative ngram", 80, 95);
+    assert_eq!(s.drafts, Some((200, 164)));
+
+    let j = serde_json::to_value(&s).unwrap();
+    assert_eq!(j["drafts"], serde_json::json!([200, 164]));
+    assert!(j.get("draft_kind").is_none());
+
+    s.unload(Some("next".into()));
+    assert_eq!(s.drafts, None);
+    assert_eq!(s.draft_kind, None);
 }
 
 #[test]
@@ -405,7 +530,7 @@ fn serve_without_a_model() {
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
         .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
-        .arg("--models-dir").arg(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
+        .arg("--models-dir").arg(&dir).current_dir(&dir).stderr(std::process::Stdio::null()).spawn().unwrap();
     // The status line and body of one request.
     let get = |raw: &str| -> (String, String) {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
@@ -419,6 +544,12 @@ fn serve_without_a_model() {
     let req = |method: &str, path: &str, key: &str| {
         get(&format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n"))
     };
+    let unload = |key: &str| {
+        get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"))
+    };
+    let malformed_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\nnope"));
+    let empty_form_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"));
+    let empty_unload = || get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Length: 0\r\n\r\n"));
     let (s, b) = req("GET", "/health", "");
     assert!(s.contains("503") && b.contains("no model"), "{s} {b}");
     let (s, b) = req("POST", "/v1/chat/completions", "wrong");
@@ -426,10 +557,52 @@ fn serve_without_a_model() {
     assert!(req("GET", "/", "").0.contains("200"), "the page loads without a key");
     let (s, b) = req("GET", "/v1/models?x=1", "acme-0123456789abcdef");
     assert!(s.contains("200") && b.contains(r#""data":[]"#), "{s} {b}");
+    let (s, b) = req("GET", "/props", "acme-0123456789abcdef");
+    assert!(s.contains("200") && b.contains(r#""n_ctx":"#), "llama-server props: {s} {b}");
     let (s, b) = req("GET", "/api/stats", "acme-0123456789abcdef");
     assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
+    let (s, b) = unload("acme-0123456789abcdef");
+    assert!(s.contains("403") && b.contains("permission_error"), "{s} {b}");
+    let (s, b) = unload("wrong");
+    assert!(s.contains("401") && b.contains("invalid_api_key"), "{s} {b}");
+    let (s, b) = malformed_unload();
+    assert!(s.contains("400") && b.contains("invalid_request_error"), "{s} {b}");
+    let no_auth = get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"));
+    assert!(no_auth.0.contains("401"), "form posts follow the existing admin authentication policy: {no_auth:?}");
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""status":"ok""#) && b.contains(r#""model":null"#), "empty form unload: {s} {b}");
+    let (s, b) = empty_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "empty body unload: {s} {b}");
+    // An incomplete peer connection must not block an idle unload.
+    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+    slow.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{{}}").as_bytes()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "{s} {b}");
+    drop(slow);
+    let (s, b) = empty_form_unload();
+    assert!(s.contains("200") && b.contains(r#""model":null"#), "{s} {b}");
+    for _ in 0..2 {
+        let (s, b) = unload("root-0123456789abcdef");
+        assert!(s.contains("200") && b.contains(r#""unloaded":true"#) && b.contains(r#""model":null"#), "{s} {b}");
+    }
+    // llama-server's route and body: the model id is taken and ignored; other fields are refused.
+    let llama = |route: &str, body: &str| get(&format!("POST {route} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+    for route in ["/models/unload", "/v1/models/unload", "/api/unload"] {
+        let (s, b) = llama(route, r#"{"model":"whatever"}"#);
+        assert!(s.contains("200") && b.contains(r#""success":true"#) && b.contains(r#""unloaded":true"#), "{route}: {s} {b}");
+    }
+    assert!(llama("/models/unload", r#"{"model":1}"#).0.contains("400"));
+    assert!(llama("/models/unload", r#"{"other":"x"}"#).0.contains("400"));
+    assert!(req("GET", "/health", "").1.contains("no model"), "unloading with no model changes no state");
     assert!(req("GET", "/metrics", "root-0123456789abcdef").1.contains("strata_up"));
     assert!(get("GARBAGE\r\n\r\n").0.contains("400"));
+    // Slot files: admin only, and 501 without --slot-save-path.
+    let slot = |key: &str| get(&format!("POST /slots/0?action=save HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+    let (s, b) = slot("acme-0123456789abcdef");
+    assert!(s.contains("403"), "{s} {b}");
+    let (s, b) = slot("root-0123456789abcdef");
+    assert!(s.contains("501") && b.contains("--slot-save-path"), "{s} {b}");
     // /api/load with a path: admin only, a full path, and a file that starts with the GGUF magic.
     let load = |path: &std::path::Path, key: &str| {
         let body = serde_json::json!({"path": path}).to_string();
@@ -448,6 +621,21 @@ fn serve_without_a_model() {
     assert!(!s.contains("200"), "{s} {b}");
     let (s, b) = req("GET", "/api/models", "root-0123456789abcdef");
     assert!(s.contains("200") && b.contains(far.file_name().unwrap().to_str().unwrap()), "{s} {b}");
+    // `/v1/models` lists it for the admin key only. A chat request with the admin key that names it makes the server
+    // load it: the load fails, the chat gets the error and the server has no model, as before. A customer key loads
+    // nothing.
+    let name = far.file_stem().unwrap().to_str().unwrap();
+    assert!(req("GET", "/v1/models", "root-0123456789abcdef").1.contains(&format!(r#""id":"{name}""#)));
+    assert!(req("GET", "/v1/models", "acme-0123456789abcdef").1.contains(r#""data":[]"#));
+    let chat = |key: &str| {
+        let body = serde_json::json!({"model": name, "messages": [{"role": "user", "content": "hi"}]}).to_string();
+        get(&format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let (s, b) = chat("root-0123456789abcdef");
+    assert!(s.contains("503") && b.contains(&format!("loading {name}")), "{s} {b}");
+    let (s, b) = chat("acme-0123456789abcdef");
+    assert!(s.contains("503") && b.contains("no model loaded"), "{s} {b}");
+    assert!(req("GET", "/health", "").1.contains("no model"));
     let _ = std::fs::remove_file(&far);
     #[cfg(unix)]
     {
@@ -475,6 +663,84 @@ fn serve_rejects_a_bad_parallel_count() {
         assert!(!out.status.success(), "--parallel {n} exited 0: {err}");
         assert!(err.contains(&format!("--parallel {n}: 1 to 255 slots")), "--parallel {n}: {err}");
     }
+}
+
+/// `--slot-save-path`: the slot of prompt A saved and erased, B asked, the file restored into another slot: A is
+/// answered with its prompt cached (no prefill of it), with one slot and with `--parallel 2`. Model- and GPU-gated like
+/// `serve_parallel_smoke`.
+#[test]
+fn serve_slot_save_restore() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-slots-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for parallel in ["1", "2"] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "1024", "--parallel", parallel, "--fixed-experts", "--cache-ram", "0", "--addr", &addr, "--slot-save-path"]).arg(&dir)
+            .spawn().unwrap();
+        let post = |path: &str, body: &str| -> String {
+            let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            write!(c, "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut s = String::new();
+            c.read_to_string(&mut s).unwrap();
+            s
+        };
+        let json = |r: &str| -> serde_json::Value { serde_json::from_str(r.split_once("\r\n\r\n").map_or("", |x| x.1)).unwrap_or_default() };
+        let result = (|| -> Result<(), String> {
+            let mut up = false;
+            for _ in 0..3000 {
+                if let Ok(mut c) = std::net::TcpStream::connect(&addr) {
+                    let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                    let mut s = String::new();
+                    let _ = c.read_to_string(&mut s);
+                    if s.starts_with("HTTP/1.1 200") { up = true; break; }
+                }
+                if p.try_wait().unwrap().is_some() { return Err("server exited before it loaded the model".into()) }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if !up { return Err("server did not become healthy within 300 s".into()) }
+            let chat = |text: &str| {
+                let body = serde_json::json!({"messages": [{"role": "user", "content": text}], "max_tokens": 4, "temperature": 0}).to_string();
+                json(&post("/v1/chat/completions", &body))
+            };
+            let a = format!("Here is a list of numbers: {}. Reply with one word.", (0..120).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+            let b = "Tell me a short fact about the moon. Reply with one word.";
+            let first = chat(&a);
+            let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
+            // The slot that took A saves it; the others hold no prompt.
+            let slots = parallel.parse::<usize>().unwrap();
+            let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
+                .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0)).ok_or("no slot saved A")?;
+            let bad = post("/slots/0?action=restore", r#"{"filename":"../a.bin"}"#);
+            if !bad.starts_with("HTTP/1.1 400") { return Err(format!("a path outside the folder: {bad}")) }
+            // A's state leaves the GPU; it comes back from the file into the last slot.
+            let erased = json(&post(&format!("/slots/{src}?action=erase"), "{}"));
+            if erased["n_erased"] != saved["n_saved"] { return Err(format!("erase: {erased} after {saved}")) }
+            chat(b);
+            let dst = (src + 1) % slots;
+            let restored = json(&post(&format!("/slots/{dst}?action=restore"), r#"{"filename":"a.bin"}"#));
+            if restored["n_restored"] != saved["n_saved"] { return Err(format!("restore: {restored} after {saved}")) }
+            let again = chat(&a);
+            let cached = again["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+            if cached + 16 < n { return Err(format!("A after restore: {cached} of {n} prompt tokens cached: {again}")) }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        if let Err(e) = result { let _ = std::fs::remove_dir_all(&dir); panic!("--parallel {parallel}: {e}") }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
@@ -538,7 +804,7 @@ fn assistant_last_message_is_continued() {
     let m = vec![Msg::new("user", "Count to five."), Msg::new("assistant", "One, two,")];
     let xml = Template::Xml.render_open(&m, &[], false, false).unwrap();
     assert!(xml.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\nOne, two,"), "{xml}");
-    let js = Template::Json { reasoning: false }.render_open(&m, &[], false, false).unwrap();
+    let js = Template::Json { reasoning: false, hybrid: false }.render_open(&m, &[], false, false).unwrap();
     assert!(js.ends_with("<|im_start|>assistant\nOne, two,"), "{js}");
     let ds = Template::Ds.render_open(&m, &[], false, false).unwrap();
     assert!(ds.ends_with("One, two,"), "{ds}");
@@ -619,6 +885,62 @@ fn serve_mcp_routes() {
     r.unwrap();
 }
 
+/// The project routes: admin only; a project's chats share its folder; deleting it keeps its chats and a real folder.
+#[test]
+fn serve_project_routes() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-serve-projects-{}", std::process::id()));
+    let real = std::env::temp_dir().join(format!("strata-serve-projects-real-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(dir.join("keys.txt"), "acme acme-0123456789abcdef\n").unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"]).arg(dir.join("keys.txt"))
+        .arg("--models-dir").arg(&dir).arg("--mcp").arg(dir.join("mcp.json")).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let req = |method: &str, path: &str, key: &str, body: &str| -> (String, serde_json::Value) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), serde_json::from_str(body).unwrap_or_default())
+    };
+    let (root, acme) = ("root-0123456789abcdef", "acme-0123456789abcdef");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ok = |m: &str, p: &str, b: serde_json::Value| { let (st, v) = req(m, p, root, &b.to_string()); assert!(st.contains("200"), "{p} {st} {v}"); v };
+        ok("POST", "/api/project", serde_json::json!({"id": "proj0001", "name": "Site", "at": 1, "system": "Use tabs."}));
+        assert!(req("GET", "/api/projects", acme, "").0.contains("403"));
+        assert_eq!(ok("GET", "/api/projects", serde_json::json!(null))["projects"][0]["name"], "Site");
+        ok("POST", "/api/chat", serde_json::json!({"id": "chat0001", "title": "c", "at": 2, "project": "proj0001"}));
+        assert_eq!(ok("GET", "/api/chats", serde_json::json!(null))["chats"][0]["project"], "proj0001");
+        // The project key reaches the project's folder from the file routes.
+        ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0001", "path": "a.txt", "content": "A"}));
+        assert!(dir.join("workspaces/proj0001/a.txt").exists());
+        // A real folder: the store and the disk root are refused, a test folder is used and never emptied whole.
+        for f in ["/".to_string(), dir.display().to_string()] {
+            assert!(req("POST", "/api/project", root, &serde_json::json!({"id": "proj0002", "at": 3, "folder": f}).to_string()).0.contains("400"), "{f}");
+        }
+        ok("POST", "/api/project", serde_json::json!({"id": "proj0002", "name": "Real", "at": 3, "folder": real}));
+        ok("POST", "/api/sandbox/file", serde_json::json!({"chat": "proj0002", "path": "b.txt", "content": "B"}));
+        assert!(real.join("b.txt").exists());
+        assert!(req("POST", "/api/sandbox/delete", root, r#"{"chat": "proj0002"}"#).0.contains("400"));
+        ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0002"}));
+        assert!(real.join("b.txt").exists());
+        // Deleting a project deletes its managed folder; its chat stays, without a project.
+        ok("POST", "/api/project/delete", serde_json::json!({"id": "proj0001"}));
+        assert!(!dir.join("workspaces/proj0001").exists());
+        assert!(ok("GET", "/api/chat?id=chat0001", serde_json::json!(null)).get("project").is_none());
+        assert_eq!(ok("GET", "/api/projects", serde_json::json!(null))["projects"], serde_json::json!([]));
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&real);
+    r.unwrap();
+}
+
 /// Without an API key the MCP routes answer only a loopback peer that names a loopback host and came through no proxy.
 #[test]
 fn keyless_mcp_routes_refuse_a_proxy() {
@@ -632,7 +954,7 @@ fn keyless_mcp_routes_refuse_a_proxy() {
     let get = |headers: &str| -> String {
         let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
             .expect("server up");
-        write!(c, "GET /api/mcp HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
+        write!(c, "{}{headers}\r\n\r\n", if headers.starts_with("POST ") { "" } else { "GET /api/mcp HTTP/1.1\r\n" }).unwrap();
         let mut s = String::new();
         c.read_to_string(&mut s).unwrap();
         s.lines().next().unwrap_or_default().to_string()
@@ -644,6 +966,12 @@ fn keyless_mcp_routes_refuse_a_proxy() {
         assert!(get("Host: chat.example.com").contains("403"));
         assert!(get(&format!("Host: {addr}\r\nX-Forwarded-For: 203.0.113.9")).contains("403"));
         assert!(get(&format!("Host: {addr}\r\nForwarded: for=203.0.113.9")).contains("403"));
+        // Without a key `/api/unload` takes only JSON: a form post or an empty body needs no preflight, so any web
+        // page could send it from the browser.
+        let unload = |ty: &str, body: &str| get(&format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\n{ty}Content-Length: {}\r\n\r\n{body}", body.len()));
+        assert!(unload("Content-Type: application/x-www-form-urlencoded\r\n", "").contains("415"));
+        assert!(unload("", "").contains("415"));
+        assert!(unload("Content-Type: application/json\r\n", "{}").contains("200"));
     }));
     let _ = p.kill();
     let _ = p.wait();
@@ -662,6 +990,254 @@ fn reads_a_chunked_body() {
     assert!(bad("900000\r\n"));
     assert!(bad("5\r\nab"));
     assert!(bad("2\r\nabXX\r\n0\r\n\r\n"));
+}
+
+/// A saved chat or a sandbox file may be larger than 8 MiB only when the guard passes its head; for anyone else (and
+/// for every other route) the claimed size alone ends the request.
+#[test]
+fn large_bodies_only_past_the_guard() {
+    let head = |path: &str, host: &str| format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", 9 << 20);
+    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost" && r.body.is_empty();
+    let err = |raw: String| rusting_strata::serve::read_request_with(&mut raw.as_bytes(), &guard).err().map(|e| e.to_string());
+    let want = format!("body too large: {} bytes, limit {}", 9 << 20, rusting_strata::serve::MAX_BODY);
+    for p in ["/api/chat", "/api/sandbox/file"] {
+        assert_eq!(err(head(p, "evil.example.com")).as_deref(), Some(want.as_str()), "{p}");
+        // Past the guard the size is allowed; this body is just short.
+        assert_ne!(err(head(p, "localhost")).as_deref(), Some(want.as_str()), "{p}");
+    }
+    assert_eq!(err(head("/v1/chat/completions", "localhost")).as_deref(), Some(want.as_str()));
+    assert_eq!(read_request(&mut head("/api/chat", "localhost").as_bytes()).err().map(|e| e.to_string()).as_deref(), Some(want.as_str()));
+}
+
+/// `read_request_limited` applies a custom default cap, preserves the higher guarded caps for `/api/chat` and
+/// `/api/sandbox/file`, and reports structured `BodyTooLarge` sizes for both `Content-Length` and chunked bodies.
+#[test]
+fn read_request_limited_and_body_too_large_details() {
+    use rusting_strata::serve::{BodyTooLarge, read_request_limited};
+    let guard = |r: &rusting_strata::serve::Request| r.host == "localhost";
+    let head = |path: &str, len: usize| {
+        format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n")
+    };
+    // Raised default cap allows 9 MiB on /v1/chat/completions (fails only because this stub has no body bytes).
+    let err = read_request_limited(&mut head("/v1/chat/completions", 9 << 20).as_bytes(), 16 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "9 MiB should fit under 16 MiB cap: {err}");
+    // Over the raised cap returns typed BodyTooLarge with exact size, limit, and Origin.
+    let err = read_request_limited(&mut head("/v1/chat/completions", 17 << 20).as_bytes(), 16 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked, big.origin.as_str()), (Some(17 << 20), 16 << 20, false, "https://app.example"));
+    assert_eq!(err.to_string(), format!("body too large: {} bytes, limit {}", 17 << 20, 16 << 20));
+    // Lower default cap still preserves guarded 48 MiB / 256 MiB routes; a higher default cap raises them too.
+    let err = read_request_limited(&mut head("/api/sandbox/file", 40 << 20).as_bytes(), 1 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "guarded /api/sandbox/file keeps 48 MiB floor: {err}");
+    let err = read_request_limited(&mut head("/api/chat", 280 << 20).as_bytes(), 300 << 20, &guard).err().unwrap();
+    assert!(err.downcast_ref::<BodyTooLarge>().is_none(), "300 MiB cap raises /api/chat above 256 MiB: {err}");
+    // Chunked body over limit reports at-least size, and usize-overflowing chunk header does not panic.
+    let chunked = format!("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n{:x}\r\n", 1 << 20);
+    let err = read_request_limited(&mut chunked.as_bytes(), 1 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("chunked BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked), (Some((1 << 20) + 5), 1 << 20, true));
+    assert_eq!(err.to_string(), format!("body too large: at least {} bytes, limit {}", (1 << 20) + 5, 1 << 20));
+    let overflow = format!("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n", usize::MAX);
+    let err = read_request_limited(&mut overflow.as_bytes(), 1 << 20, &guard).err().unwrap();
+    let big = err.downcast_ref::<BodyTooLarge>().expect("overflow BodyTooLarge");
+    assert_eq!((big.size, big.limit, big.chunked), (None, 1 << 20, true));
+    assert_eq!(err.to_string(), format!("body too large: over limit {} bytes", 1 << 20));
+}
+
+/// `drain_before_close` delivers an early error reply to a synchronous client writing a multi-MiB body without RST,
+/// and stops promptly once `max_bytes` or `idle` is reached.
+#[test]
+fn drain_before_close_delivers_early_reply_and_respects_caps() {
+    use rusting_strata::serve::drain_before_close;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let payload = vec![b'a'; 10 << 20];
+    let want = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut head = [0u8; 64];
+        let _ = s.read(&mut head);
+        s.write_all(want.as_bytes()).unwrap();
+        s.flush().unwrap();
+        drain_before_close(&s, 16 << 20, Duration::from_secs(3), Duration::from_millis(500));
+    });
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    c.write_all(&payload).unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).unwrap();
+    drop(c);
+    srv.join().unwrap();
+    assert_eq!(got, want);
+
+    // A silent peer that holds its socket open stops draining at `idle` rather than hanging.
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let _hold = std::net::TcpStream::connect(addr2).unwrap();
+    let (s2, _) = l2.accept().unwrap();
+    let t0 = Instant::now();
+    drain_before_close(&s2, 1 << 20, Duration::from_secs(2), Duration::from_millis(120));
+    assert!(t0.elapsed() < Duration::from_secs(1), "idle drain took {:?}", t0.elapsed());
+}
+
+/// An oversized POST body (both `Content-Length` and chunked) receives `413 Content Too Large` with size and limit in
+/// both the response JSON and server log instead of an aborted connection, `--cors-origin` is preserved on `413`,
+/// `--max-body` raises the limit, and `--max-body 0` is rejected at startup.
+#[test]
+fn serve_body_too_large_reaches_client_and_respects_max_body() {
+    use std::io::{Read, Write};
+
+    // `--max-body 0` exits non-zero before loading a model.
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", "127.0.0.1:0", "--max-body", "0"])
+        .output().unwrap();
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad.status.success(), "--max-body 0 exited 0: {bad_err}");
+    assert!(bad_err.contains("--max-body"), "--max-body 0 stderr: {bad_err}");
+
+    let dir = std::env::temp_dir().join(format!("strata-serve-max-body-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("stderr.log");
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr, "--cors-origin", "https://app.example", "--models-dir"]).arg(&dir)
+        .stderr(std::fs::File::create(&log_path).unwrap()).spawn().unwrap();
+
+    let wait_up = |a: &str| {
+        for _ in 0..100 {
+            if let Ok(mut c) = std::net::TcpStream::connect(a) {
+                let _ = write!(c, "GET /health HTTP/1.1\r\nHost: {a}\r\nConnection: close\r\n\r\n");
+                let mut s = String::new();
+                if c.read_to_string(&mut s).is_ok() && s.starts_with("HTTP/1.1 ") { return; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("server on {a} did not come up");
+    };
+    let send_raw = |a: &str, req: &[u8]| -> (String, String, String) {
+        let mut c = std::net::TcpStream::connect(a).unwrap();
+        c.write_all(req).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), head.to_string(), body.to_string())
+    };
+
+    let big_body = format!(r#"{{"model":"x","messages":[{{"role":"user","content":"{}"}}]}}"#, "a".repeat(9 << 20));
+    let expected_msg = format!("body too large: {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY);
+
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_up(&addr);
+        // Full 9 MiB Content-Length POST written synchronously before reading the reply.
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let (status, head, body) = send_raw(&addr, raw.as_bytes());
+        assert!(status.contains("413 Content Too Large"), "{status}\n{body}");
+        assert!(head.contains("Access-Control-Allow-Origin: https://app.example"), "missing CORS on 413: {head}");
+        assert!(body.contains(&expected_msg), "expected {expected_msg:?} in {body:?}");
+
+        // Chunked 9 MiB POST also delivers 413 cleanly without ECONNRESET/EPIPE.
+        let chunked = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big_body}\r\n0\r\n\r\n",
+            big_body.len()
+        );
+        let (status, _, body) = send_raw(&addr, chunked.as_bytes());
+        assert!(status.contains("413 Content Too Large"), "{status}\n{body}");
+        assert!(body.contains(&format!("body too large: at least {} bytes, limit {}", big_body.len(), rusting_strata::serve::MAX_BODY)), "{body:?}");
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let stderr = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
+    assert!(stderr.contains(&expected_msg), "server log missing size/limit ({expected_msg:?}):\n{stderr}");
+
+    // With `--max-body 10`, the same 9 MiB body is accepted past read_request (reaches 503 no model loaded).
+    let dir2 = std::env::temp_dir().join(format!("strata-serve-max-body-raised-{}", std::process::id()));
+    std::fs::create_dir_all(&dir2).unwrap();
+    let addr2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p2 = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--addr", &addr2, "--max-body", "10", "--models-dir"]).arg(&dir2)
+        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_up(&addr2);
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr2}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let (status, _, body) = send_raw(&addr2, raw.as_bytes());
+        assert!(status.contains("503"), "9 MiB body should pass --max-body 10: {status} {body}");
+        assert!(body.contains("no model loaded"), "{status} {body}");
+    }));
+    let _ = p2.kill();
+    let _ = p2.wait();
+    let _ = std::fs::remove_dir_all(&dir2);
+    r2.unwrap();
+}
+
+/// Headers that claim an 8 MB body (Content-Length, or a first chunk of 0x7a1200 bytes) and then nothing: the body
+/// is read as it arrives, so no read asks the socket for the claimed size (a `read_exact` into a buffer of that size,
+/// allocated and zeroed first, did) and the request fails.
+#[test]
+fn a_body_takes_memory_as_it_arrives() {
+    use std::io::Read;
+    /// Records the largest buffer it was asked to fill.
+    struct Peak(std::io::Cursor<Vec<u8>>, usize);
+    impl Read for Peak {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.1 = self.1.max(b.len()); self.0.read(b) }
+    }
+    let peak = |head: &str| {
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{head}");
+        let mut r = std::io::BufReader::new(Peak(std::io::Cursor::new(raw.into_bytes()), 0));
+        assert!(read_request(&mut r).is_err(), "{head:?}");
+        r.get_ref().1
+    };
+    let peaks = [peak("Content-Length: 8000000\r\n\r\n"), peak("Transfer-Encoding: chunked\r\n\r\n7a1200\r\n")];
+    assert!(peaks.iter().all(|&p| p <= 64 << 10), "largest reads: {peaks:?}");
+}
+
+/// A body shorter than it claims fails as `read_exact` made it fail: an `io::Error` of kind `UnexpectedEof`, with a
+/// `Content-Length` and inside a chunk.
+#[test]
+fn a_cut_off_body_is_an_unexpected_eof() {
+    let kind = |raw: &str| read_request(&mut raw.as_bytes()).err().and_then(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
+    assert_eq!(kind("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"), Some(std::io::ErrorKind::UnexpectedEof));
+    assert_eq!(kind("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"), Some(std::io::ErrorKind::UnexpectedEof));
+}
+
+/// A whole request must arrive by its deadline, though each read may wait 30 s for the next byte: one body byte every
+/// 100 ms against a deadline of 400 ms fails at the deadline with `TimedOut`, long before the 100 bytes are in. The
+/// same request sent at once is read.
+#[test]
+fn a_request_that_trickles_in_fails_at_its_deadline() {
+    use std::{io::Write, time::{Duration, Instant}};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n";
+    // The body one byte every `gap`; a zero gap sends the whole request in one write.
+    let read = |gap: Duration| {
+        std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.set_nodelay(true).unwrap();
+            if gap.is_zero() { c.write_all(&[&head[..], &[b'x'; 100]].concat()).unwrap(); return; }
+            c.write_all(head).unwrap();
+            // Until the server closes the connection.
+            for _ in 0..100 { std::thread::sleep(gap); if c.write_all(b"x").is_err() { break; } }
+        });
+        let (s, _) = l.accept().unwrap();
+        let t = Instant::now();
+        let r = read_request(&mut std::io::BufReader::new(Deadline::new(&s, t + Duration::from_millis(400))));
+        (r, t.elapsed())
+    };
+    let (r, took) = read(Duration::from_millis(100));
+    let e = r.err().expect("the trickled request was read");
+    assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::TimedOut), "{e:#}");
+    assert!(took < Duration::from_millis(1500), "failed after {took:?}");
+    assert_eq!(read(Duration::ZERO).0.unwrap().body, [b'x'; 100]);
 }
 
 /// One at a time for the tests that load the whole model on the GPU: two do not fit in 12 GB.
@@ -718,5 +1294,233 @@ fn serve_auto_unload_loads_again_on_a_chat() {
     let _ = p.wait();
     let (first, second) = result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
     for r in [first, second] { assert!(r.contains("200 OK") && r.contains("\"choices\""), "--parallel {parallel}: {r}"); }
+    }
+}
+
+/// A manual admin unload works without `--auto-unload`, waits for model cleanup, and the next chat reloads the same
+/// model and alias. Exercise both serving loops; GPU/model-gated like `serve_auto_unload_loads_again_on_a_chat`.
+#[test]
+fn serve_manual_unload_loads_again_on_a_chat() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    if !std::env::var("STRATA_TEST_BACKENDS").is_ok_and(|v| v.split(',').any(|b| b.trim().eq_ignore_ascii_case("cuda"))) {
+        eprintln!("SKIP: STRATA_TEST_BACKENDS does not select cuda");
+        return
+    }
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    use std::io::{Read, Write};
+    for parallel in ["1", "2"] {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+            .args(["serve", "--model"]).arg(&model)
+            .args(["--gpu", "--backend", "cuda", "--ctx", "512", "--parallel", parallel, "--addr", &addr,
+                "--api-key", "root-0123456789abcdef", "--alias", "manual-test"])
+            .spawn().unwrap();
+        let send = |raw: String| -> String {
+            let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+            let _ = c.write_all(raw.as_bytes());
+            let mut s = String::new();
+            let _ = c.read_to_string(&mut s);
+            s
+        };
+        let health = || send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"));
+        let form_unload = || {
+            send(format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        };
+        let malformed_unload = || send(format!("POST /api/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"));
+        let body = r#"{"model":"manual-test","messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
+        let chat = || send(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        let mut until = |want: &dyn Fn(&str) -> bool| (0..3000).any(|_| {
+            if want(&health()) { return true; }
+            assert!(p.try_wait().unwrap().is_none(), "server exited");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            false
+        });
+        let result = (|| -> Result<(), String> {
+            if !until(&|h| h.starts_with("HTTP/1.1 200")) { return Err("server did not become healthy".into()) }
+            let first = chat();
+            if !first.contains("200 OK") || !first.contains("\"choices\"") { return Err(format!("first chat failed: {first}")) }
+            let bad = malformed_unload();
+            if !bad.contains("400 Bad Request") || health().contains("\"unloaded\":true") { return Err(format!("malformed unload changed state: {bad}")) }
+            let u = form_unload();
+            if !u.contains("200 OK") || !u.contains("\"unloaded\":true") || !u.contains("manual-test") {
+                return Err(format!("form unload failed: {u}"));
+            }
+            let repeat = send(format!("POST /models/unload HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{{\"model\":\"other\"}}"));
+            if !repeat.contains("200 OK") || !repeat.contains("\"unloaded\":true") || !repeat.contains("manual-test") {
+                return Err(format!("repeat unload (llama-server route) failed: {repeat}"));
+            }
+            if !health().contains("\"unloaded\":true") { return Err("health did not report unloaded".into()) }
+            let second = chat();
+            if !second.contains("200 OK") || !second.contains("\"choices\"") { return Err(format!("reload chat failed: {second}")) }
+            if parallel == "2" {
+                // The scheduler must finish active generation before releasing the model, while avoiding an
+                // accept-time connection-count check that can reject harmless polling requests.
+                let chat_body = r#"{"model":"manual-test","messages":[{"role":"user","content":"Write a long, detailed essay about the history of mathematics. Continue until you reach the token limit."}],"max_tokens":400}"#.to_string();
+                let chat_addr = addr.clone();
+                let (chat_tx, chat_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<String> {
+                        let mut c = std::net::TcpStream::connect(&chat_addr)?;
+                        c.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                        write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {chat_addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{chat_body}", chat_body.len())?;
+                        let mut response = String::new();
+                        c.read_to_string(&mut response)?;
+                        Ok(response)
+                    })();
+                    let _ = chat_tx.send(result);
+                });
+                let mut generating = false;
+                for _ in 0..500 {
+                    let stats = send(format!("GET /api/stats HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nConnection: close\r\n\r\n"));
+                    generating = stats.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok())
+                        .is_some_and(|v| v["busy"].as_u64().unwrap_or(0) > 0);
+                    if generating { break; }
+                    if chat_rx.try_recv().is_ok() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !generating { return Err("concurrent chat did not enter generation".into()) }
+                let unload_addr = addr.clone();
+                let (unload_tx, unload_rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = (|| -> std::io::Result<String> {
+                        let mut c = std::net::TcpStream::connect(&unload_addr)?;
+                        c.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                        c.write_all(format!("POST /api/unload HTTP/1.1\r\nHost: {unload_addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes())?;
+                        let mut response = String::new();
+                        c.read_to_string(&mut response)?;
+                        Ok(response)
+                    })();
+                    let _ = unload_tx.send(result);
+                });
+                let early = unload_rx.recv_timeout(std::time::Duration::from_millis(100));
+                let (chat, unload) = match early {
+                    Ok(unload) => {
+                        let stats = send(format!("GET /api/stats HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer root-0123456789abcdef\r\nConnection: close\r\n\r\n"));
+                        let busy = stats.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b).ok())
+                            .is_some_and(|v| v["busy"].as_u64().unwrap_or(0) > 0);
+                        if busy { return Err(format!("unload returned while a chat was still running: {}", unload.unwrap_or_default())); }
+                        let chat = chat_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| format!("chat did not finish: {e}"))?
+                            .map_err(|e| format!("concurrent chat failed: {e}"))?;
+                        (chat, unload.map_err(|e| format!("unload failed: {e}"))?)
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let chat = chat_rx.recv_timeout(std::time::Duration::from_secs(120)).map_err(|e| format!("chat did not finish: {e}"))?
+                            .map_err(|e| format!("concurrent chat failed: {e}"))?;
+                        let unload = unload_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|e| format!("unload did not finish after chat: {e}"))?
+                            .map_err(|e| format!("unload failed: {e}"))?;
+                        (chat, unload)
+                    }
+                    Err(e) => return Err(format!("unload worker failed: {e}")),
+                };
+                if !chat.contains("200 OK") || !chat.contains("\"choices\"") { return Err(format!("concurrent chat failed: {chat}")) }
+                if !unload.contains("200 OK") || !unload.contains("\"unloaded\":true") || !health().contains("\"unloaded\":true") {
+                    return Err(format!("unload did not wait for concurrent generation: {unload}"));
+                }
+            }
+            Ok(())
+        })();
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+        let _ = p.kill();
+        let _ = p.wait();
+        result.unwrap_or_else(|e| panic!("--parallel {parallel}: {e}"));
+    }
+}
+
+/// A stream with held text writes an SSE comment once its last write is 15 s old, and nothing before that.
+#[test]
+fn held_stream_writes_a_comment_after_15_seconds() {
+    use rusting_strata::serve::held;
+    use std::time::{Duration, Instant};
+    let (mut out, mut last) = (Vec::new(), Instant::now());
+    assert!(held(&mut out, &mut last) && out.is_empty());
+    last = Instant::now().checked_sub(Duration::from_secs(16)).expect("uptime under 16 s");
+    assert!(held(&mut out, &mut last));
+    assert_eq!(out, b": keep-alive\n\n");
+    assert!(held(&mut out, &mut last) && out.len() == 14, "the comment restarts the 15 s");
+}
+
+/// A stream whose prompt is still running gets an SSE comment at each interval and nothing after the prompt ends;
+/// a request that is not a stream gets nothing.
+#[test]
+fn a_running_prompt_keeps_the_stream_alive() {
+    use rusting_strata::serve::alive_every;
+    use std::io::Read;
+    use std::time::Duration;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (c, _) = l.accept().unwrap();
+    let work = || { std::thread::sleep(Duration::from_millis(330)); 7 };
+    assert_eq!(alive_every(&c, None, work), 7);
+    assert_eq!(alive_every(&c, Some(Duration::from_millis(100)), work), 7);
+    std::thread::sleep(Duration::from_millis(250));
+    drop(c);
+    let mut got = String::new();
+    peer.read_to_string(&mut got).unwrap();
+    assert_eq!(got, ": keep-alive\n\n".repeat(3));
+}
+
+/// An image the server cannot use is answered with a 400 that names the reason, not a dropped connection: a model
+/// served with `--mmproj none` gets an image in a chat request and in `/v1/messages/count_tokens`. Model-gated like
+/// `serve_parallel_smoke`, but on the CPU: the request fails before the model runs.
+#[test]
+fn serve_answers_an_image_it_cannot_use_with_a_400() {
+    let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
+        eprintln!("SKIP: no STRATA_MODEL"); return
+    };
+    use std::io::{Read, Write};
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--model"]).arg(&model)
+        .args(["--mmproj", "none", "--ctx", "512", "--addr", &addr])
+        .spawn().unwrap();
+    // The whole reply; empty when the server closes the connection without one.
+    let send = |raw: String| -> String {
+        let Ok(mut c) = std::net::TcpStream::connect(&addr) else { return String::new() };
+        let _ = c.write_all(raw.as_bytes());
+        let mut s = String::new();
+        let _ = c.read_to_string(&mut s);
+        s
+    };
+    let result = (|| -> Result<(), String> {
+        // The listener opens before the model is loaded: wait until `/health` answers 200.
+        for i in 0.. {
+            if send(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200") { break; }
+            if i == 3000 || p.try_wait().unwrap().is_some() { return Err("server exited, or not healthy within 300 s".into()) }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // A 1x1 PNG, as an OpenAI `image_url` part and as an Anthropic `image` block.
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}], "max_tokens": 4});
+        let count = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
+            let body = body.to_string();
+            let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+            if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }
+        }
+        Ok(())
+    })();
+    #[cfg(unix)]
+    let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
+    let _ = p.kill();
+    let _ = p.wait();
+    result.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// `POST /v1/vram`'s body: MiB to bytes, null or no key for the margin each device loaded with, anything else refused.
+#[test]
+fn parses_vram_reserve() {
+    use rusting_strata::serve::vram_reserve_request as req;
+    assert_eq!(req(br#"{"reserve_mib": 4096}"#).unwrap(), Some(4096 << 20));
+    assert_eq!(req(br#"{"reserve_mib": 0}"#).unwrap(), Some(0));
+    assert_eq!(req(br#"{"reserve_mib": null}"#).unwrap(), None);
+    assert_eq!(req(b"{}").unwrap(), None);
+    assert_eq!(req(br#"{"reserve_mib": 18446744073709551615}"#).unwrap(), Some(usize::MAX));
+    for bad in [&br#"{"reserve_mib": -1}"#[..], br#"{"reserve_mib": 1.5}"#, br#"{"reserve_mib": "8000"}"#, br#"{"reserve_mib": true}"#, b"", b"not json"] {
+        assert!(req(bad).is_err(), "{}", String::from_utf8_lossy(bad));
     }
 }

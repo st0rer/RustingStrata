@@ -3,8 +3,11 @@
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use image::{DynamicImage, RgbImage};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// A decoded RGB image with rows top-to-bottom and interleaved channels (`R G B R G B ...`).
 pub type Rgb = RgbImage;
@@ -51,6 +54,105 @@ fn to_rgb(img: DynamicImage) -> Rgb {
     img.to_rgb8()
 }
 
+/// Read raw encoded image bytes once from a file path, `data:` URL, or `http(s)` URL.
+pub fn load_bytes(src: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        return decode_data_url(rest);
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return fetch_url(src);
+    }
+    let path = Path::new(src);
+    std::fs::read(path).with_context(|| format!("read image {}", path.display()))
+}
+
+/// Read an image's `(width, height)` from encoded bytes without decoding its pixels.
+pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().context("guess image format")?
+        .into_dimensions().context("read image dimensions")?;
+    Ok((w as usize, h as usize))
+}
+
+/// Read just the size-bearing header of the supported PNG, JPEG and WebP formats.
+fn stream_dimensions(reader: impl Read) -> anyhow::Result<(usize, usize)> {
+    fn read<const N: usize>(r: &mut impl Read) -> std::io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        r.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    let mut r = BufReader::new(reader);
+    let be16 = |b| u16::from_be_bytes(b) as usize;
+    let dims = match &read::<2>(&mut r)? {
+        b"\x89P" => {
+            anyhow::ensure!(&read::<14>(&mut r)? == b"NG\r\n\x1a\n\0\0\0\rIHDR", "invalid PNG header");
+            (u32::from_be_bytes(read(&mut r)?) as usize, u32::from_be_bytes(read(&mut r)?) as usize)
+        }
+        b"\xff\xd8" => loop {
+            anyhow::ensure!(read::<1>(&mut r)? == [0xff], "invalid JPEG marker");
+            let mut marker = read::<1>(&mut r)?[0];
+            while marker == 0xff { marker = read::<1>(&mut r)?[0]; }
+            match marker {
+                0xda | 0xd9 => bail!("JPEG frame header missing"),
+                0x01 | 0xd0..=0xd7 => continue,
+                _ => {}
+            }
+            let len = be16(read(&mut r)?);
+            anyhow::ensure!(len >= 2, "invalid JPEG segment length");
+            if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                anyhow::ensure!(len >= 8, "invalid JPEG frame length");
+                let _precision = read::<1>(&mut r)?;
+                let height = be16(read(&mut r)?);
+                break (be16(read(&mut r)?), height);
+            }
+            let skip = (len - 2) as u64;
+            anyhow::ensure!(std::io::copy(&mut r.by_ref().take(skip), &mut std::io::sink())? == skip, "truncated JPEG segment");
+        },
+        b"RI" => {
+            let header = read::<18>(&mut r)?;
+            anyhow::ensure!(&header[..2] == b"FF" && &header[6..10] == b"WEBP", "invalid WebP header");
+            match &header[10..14] {
+                b"VP8 " => {
+                    let frame = read::<10>(&mut r)?;
+                    anyhow::ensure!(frame[3..6] == [0x9d, 1, 0x2a], "invalid VP8 frame");
+                    let size = |a, b| (u16::from_le_bytes([a, b]) & 0x3fff) as usize;
+                    (size(frame[6], frame[7]), size(frame[8], frame[9]))
+                }
+                b"VP8L" => {
+                    anyhow::ensure!(read::<1>(&mut r)? == [0x2f], "invalid VP8L signature");
+                    let bits = u32::from_le_bytes(read(&mut r)?);
+                    ((bits as usize & 0x3fff) + 1, ((bits >> 14) as usize & 0x3fff) + 1)
+                }
+                b"VP8X" => {
+                    let canvas = read::<10>(&mut r)?;
+                    let size = |i: usize| u32::from_le_bytes([canvas[i], canvas[i + 1], canvas[i + 2], 0]) as usize + 1;
+                    (size(4), size(7))
+                }
+                _ => bail!("unsupported WebP header"),
+            }
+        }
+        _ => bail!("unrecognized image format"),
+    };
+    anyhow::ensure!(dims.0 > 0 && dims.1 > 0, "empty image dimensions");
+    Ok(dims)
+}
+
+/// Read an image's `(width, height)` from a file path, `data:` URL, or `http(s)` URL without decoding its pixels.
+pub fn image_dimensions(src: &str) -> anyhow::Result<(usize, usize)> {
+    if let Some(rest) = src.strip_prefix("data:") {
+        let payload = data_payload(rest)?.as_bytes();
+        return stream_dimensions(base64::read::DecoderReader::new(payload, &base64::engine::general_purpose::STANDARD));
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return stream_dimensions(fetch_body(src)?.into_reader().take(10 * 1024 * 1024));
+    }
+    let path = Path::new(src);
+    let (w, h) = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?
+        .with_guessed_format().with_context(|| format!("guess image format {}", path.display()))?
+        .into_dimensions().with_context(|| format!("read image dimensions {}", path.display()))?;
+    Ok((w as usize, h as usize))
+}
+
 /// Load an image from a file path, a `data:` URL, or an `http(s)` URL.
 pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
     if let Some(rest) = src.strip_prefix("data:") {
@@ -62,22 +164,56 @@ pub fn load_image(src: &str) -> anyhow::Result<Rgb> {
     decode_path(Path::new(src))
 }
 
-fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
+fn data_payload(rest: &str) -> anyhow::Result<&str> {
     let (meta, payload) = rest.split_once(',').context("data URL without a comma")?;
     anyhow::ensure!(meta.contains(";base64"), "only base64 data URLs are supported");
-    base64::engine::general_purpose::STANDARD.decode(payload).context("decode data URL base64")
+    Ok(payload)
+}
+
+fn decode_data_url(rest: &str) -> anyhow::Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(data_payload(rest)?).context("decode data URL base64")
 }
 
 fn fetch_url(url: &str) -> anyhow::Result<Vec<u8>> {
+    fetch_body(url)?.read_to_vec().context("read image body")
+}
+
+fn fetch_body(url: &str) -> anyhow::Result<ureq::Body> {
     check_public_url(url)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    // Without a proxy, the agent's lookups go through the same rule, so a changed DNS answer or a redirect cannot reach a private address.
+    let r = agent().get(url).call().with_context(|| format!("fetch {url}"))?;
+    // A 3xx comes back only through a proxy (see `agent_with`): say so, rather than fail to decode its body.
+    anyhow::ensure!(!r.status().is_redirection(), "image URL {url} redirects ({}); redirects are not followed through a proxy, give the address it redirects to", r.status());
+    Ok(r.into_body())
+}
+
+/// A new agent per image download, as before: downloads are rare next to inference, and the proxy variables are read
+/// each time (a cached agent would keep the first ones for the whole process).
+fn agent() -> ureq::Agent { agent_with(ureq::Proxy::try_from_env()) }
+
+fn agent_with(proxy: Option<ureq::Proxy>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
-    let mut r = agent.get(url).call().with_context(|| format!("fetch {url}"))?;
-    let body = r.body_mut().read_to_vec().context("read image body")?;
-    Ok(body)
+        // A proxy resolves the hosts it connects to, so the connect-time check cannot see a redirect target through it.
+        .max_redirects(if proxy.is_some() { 0 } else { 10 })
+        .proxy(proxy)
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::new(), PublicResolver::default())
+}
+
+/// ureq's resolver, refusing a host with any address `check_public_url` would refuse; it runs for every connection.
+#[derive(Debug, Default)]
+struct PublicResolver(DefaultResolver);
+
+impl Resolver for PublicResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        // The configured proxy is the operator's choice, so its own address is let through.
+        let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
+        if is_proxy || std::env::var("STRATA_ALLOW_PRIVATE_IMAGE_URLS").is_ok_and(|v| v == "1") || addrs.iter().all(|a| is_public_ip(a.ip().to_canonical())) { return Ok(addrs); }
+        Err(std::io::Error::other(format!("{} resolves to a private or loopback address", uri.host().unwrap_or_default())).into())
+    }
 }
 
 /// Reject URLs whose host resolves to a loopback, private, link-local or otherwise non-global address.
@@ -89,7 +225,8 @@ pub fn check_public_url(url: &str) -> anyhow::Result<()> {
     let addrs: Vec<_> = (host.as_str(), 0).to_socket_addrs().with_context(|| format!("resolve {host}"))?.collect();
     anyhow::ensure!(!addrs.is_empty(), "{host} did not resolve");
     for a in addrs {
-        if !is_public_ip(a.ip()) { bail!("image URL {url} resolves to a private or loopback address"); }
+        // `::ffff:a.b.c.d` connects to the IPv4 host, so it is judged as that host.
+        if !is_public_ip(a.ip().to_canonical()) { bail!("image URL {url} resolves to a private or loopback address"); }
     }
     Ok(())
 }
@@ -104,8 +241,16 @@ fn url_host(url: &str) -> Option<String> {
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast()),
-        std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        // 100.64.0.0/10 is shared address space (carrier-grade NAT, Tailscale); `Ipv4Addr::is_shared` is unstable.
+        // 0.0.0.0/8 is "this network" (a connection to it can reach the local host), 192.0.0.0/24 holds IETF protocol
+        // assignments and 240.0.0.0/4 is reserved.
+        // 198.18.0.0/15 stays allowed: fake-IP DNS proxies (Clash, Surge, sing-box in TUN mode) answer every name with one.
+        std::net::IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_unspecified() || v4.is_multicast() || matches!(v4.octets(), [0, ..] | [100, 64..=127, ..] | [192, 0, 0, _] | [240..=255, ..])),
+        std::net::IpAddr::V6(v6) => match v6.octets() {
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) reach the IPv4 host they carry, so they are judged as that host.
+            [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] | [0x20, 0x02, a, b, c, d, ..] => is_public_ip([a, b, c, d].into()),
+            _ => !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() || v6.is_unique_local()),
+        },
     }
 }
 
@@ -270,5 +415,77 @@ mod tests {
         img.put_pixel(1, 1, image::Rgb([10, 11, 12]));
         let same = resize_bilinear(&img, 2, 2);
         assert_eq!(same.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    fn guard_refuses_non_public_hosts() {
+        // IP literals resolve without DNS, so no network is used.
+        let allowed: Vec<_> = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://[::ffff:127.0.0.1]/a.png", "http://[::ffff:169.254.169.254]/latest/", "http://100.100.100.100/a.png",
+            "http://240.0.0.1/a.png", "http://192.0.0.1/a.png", "http://[64:ff9b::a9fe:a9fe]/", "http://[64:ff9b::7f00:1]/a.png", "http://[2002:7f00:1::]/a.png", "http://0.1.2.3/a.png"]
+            .into_iter().filter(|u| check_public_url(u).is_ok()).collect();
+        assert!(allowed.is_empty(), "allowed {allowed:?}");
+        // 198.18.0.1 on purpose: fake-IP DNS proxies answer every name with an address in 198.18.0.0/15.
+        for u in ["http://8.8.8.8/a.png", "http://[64:ff9b::808:808]/a.png", "http://198.18.0.1/a.png"] { check_public_url(u).unwrap(); }
+    }
+
+    #[test]
+    fn agent_checks_the_address_when_it_connects() {
+        // No `check_public_url` here: the agent's own lookup refuses 127.0.0.1, as it does for every connection and redirect hop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let e = agent_with(None).get(format!("http://{}/a.png", listener.local_addr().unwrap())).call().expect_err("the agent fetched from 127.0.0.1");
+        assert!(e.to_string().contains("private or loopback"), "{e}");
+        assert_eq!(listener.accept().expect_err("the agent connected").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_proxy_is_used_and_its_redirect_is_not_followed() {
+        use std::io::{BufRead, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let (addr, target) = (proxy.local_addr().unwrap(), second.local_addr().unwrap());
+        // A fake CONNECT proxy that answers the tunneled request itself, so nothing leaves the machine.
+        let proxied = std::thread::spawn(move || {
+            let (s, _) = proxy.accept().unwrap();
+            let (mut lines, mut w) = (std::io::BufReader::new(&s).lines(), &s);
+            let connect = lines.next().unwrap().unwrap();
+            // Read each whole head: closing with unread bytes sends a reset that could hide the reply.
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            for l in lines.by_ref() { if l.unwrap().is_empty() { break; } }
+            write!(w, "HTTP/1.1 302 Found\r\nLocation: http://{target}/x.png\r\nContent-Length: 0\r\n\r\n").unwrap();
+            connect
+        });
+        let r = agent_with(Some(ureq::Proxy::new(&format!("http://{addr}")).unwrap())).get("http://8.8.8.8/a.png").call().unwrap();
+        // The proxy's own loopback address was let through, and it was asked for 8.8.8.8, which it never contacts.
+        assert_eq!(proxied.join().unwrap(), "CONNECT 8.8.8.8:80 HTTP/1.1");
+        assert_eq!(r.status(), 302);
+        assert_eq!(second.accept().expect_err("the redirect was followed").kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn dimensions_stop_before_the_pixel_payload() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(37, 19));
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP] {
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut encoded, format).unwrap();
+            let mut bytes = encoded.into_inner();
+            bytes.resize(bytes.len() + 65536, 0);
+            let mut reader = std::io::Cursor::new(bytes);
+            assert_eq!(stream_dimensions(&mut reader).unwrap(), (37, 19));
+            assert!(reader.position() <= 8192, "consumed the trailing body for {format:?}");
+        }
+    }
+
+    #[test]
+    fn image_dimensions_reads_data_url_header() {
+        let img = RgbImage::new(37, 19);
+        let mut png = Vec::new();
+        DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png.resize(64 * 1024, 0);
+        // An invalid suffix catches eager decoding of the complete base64 payload.
+        let url = format!("data:image/png;base64,{}!", base64::engine::general_purpose::STANDARD.encode(&png));
+        assert_eq!(image_dimensions(&url).unwrap(), (37, 19));
     }
 }

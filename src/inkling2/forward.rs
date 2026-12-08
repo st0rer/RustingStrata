@@ -5,7 +5,7 @@
 //! The prompt runs layer by layer over a chunk of tokens: one GPU GEMM per dense matrix and per routed expert.
 //! ponytail: the attention scores run on the CPU. Move them to the GPU when a long prompt waits on them.
 use super::Inkling2Config;
-use crate::deepseek::mat::{Mat, matvec_many, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
+use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
 use crate::quant::GgmlType;
@@ -15,6 +15,8 @@ use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
 
 mod device;
+mod pool;
+mod worker;
 
 /// Epsilon of the norms without a weight (depth mix, loop controllers).
 const MIX_EPS: f32 = 1e-6;
@@ -96,10 +98,14 @@ pub struct Inkling2Model<'a> {
     out_norm: Vec<f32>,
     output: Mat<'a>,
     slots: Vec<Slot>,
-    /// Share of a layer's VRAM-cache misses the CPU computes; it follows the two sides' times.
+    /// Share of a verify chunk's VRAM-cache misses the CPU computes; it follows the two sides' times.
     cpu_share: std::cell::Cell<f32>,
     /// The same share for a chunk of tokens, where an expert runs once for all its tokens.
     chunk_share: std::cell::Cell<f32>,
+    /// One token's split of the last `plan` (CPU experts, staged experts), and the seconds one expert takes on the
+    /// CPU and to copy up and run, with the plans since the copy was last timed (see `stage_count`).
+    split: std::cell::Cell<(usize, usize)>,
+    split_cost: std::cell::Cell<[f32; 3]>,
     pub toks: Vec<u32>,
     pub trace: bool,
     /// Seconds per part of a token, printed with `STRATA_DS_PROF`; see `PROF`.
@@ -116,10 +122,41 @@ pub struct Inkling2Model<'a> {
     /// Speculative decoding stats: `(drafts_proposed, drafts_accepted)`.
     pub drafts: (usize, usize),
     emb_scratch: std::cell::RefCell<Vec<f32>>,
+    /// DSpark's draft length, following its acceptance.
+    ds_gate: DraftGate,
+}
+
+/// A DSpark draft length that follows acceptance (#154): one longer after a draft taken whole, one shorter after a
+/// draft with nothing taken; a single rejected draft pauses drafting for `PAUSE` steps, then it tries one again.
+/// ponytail: steps on the last verify only; weigh a moving acceptance against measured verify cost if this flaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DraftGate { len: usize, pause: usize }
+
+impl DraftGate {
+    const PAUSE: usize = 16;
+
+    /// Tokens to draft this step, at most `max` (0: step without a draft).
+    fn take(&mut self, max: usize) -> usize {
+        if self.pause > 0 { self.pause -= 1; return 0; }
+        if self.len == 0 { self.len = max; }
+        self.len.min(max)
+    }
+
+    /// `accepted` of `drafted` draft tokens were taken.
+    fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
+        if drafted == 0 { return; }
+        if accepted == drafted { self.len = (drafted + 1).min(max); }
+        else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
+        else if accepted == 0 { self.len = drafted - 1; }
+    }
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
 /// for the router's input.
+/// Per-token expert counters of `plan` for STRATA_DS_PROF: CPU bytes, CPU experts, GPU experts copied up for one
+/// use, GPU experts; and the experts `Dev::admit` moved into VRAM.
+static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HYB: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 const PROF: [&str; 8] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits"];
 
 /// A tensor read from the mapped file only: never uploaded.
@@ -244,7 +281,7 @@ fn hsum(v: std::arch::x86_64::__m256) -> f32 {
 
 /// `p[j * n + row]` += `scale` times the dot of f16 row `row` of `w` (`n` rows) with row j of `x`.
 /// One to three rows of `x` take the same sums in the same order, so a token gets the same bits alone or in a chunk.
-fn dots_h(p: &mut [f32], scale: f32, w: &[f16], x: &[f32], n: usize) {
+pub(crate) fn dots_h(p: &mut [f32], scale: f32, w: &[f16], x: &[f32], n: usize) {
     let hd = w.len() / n;
     #[cfg(all(target_feature = "f16c", target_feature = "fma"))]
     if hd % 32 == 0 && x.len() % hd == 0 && p.len() == x.len() / hd * n {
@@ -282,7 +319,7 @@ fn dots_k<const K: usize>(p: &mut [f32], scale: f32, w: &[f16], x: &[f32], n: us
 
 /// Dot of f16 weights and f32 values. The loop controllers are 113 MB of F32 in the file and every token reads them
 /// twice, at the speed of the memory: as f16 they take half the time (their values stay within 5e-4 relative).
-fn dot_h(w: &[f16], x: &[f32]) -> f32 {
+pub(crate) fn dot_h(w: &[f16], x: &[f32]) -> f32 {
     #[cfg(all(target_feature = "f16c", target_feature = "fma"))]
     {
         use std::arch::x86_64::*;
@@ -323,7 +360,7 @@ fn axpy_h(o: &mut [f32], p: f32, w: &[f16]) {
 
 /// Row j of `o` += the sum over the `n` f16 rows of `w` of `p[j * n + row]` times that row. One to three rows of
 /// `o` take the same sums in the same order.
-fn mix_h(o: &mut [f32], p: &[f32], w: &[f16], n: usize) {
+pub(crate) fn mix_h(o: &mut [f32], p: &[f32], w: &[f16], n: usize) {
     let hd = w.len() / n;
     #[cfg(all(target_feature = "f16c", target_feature = "fma"))]
     if hd % 32 == 0 && o.len() % hd == 0 && p.len() == o.len() / hd * n {
@@ -429,6 +466,20 @@ fn run_experts(list: &[(Mat, Mat, f32, f32)], x: &[f32], cfg: &Inkling2Config) -
             }
         }
         None => {
+            let gus: Vec<Mat> = list.iter().map(|e| e.0).collect();
+            let downs: Vec<Mat> = list.iter().map(|e| e.1).collect();
+            let gs: Vec<f32> = list.iter().map(|e| e.3).collect();
+            let gx: Vec<&[f32]> = vec![x; list.len()];
+            if let Some(y) = matvec_many_cpu(&gus, &gx) {
+                let a: Vec<f32> = y.chunks_exact(2 * nf).zip(&gs).flat_map(|(y, &s)| situ(y, s, cfg)).collect();
+                let acts: Vec<&[f32]> = a.chunks_exact(nf).collect();
+                if let Some(dy) = matvec_many_cpu(&downs, &acts) {
+                    for (e, dy) in list.iter().zip(dy.chunks_exact(nl)) {
+                        for (m, d) in mix.iter_mut().zip(dy) { *m += e.2 * d; }
+                    }
+                    return mix;
+                }
+            }
             let (mut y, mut dy) = (vec![0f32; 2 * nf], vec![0f32; nl]);
             for (gu, down, w, s) in list {
                 gu.matvec(x, &mut y);
@@ -533,6 +584,8 @@ impl<'a> Inkling2Model<'a> {
             slots: (0..cfg.n_slot()).map(|_| Slot::default()).collect(),
             cpu_share: std::cell::Cell::new(0.5),
             chunk_share: std::cell::Cell::new(0.3),
+            split: Default::default(),
+            split_cost: Default::default(),
             toks: vec![],
             trace: std::env::var_os("STRATA_DS_TRACE").is_some(),
             prof: Default::default(),
@@ -543,6 +596,7 @@ impl<'a> Inkling2Model<'a> {
             spec_draft_max: 3,
             drafts: (0, 0),
             emb_scratch: std::cell::RefCell::new(vec![0.0f32; cfg.n_embd]),
+            ds_gate: DraftGate::default(),
             cfg,
         };
         if !m.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
@@ -558,6 +612,12 @@ impl<'a> Inkling2Model<'a> {
         if let Some(d) = &mut self.device { d.forget(); }
         if let Some(ng) = &mut self.ngram { ng.reset(); }
         if let Some(ds) = &mut self.dspark { ds.reset(); }
+        self.ds_gate = DraftGate::default();
+    }
+
+    /// Layers whose experts all sit on a card as one slab (`bench` counts them as resident; the expert cache never sees them).
+    pub fn slab_layers(&self) -> usize {
+        self.device.as_ref().map_or(0, |d| d.slab_layers())
     }
 
     pub fn has_spec(&self) -> bool {
@@ -572,6 +632,12 @@ impl<'a> Inkling2Model<'a> {
         }
     }
 
+    /// Look up `tok` in `tok_embd`, writing the row to `out` (`[n_embd]`) with no norm.
+    pub fn embed_raw(&self, tok: u32, out: &mut [f32]) {
+        assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
+        self.tok_embd.row_into(tok as usize, out);
+    }
+
     /// Look up `tok` in `tok_embd` and RMS-normalize with `tok_norm` (`cfg.eps`), writing `out` (`[n_embd]`).
     pub fn embed_normed(&self, tok: u32, out: &mut [f32]) {
         assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
@@ -579,20 +645,50 @@ impl<'a> Inkling2Model<'a> {
         crate::deepseek::ops::rms_norm_w_inplace(out, &self.tok_norm, self.cfg.eps);
     }
 
-    /// Project a single hidden state `h` (`[n_embd]`) through the target LM head (`output.weight`) with optional
-    /// `softcap` and return the greedy argmax token ID (`0..cfg.n_vocab`).
-    pub fn lm_head_argmax(&self, h: &[f32], softcap: f32) -> u32 {
+    /// Project `nt` hidden states (`[nt, n_embd]`) through the target LM head on GPU, keeping the logits on device.
+    pub(super) fn lm_head_batch_gpu(&mut self, h_rows: &[f32], nt: usize) -> bool {
+        if let Some(mut d) = self.device.take() {
+            let ok = d.lm_head_batch_gpu(self, h_rows, nt).is_ok();
+            self.device = Some(d);
+            return ok;
+        }
+        false
+    }
+
+    /// Add `w2 @ latent + bias` onto `pf.logits_buf[step]` on GPU and return the argmax token ID.
+    pub(super) fn markov_w2_argmax_gpu(
+        &self, w2: &crate::backend::GpuTensor, bias_addr: u64, bias_len: usize, latent: &[f32], step: usize,
+    ) -> Option<u32> {
+        self.device.as_ref()?.markov_w2_argmax_gpu(self, w2, bias_addr, bias_len, latent, step).ok()
+    }
+
+    pub(super) fn output_rows(&self) -> usize { self.output.rows }
+
+    /// Project `nt` hidden states (`[nt, n_embd]`) through the target LM head on CPU only.
+    pub(super) fn lm_head_batch_cpu(&self, h_rows: &[f32], nt: usize) -> Vec<f32> {
+        let rows: Vec<&[f32]> = h_rows.chunks_exact(self.cfg.n_embd).take(nt).collect();
+        let raw = matvec_rows(&self.output, &rows);
+        if self.output.rows == self.cfg.n_vocab {
+            return raw;
+        }
+        let mut out = Vec::with_capacity(nt * self.cfg.n_vocab);
+        for row in raw.chunks_exact(self.output.rows) {
+            out.extend_from_slice(&row[..self.cfg.n_vocab]);
+        }
+        out
+    }
+
+    /// Project a single hidden state `h` (`[n_embd]`) through the target LM head (`output.weight`) and return the
+    /// greedy argmax token ID (`0..cfg.n_vocab`) of the logits before the softcap. For drafts.
+    pub fn lm_head_argmax(&self, h: &[f32]) -> u32 {
         if let Some(d) = &self.device
-            && let Ok(id) = d.lm_head_argmax(self, h, softcap)
+            && let Ok(id) = d.lm_head_argmax(self, h)
         {
             return id;
         }
         let mut logits = vec![0.0f32; self.output.rows];
         self.output.matvec(h, &mut logits);
         logits.truncate(self.cfg.n_vocab);
-        if softcap != 0.0 {
-            logits.par_iter_mut().for_each(|v| *v = softcap * (*v / softcap).tanh());
-        }
         crate::ops::argmax(&logits) as u32
     }
 
@@ -745,7 +841,20 @@ impl<'a> Inkling2Model<'a> {
             share.or(std::env::var_os("STRATA_FIXED_EXPERTS").map(|_| 0.0))
         });
         if crate::deepseek::mat::dev_info().is_none() { return (1.0, true); }
+        // A single token (and a draft check) gives every miss to the CPU by default: staging an expert costs an
+        // allocation, copies and a wait a layer run, which the balance does not see as a fixed cost. That is also the
+        // placement that made the output repeatable on main: the share never moves, so a hit and a miss compute the
+        // same way on every run. `STRATA_DS_STAGE=1` opts into the timed split (one token's misses split between the
+        // CPU and staged copies, `stage_count`), which is faster on some cards but lets the route depend on timings.
+        let fixed = fixed.or(std::ptr::eq(share, &self.cpu_share).then_some(1.0));
         (fixed.unwrap_or(share.get()).clamp(0.0, 1.0), fixed.is_some())
+    }
+
+    /// Whether a token's misses split between the CPU and staged copies by measured times (`STRATA_DS_STAGE=1`).
+    /// Off by default: the split then follows `share()`, so the output is the same on every run.
+    fn stage_split(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("STRATA_DS_STAGE").is_some())
     }
 
     /// The routed experts of one token in layer `ip`: those of the GPU as `(gate_up, expert, weight)`, those of the
@@ -761,14 +870,40 @@ impl<'a> Inkling2Model<'a> {
                 for m in [&l.gate_up, &l.down] { m.prefetch_expert(e, ne); }
             }
         }
-        // Experts resident in VRAM run on the GPU. Of the others, the CPU computes `cpu_share` from the mapped file
-        // while the GPU uploads and runs the rest, both at once (see `hy4::forward`). `STRATA_DS_CPU_SHARE` fixes the
+        // Experts resident in VRAM run on the GPU. Of the others, the CPU computes some from the mapped file while the
+        // GPU uploads and runs the rest, both at once (`stage_count` picks how many). `STRATA_DS_CPU_SHARE` fixes the
         // share; 0 (also `--fixed-experts`) runs every expert on the GPU: the same numerics on every run.
         self.lap(4, t);
         let (share, fixed) = self.share(&self.cpu_share);
-        let gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt(s.0, ne, share == 0.0)).collect();
+        let mut gus: Vec<Mat> = sel.iter().map(|s| l.gate_up.expert_opt_in(s.0, ne, share == 0.0, &l.gate_up, l.down.data.len())).collect();
+        if !fixed && let Some(d) = crate::deepseek::mat::dev::get() {
+            // An expert runs on the GPU when both its matrices are in VRAM. The most used of the others may take the
+            // slots of a less used one (`Dev::admit`): the cache follows what this text routes to.
+            let mut d = d.lock().unwrap();
+            let mat = |m: &Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
+            let mut miss = vec![];
+            for (gu, &(e, _)) in gus.iter_mut().zip(&sel) {
+                let dn = l.down.expert_host(e, ne);
+                if gu.gpu.is_some() && d.resident(dn.data) { continue; }
+                gu.gpu = None;
+                miss.push((e, [mat(&l.gate_up.expert_host(e, ne)), mat(&dn)]));
+            }
+            let cands: Vec<_> = miss.iter().map(|m| m.1).collect();
+            if let Some(i) = d.admit(&cands) {
+                let e = miss[i].0;
+                let j = sel.iter().position(|s| s.0 == e).unwrap();
+                gus[j] = l.gate_up.expert_host(e, ne);
+                gus[j].gpu = d.ex.get(&(gus[j].data.as_ptr() as usize)).map(|&p| d.exs[p].0);
+                ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let n_miss = gus.iter().filter(|m| m.gpu.is_none()).count();
-        let mut left = (share * n_miss as f32).round() as usize;
+        // No staged copies unless `share()` said so (`--fixed-experts`' 0.0) or `STRATA_DS_STAGE=1` asked for the timed
+        // split: with the share fixed at 1.0 every miss goes to the CPU, as on main, and the output repeats run to run.
+        let n_stage = if fixed { n_miss - (share * n_miss as f32).round() as usize }
+            else if self.stage_split() { self.stage_count(n_miss) } else { 0 };
+        let mut left = n_miss - n_stage;
+        self.split.set((left, n_stage));
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
         for (gu, &(e, w)) in gus.into_iter().zip(&sel) {
             if gu.gpu.is_none() && left > 0 {
@@ -778,12 +913,49 @@ impl<'a> Inkling2Model<'a> {
                 on_gpu.push((gu, e, w));
             }
         }
-        (on_gpu, on_cpu, !fixed && n_miss > 0)
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let b = |m: &Mat| m.data.len() as u64;
+            HYB[0].fetch_add(on_cpu.iter().map(|e| b(&e.0) + b(&e.1)).sum(), Relaxed);
+            HYB[1].fetch_add(on_cpu.len() as u64, Relaxed);
+            HYB[2].fetch_add(on_gpu.iter().filter(|e| e.0.gpu.is_none()).count() as u64, Relaxed);
+            HYB[3].fetch_add(on_gpu.len() as u64, Relaxed);
+        }
+        (on_gpu, on_cpu, !fixed && n_stage > 0)
+    }
+
+    /// How many of a token's `n_miss` routed experts outside VRAM the GPU copies up for this use; the CPU computes
+    /// the rest from the mapped file. The two run at once, so the split is the one whose slower side is fastest, from
+    /// the measured time of one expert on each side. A layer has a handful of misses, and one copy can cost more than
+    /// the CPU takes for all of them (PCIe 3.0 against dual-channel DDR4, an 8.5 MB Q8_0 expert: 2.5 ms against
+    /// 0.25 ms): then nothing is copied. The copy cost is measured on first use and again every 512 plans.
+    fn stage_count(&self, n_miss: usize) -> usize {
+        if n_miss == 0 { return 0; }
+        let [cpu, up, since] = self.split_cost.get();
+        if up == 0.0 || since >= 512.0 {
+            self.split_cost.set([cpu, up, 0.0]);
+            return 1;
+        }
+        self.split_cost.set([cpu, up, since + 1.0]);
+        let t = |s: usize| ((n_miss - s) as f32 * cpu).max(s as f32 * up);
+        (0..=n_miss).min_by(|&a, &b| t(a).total_cmp(&t(b))).unwrap()
+    }
+
+    /// The times of the two sides of the last `plan` of one token: the per-expert costs `stage_count` splits by.
+    /// `staged`: the GPU side copied experts up and waited for its queue, so `tg` is their cost.
+    fn balance_split(&self, staged: bool, tg: f32, tc: f32) {
+        self.prof[5].set(self.prof[5].get() + tg as f64);
+        self.prof[6].set(self.prof[6].get() + tc as f64);
+        let ((n_cpu, n_stage), [mut cpu, mut up, since]) = (self.split.get(), self.split_cost.get());
+        let ema = |old: f32, new: f32| if old == 0.0 { new } else { 0.8 * old + 0.2 * new };
+        if n_cpu > 0 { cpu = ema(cpu, tc / n_cpu as f32); }
+        if staged && n_stage > 0 { up = ema(up, tg / n_stage as f32); }
+        self.split_cost.set([cpu, up, since]);
     }
 
     /// The GPU's experts of `plan` with both matrices in VRAM: in a cache slot, or copied up for this use.
     fn resident(l: &Layer<'a>, ne: usize, on_gpu: &[(Mat<'a>, usize, f32)]) -> Vec<(Mat<'a>, Mat<'a>, f32, f32)> {
-        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, true); if x.gpu.is_some() { x } else { x.staged() } };
+        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, true, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
         on_gpu.iter().map(|&(gu, e, w)| (if gu.gpu.is_some() { gu } else { on(&l.gate_up, e) }, on(&l.down, e), w, l.gu_scale[e])).collect()
     }
 
@@ -808,7 +980,7 @@ impl<'a> Inkling2Model<'a> {
             (run_experts(&on_cpu, x, cfg), t.elapsed().as_secs_f32())
         };
         let ((a, tg), (b, tc)) = rayon::join(gpu_side, cpu_side);
-        self.balance(&self.cpu_share, adapt, tg, tc);
+        self.balance_split(adapt, tg, tc);
         a.iter().zip(&b).map(|(a, b)| a + b).collect()
     }
 
@@ -834,8 +1006,8 @@ impl<'a> Inkling2Model<'a> {
         // split of the prefill chunks alone.
         let cell = if xs.len() <= device::VERIFY_MAX { &self.cpu_share } else { &self.chunk_share };
         let (share, fixed) = self.share(cell);
-        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt(e, ne, share == 0.0); if x.gpu.is_some() { x } else { x.staged() } };
-        let gus: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, l.gate_up.expert_opt(e, ne, share == 0.0))).collect();
+        let on = |m: &Mat<'a>, e: usize| { let x = m.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()); if x.gpu.is_some() { x } else { x.staged() } };
+        let gus: Vec<(usize, Mat)> = by_e.keys().map(|&e| (e, l.gate_up.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()))).collect();
         let n_miss = gus.iter().filter(|g| g.1.gpu.is_none()).count();
         let mut left = (share * n_miss as f32).round() as usize;
         let (mut on_gpu, mut on_cpu) = (vec![], vec![]);
@@ -988,7 +1160,7 @@ impl<'a> Inkling2Model<'a> {
                     return out;
                 }
                 Err(e) => {
-                    eprintln!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do");
+                    crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do");
                     d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                     self.no_device = true;
                 }
@@ -1037,13 +1209,13 @@ impl<'a> Inkling2Model<'a> {
                         return res;
                     }
                     Err(e) => {
-                        eprintln!("inkling2: GPU verify failed ({e:#}); falling back to host");
+                        crate::say!("inkling2: GPU verify failed ({e:#}); falling back to host");
                         d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
                         self.no_device = true;
                     }
                 },
                 Err(e) => {
-                    eprintln!("inkling2: no room in VRAM for verify ({e:#}); falling back to host");
+                    crate::say!("inkling2: no room in VRAM for verify ({e:#}); falling back to host");
                     d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
                     self.no_device = true;
                 }
@@ -1097,34 +1269,39 @@ impl<'a> Inkling2Model<'a> {
         }
     }
 
-    fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
+    /// Drafts for the next verify, and whether DSpark made them (its acceptance then steers `ds_gate`).
+    fn propose_drafts(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, bool) {
         // Drafts are verified in one batch on the GPU; without a device there is nothing to gain from them.
-        if self.device.is_none() && self.no_device { return Vec::new(); }
+        if self.device.is_none() && self.no_device { return (Vec::new(), false); }
         let cap_ng = max_draft.min(device::VERIFY_MAX - 1);
         let cap_ds = max_draft.min(self.spec_draft_max).min(device::VERIFY_MAX - 1);
         let mut draft = Vec::new();
         if cap_ng > 0 && let Some(ng) = &mut self.ngram && ng.cfg.is_enabled() {
             draft = ng.draft(anchor_tok, cap_ng);
         }
-        if draft.is_empty() && cap_ds > 0 && self.dspark.is_some() {
-            let pos0 = self.toks.len();
-            if self.device.as_ref().is_some_and(|d| d.dspark_gpu.is_some()) && self.output.gpu.is_some() {
-                let mut emb = self.emb_scratch.borrow_mut();
-                self.embed_normed(anchor_tok, &mut emb);
-                let (output_gpu, n_vocab, softcap) = (self.output.gpu.unwrap(), self.cfg.n_vocab, self.cfg.softcap);
-                if let Some(d) = &mut self.device {
-                    draft = d.dspark_draft(output_gpu, n_vocab, softcap, &emb, anchor_tok, pos0, cap_ds);
+        let ds = draft.is_empty() && cap_ds > 0 && self.dspark.is_some();
+        if ds {
+            let n = self.ds_gate.take(cap_ds);
+            if n > 0 {
+                let pos0 = self.toks.len();
+                if self.device.as_ref().is_some_and(|d| d.dspark_gpu.is_some()) && self.output.gpu.is_some() {
+                    let mut emb = self.emb_scratch.borrow_mut();
+                    self.embed_normed(anchor_tok, &mut emb);
+                    let (output_gpu, n_vocab, softcap) = (self.output.gpu.unwrap(), self.cfg.n_vocab, self.cfg.softcap);
+                    if let Some(d) = &mut self.device {
+                        draft = d.dspark_draft(output_gpu, n_vocab, softcap, &emb, anchor_tok, pos0, n);
+                    }
+                } else {
+                    let ds = self.dspark.take().unwrap();
+                    draft = ds.draft(self, anchor_tok, pos0, n);
+                    self.dspark = Some(ds);
                 }
-            } else {
-                let ds = self.dspark.take().unwrap();
-                draft = ds.draft(self, anchor_tok, pos0, cap_ds);
-                self.dspark = Some(ds);
             }
         }
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) {
             draft.truncate(p + 1);
         }
-        draft
+        (draft, ds)
     }
 
     /// Greedy speculative step from `anchor_tok`: proposes up to `max_draft` draft tokens, verifies `[anchor_tok, drafts..]`
@@ -1132,7 +1309,7 @@ impl<'a> Inkling2Model<'a> {
     /// tokens `[accepted_drafts.., bonus]` (where `bonus` is the next anchor token, not yet in `self.toks`, unless an
     /// accepted draft was EOS).
     pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
-        let draft = self.propose_drafts(anchor_tok, max_draft, eos);
+        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
             return vec![self.step_argmax(anchor_tok)];
         }
@@ -1169,6 +1346,7 @@ impl<'a> Inkling2Model<'a> {
         let keep = 1 + accepted;
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
+        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
         self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
         out
     }
@@ -1185,7 +1363,7 @@ impl<'a> Inkling2Model<'a> {
         if pure_greedy {
             return self.spec_step_argmax(anchor_tok, max_draft, eos);
         }
-        let draft = self.propose_drafts(anchor_tok, max_draft, eos);
+        let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
             let l = self.step(anchor_tok);
             let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
@@ -1245,6 +1423,7 @@ impl<'a> Inkling2Model<'a> {
         let keep = 1 + accepted;
         self.drafts.0 += draft.len();
         self.drafts.1 += accepted;
+        if from_ds { self.ds_gate.feedback(draft.len(), accepted, self.spec_draft_max.min(device::VERIFY_MAX - 1)); }
         self.commit_batch(pos0, keep, nt, &cand, feats.as_deref());
         out
     }
@@ -1306,7 +1485,7 @@ impl<'a> Inkling2Model<'a> {
                 let target_end = self.toks.len() + seq.len() - 1;
                 match d.prepare(self, target_end) {
                     Ok(()) => {
-                        let req_chunk = env_chunk.unwrap_or(2048).clamp(1, 65536);
+                        let req_chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, 65536);
                         let chunk = d.ensure_pf_chunk(self, req_chunk, seq.len());
                         let mut logits = vec![];
                         let mut done = 0usize;
@@ -1321,13 +1500,14 @@ impl<'a> Inkling2Model<'a> {
                                         ds.inject_subset(pos0, c.len(), c.len(), f);
                                     }
                                     done += c.len();
+                                    crate::term::prefilled(c.len());
                                     if want { logits = l; }
                                 }
                                 Err(e) => { failed = Some(e); break; }
                             }
                         }
                         if let Some(e) = failed {
-                            eprintln!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
+                            crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
                             let pos = self.toks.len();
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
@@ -1343,7 +1523,7 @@ impl<'a> Inkling2Model<'a> {
                         return logits;
                     }
                     Err(e) => {
-                        eprintln!("inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path");
+                        crate::say!("inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path");
                         let pos = self.toks.len();
                         d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                         self.no_device = true;
@@ -1354,7 +1534,7 @@ impl<'a> Inkling2Model<'a> {
         let mut chunk = env_chunk.unwrap_or(2048).clamp(1, 65536);
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
-        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); }
+        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
         if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
         logits
     }
@@ -1434,14 +1614,36 @@ impl<'a> Inkling2Model<'a> {
             use std::sync::atomic::Ordering::Relaxed;
             let ex = &crate::deepseek::mat::EX_LOOKUPS;
             let parts: Vec<String> = PROF.iter().zip(&self.prof).map(|(n, c)| format!("{n} {:.1}", c.replace(0.0) * 1e3)).collect();
-            eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, cpu share {:.2} chunk {:.2}",
-                t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.cpu_share.get(), self.chunk_share.get());
+            eprintln!("PROF pos {pos}, {nt} tokens: {:.1} ms ({}), expert cache hit {} miss {}, expert ms cpu {:.2} copy {:.2}, chunk share {:.2}, CPU experts {} MB in {}, copied up {} of the GPU's {}, admitted {}",
+                t0.elapsed().as_secs_f64() * 1e3, parts.join(", "), ex[0].swap(0, Relaxed), ex[1].swap(0, Relaxed), self.split_cost.get()[0] * 1e3, self.split_cost.get()[1] * 1e3, self.chunk_share.get(),
+                HYB[0].swap(0, Relaxed) >> 20, HYB[1].swap(0, Relaxed), HYB[2].swap(0, Relaxed), HYB[3].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::DraftGate;
+
+    /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
+    #[test]
+    fn draft_gate_follows_acceptance() {
+        let mut g = DraftGate::default();
+        assert_eq!(g.take(3), 3, "starts at the cap");
+        g.feedback(3, 0, 3);
+        assert_eq!(g.take(3), 2);
+        g.feedback(2, 1, 3);
+        assert_eq!(g.take(3), 2, "a partly taken draft keeps its length");
+        g.feedback(2, 0, 3);
+        assert_eq!(g.take(3), 1);
+        g.feedback(1, 0, 3);
+        for _ in 0..DraftGate::PAUSE { assert_eq!(g.take(3), 0, "paused"); }
+        assert_eq!(g.take(3), 1, "tries one again after the pause");
+        g.feedback(1, 1, 3);
+        g.feedback(2, 2, 3);
+        g.feedback(3, 3, 3);
+        assert_eq!(g.take(3), 3, "full acceptance grows back to the cap, not past it");
+    }
     use super::*;
 
     #[test]
@@ -1515,5 +1717,38 @@ mod tests {
         let got = mix(&[vec![2.0, 0.0]], &[0.0, 3.0], &[0.0, 0.0]);
         let r = 2f32.sqrt() / 2.0;
         assert!((got[0] - r).abs() < 1e-4 && (got[1] - r).abs() < 1e-4, "{got:?}");
+    }
+
+    /// A config with no file behind it: the shapes the scratch layout uses.
+    fn scratch_cfg(n_embd: usize, n_head: usize, n_used: usize) -> Inkling2Config {
+        Inkling2Config {
+            n_layer: 3, n_ctx: 4096, n_embd, n_head, n_head_kv: n_head / 3, head_dim: 128, n_expert: 128, n_used,
+            n_ff_exp: 1152, n_vocab: 1024, eps: 1e-6, n_swa: 1024, swa: vec![true, false, true], n_conv: 4,
+            exp_scale: 8.0, situ_beta: 4.0, situ_linear_beta: 25.0, block_size: 6, softcap: 30.0, n_rel: 16,
+            rel_extent: 1024, qk_clip: 22.6, rel_clip: 8.0, log_floor: 8192.0, log_alpha: 0.1,
+            loop_start: 1, loop_end: 2, loop_count: 1, ctx: 4096,
+        }
+    }
+
+    /// Every region of the decode scratch is 16-byte aligned: `situ_q` reads `float4` from `y`, which follows `hn`,
+    /// `wh` and `step`. At the model's sizes most widths are a multiple of 4 floats anyway, so the odd ones are taken
+    /// too (`ids` is 3 * n_used floats, `pos` one), along with odd vocabularies.
+    #[test]
+    fn decode_scratch_regions_are_16_byte_aligned() {
+        for (n_embd, n_head, n_used, vocab) in [(2304, 24, 8, 248320), (2304, 24, 7, 1021), (2560, 32, 9, 1024), (2304, 24, 5, 999)] {
+            let c = scratch_cfg(n_embd, n_head, n_used);
+            assert!(device::Scratch::aligned(0, &c, 64, vocab), "n_used {n_used}, vocab {vocab}");
+            assert!(device::Scratch::aligned(1 << 20, &c, 64, vocab), "n_used {n_used}, vocab {vocab}, other base");
+        }
+    }
+
+    /// `--tail-skip` can drop every CPU expert of a token. The worker writes what `run_experts` returns, so it has to be zeros.
+    #[test]
+    fn a_token_with_every_cpu_expert_dropped_gets_zeros() {
+        // A mailbox of one token with four picks: ids, weights, slots. The two lightest are on the CPU (slot -1).
+        let v: Vec<u32> = [10, 11, 12, 13].into_iter().chain([0.4f32, 0.3, 0.2, 0.1].map(f32::to_bits)).chain([0, 1, u32::MAX, u32::MAX]).collect();
+        let on_cpu = |rank| { let keep = crate::cpu_worker::tail_keep(&v, 4, 4, rank); (0..4).filter(|&j| (v[8 + j] as i32) < 0 && keep[j]).count() };
+        assert_eq!((on_cpu(0), on_cpu(3), on_cpu(2)), (2, 1, 0), "off, then --tail-skip 3 and 2");
+        assert_eq!(run_experts(&[], &[1.0; 64], &scratch_cfg(64, 4, 8)), vec![0.0; 64]);
     }
 }

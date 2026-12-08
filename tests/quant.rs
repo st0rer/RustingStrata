@@ -221,3 +221,45 @@ fn nvfp4_and_f8_e4m3_blocks() {
     mat3d.expert_host(1, 2).row_into(0, &mut r1);
     assert_eq!(r1[0], -4.0);
 }
+
+/// `matvec_many_cpu` gives the bits of one `Mat::matvec` per matrix. The row counts are not multiples of the 32-row
+/// work chunk, so a chunk covers the end of one matrix and the start of the next.
+#[test]
+fn matvec_many_cpu_matches_matvec() {
+    use rusting_strata::deepseek::mat::{Mat, matvec_many_cpu};
+    let cols = 64;
+    let mut seed = 7u32;
+    let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 16) as u8 };
+    // Q8_0 rows: per 32 values an f16 scale (0.5) and 32 int8.
+    let raw: Vec<Vec<u8>> = [5usize, 40, 33].iter().map(|&rows| {
+        (0..rows * cols / 32).flat_map(|_| [0x00, 0x38].into_iter().chain((0..32).map(|_| rnd())).collect::<Vec<u8>>()).collect()
+    }).collect();
+    let ms: Vec<Mat> = raw.iter().zip([1.0f32, -2.0, 0.25])
+        .map(|(d, scale)| Mat { data: d, ty: GgmlType::Q8_0, rows: d.len() / (cols / 32 * 34), cols, cpu: true, gpu: None, scale }).collect();
+    let xs: Vec<Vec<f32>> = (0..3).map(|i| (0..cols).map(|j| ((i * 31 + j * 7) % 23) as f32 / 11.0 - 1.0).collect()).collect();
+    let got = matvec_many_cpu(&ms, &xs.iter().map(|x| &x[..]).collect::<Vec<_>>()).expect("the integer dot takes Q8_0");
+    let want: Vec<f32> = ms.iter().zip(&xs).flat_map(|(m, x)| { let mut y = vec![0f32; m.rows]; m.matvec(x, &mut y); y }).collect();
+    assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert!(want.iter().any(|&v| v != 0.0));
+}
+
+/// Ternary Bonsai is published as PTQ1_0 and as Q2_0 with the same ternary weights and one scale per 128: every row of
+/// the two files decodes to the same floats. Set STRATA_BONSAI_DIR to the folder with both 2B files.
+#[test]
+fn ptq1_0_decodes_as_the_q2_0_file() {
+    let dir = std::env::var("STRATA_BONSAI_DIR").unwrap_or_else(|_| "/mnt/ollama/models/bonsai".into());
+    let (a, b) = (format!("{dir}/Ternary-Bonsai-2-2B-PTQ1_0.gguf"), format!("{dir}/Ternary-Bonsai-2-2B-Q2_0.gguf"));
+    if !std::path::Path::new(&a).exists() || !std::path::Path::new(&b).exists() { return eprintln!("SKIP: no Bonsai 2B files in {dir}") }
+    let (ga, gb) = (rusting_strata::gguf::Gguf::open(a.as_ref()).unwrap(), rusting_strata::gguf::Gguf::open(b.as_ref()).unwrap());
+    let (wa, wb) = (rusting_strata::weights::Weights::new(&ga).unwrap(), rusting_strata::weights::Weights::new(&gb).unwrap());
+    for name in ["blk.0.attn_qkv.weight", "blk.3.attn_q.weight", "blk.5.ffn_down.weight", "token_embd.weight"] {
+        let (ta, tb) = (wa.get(name).unwrap(), wb.get(name).unwrap());
+        assert_eq!((ta.ty, tb.ty, ta.rows, ta.cols), (GgmlType::PTQ1_0, GgmlType::Q2_0, tb.rows, tb.cols), "{name}");
+        let (mut ra, mut rb) = (vec![0f32; ta.cols], vec![0f32; tb.cols]);
+        for r in [0, 1, ta.rows / 2, ta.rows - 1] {
+            ta.row(r, &mut ra);
+            tb.row(r, &mut rb);
+            assert_eq!(ra, rb, "{name} row {r}");
+        }
+    }
+}

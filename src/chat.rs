@@ -54,7 +54,7 @@ impl Json {
     }
     /// A tool-call parameter value as the Qwen3.6 template prints it: lists and objects as JSON, other values
     /// through Jinja's `string` filter (Python spelling for booleans and null).
-    fn param(&self) -> String {
+    pub(crate) fn param(&self) -> String {
         match self {
             Json::Str(s) => s.clone(),
             Json::Bool(b) => (if *b { "True" } else { "False" }).into(),
@@ -112,8 +112,15 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
+/// Where an image part of a chat message goes in its text. Not `<image>`, which a message can hold as plain text (a
+/// client's history keeps it after dropping the image): only the image parts make this mark.
+pub const IMAGE_MARK: &str = "\u{FFFC}";
+
+/// The image mark of `prompt`: `IMAGE_MARK` when chat messages made it, else `<image>` (a prompt typed with `--image`).
+pub fn image_mark(prompt: &str) -> &'static str { if prompt.contains(IMAGE_MARK) { IMAGE_MARK } else { "<image>" } }
+
 /// One chat message. `content` is already text (content parts joined with newlines, as llama.cpp does), with one
-/// `<image>` placeholder per image in `images`.
+/// `IMAGE_MARK` per image in `images`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg { pub role: String, pub content: String, pub reasoning: Option<String>, pub calls: Vec<Call>, pub images: Vec<String> }
 
@@ -125,9 +132,10 @@ impl Msg {
     pub fn new(role: &str, content: &str) -> Msg { Msg { role: role.into(), content: content.into(), reasoning: None, calls: vec![], images: vec![] } }
 
     /// Parses one OpenAI message. Roles are limited to the ones the templates know, because the role goes into the
-    /// prompt verbatim.
+    /// prompt verbatim. OpenAI's `developer` role means `system` and is read as one (#136).
     pub fn from_json(m: &Json) -> anyhow::Result<Msg> {
         let role = m.get("role").as_str().context("message without role")?;
+        let role = if role == "developer" { "system" } else { role };
         if !["system", "user", "assistant", "tool"].contains(&role) { bail!("unknown role {role:?}"); }
         let mut images = vec![];
         let content = match m.get("content") {
@@ -143,7 +151,7 @@ impl Msg {
                             let url = u.get("url").as_str().or_else(|| u.as_str()).unwrap_or("");
                             if url.is_empty() { continue; }
                             images.push(url.to_string());
-                            "<image>".to_string()
+                            IMAGE_MARK.to_string()
                         }
                         "image" => {
                             let src = p.get("source");
@@ -154,7 +162,7 @@ impl Msg {
                             });
                             let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) else { continue };
                             images.push(url);
-                            "<image>".to_string()
+                            IMAGE_MARK.to_string()
                         }
                         _ => continue,
                     };
@@ -187,7 +195,7 @@ impl Msg {
             }).collect::<anyhow::Result<_>>()?,
             _ => bail!("tool_calls must be an array on an assistant message"),
         };
-        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().map(Into::into), calls, images })
+        Ok(Msg { role: role.into(), content, reasoning: m.get("reasoning_content").as_str().or_else(|| m.get("reasoning").as_str()).map(Into::into), calls, images })
     }
 }
 
@@ -210,14 +218,21 @@ pub enum Template {
     /// Qwen3.6: `<function=name><parameter=key>` calls, contents trimmed, an empty think block when thinking is off.
     Xml,
     /// Qwen3 2507 and Qwen3-Next: `{"name": .., "arguments": ..}` calls. `reasoning` (2507) puts the turns after the
-    /// last user query in a think block.
-    Json { reasoning: bool },
+    /// last user query in a think block; `hybrid` (Qwen3, which has `enable_thinking`) closes an empty think block
+    /// when thinking is off.
+    Json { reasoning: bool, hybrid: bool },
     /// DeepSeek-V4.1: `<｜User｜>`/`<｜Assistant｜>` turns, think mode with a reasoning-effort line. Plain chat only;
     // ponytail: no DSML tool calls, add when serving DeepSeek tools matters.
     Ds,
     /// Recursive Flint: `<|system|>`/`<|user|>`/`<|assistant|>`/`<|observation|>` turns and compact
     /// `<tool_call>name<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
     Flint,
+    /// Qwen4: a system turn with `Reasoning effort is set to xhigh|high|low|off.` (and the tools) before every
+    /// conversation, an always-present `<think>..</think>` in each assistant turn, `<function=name>` calls as in
+    /// Qwen3.6. `effort` is a request's `reasoning_effort` (see `with_effort`); without one, think on renders high.
+    // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
+    // Clients send results in call order, so add ids to Msg only if one does not.
+    Qwen4 { effort: Option<&'static str> },
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -295,6 +310,42 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
             s += if think && (keep_all || i as i64 >= last_user) { "<think>" } else { "</think>" };
         }
     }
+    s
+}
+
+/// Qwen4's chat template (the GGUF's `tokenizer.chat_template`): see `Template::Qwen4`.
+fn render_qwen4(msgs: &[Msg], tools: &[Json], effort: Option<&str>, think: bool, preserve: bool, generate: bool) -> String {
+    let effort = effort.unwrap_or(if think { "high" } else { "off" });
+    let think = effort != "off";
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if !tools.is_empty() {
+        s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for t in tools { s += &t.dump(); s += "\n"; }
+        s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    s += "<|im_end|>\n";
+    let last_user = if preserve { None } else { msgs.iter().rposition(|m| m.role == "user") };
+    for (i, m) in msgs.iter().enumerate() {
+        match m.role.as_str() {
+            "system" | "user" => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
+            "assistant" => {
+                let (r, c) = split_think(m, &m.content);
+                let r = if last_user.is_some_and(|u| i < u) { "" } else { r.trim() };
+                s += &format!("<|im_start|>assistant\n<think>{r}</think>{}", c.trim());
+                for call in &m.calls {
+                    s += &format!("<tool_call>\n<function={}>\n", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o { s += &format!("<parameter={k}>\n{}\n</parameter>\n", v.as_str().map_or_else(|| v.dump(), String::from)); }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content),
+            _ => {}
+        }
+    }
+    if generate { s += if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" }; }
     s
 }
 
@@ -421,9 +472,13 @@ impl Template {
     /// The family of a GGUF's `tokenizer.chat_template`. Files without one get Qwen3.6's format.
     pub fn detect(src: Option<&str>) -> Template {
         match src {
+            // Qwen4 GGUFs in the wild contain equivalent templates with different
+            // Jinja variable names (`reasoning` or `think_completion`). Match the
+            // stable protocol markers rather than one source-template expression.
+            Some(s) if s.contains("Reasoning effort is set to") && s.contains("<think>") && s.contains("content") => Template::Qwen4 { effort: None },
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
-            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content") },
+            Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
     }
@@ -440,12 +495,11 @@ impl Template {
         match *self {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
+            Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
             Template::Xml => {
-                let (n_sys, sys) = match msgs {
-                    [a, b, ..] if a.role == "system" && b.role == "system" => (2, format!("{}\n{}", a.content.trim(), b.content.trim())),
-                    [a, ..] if a.role == "system" => (1, a.content.trim().to_string()),
-                    _ => (0, String::new()),
-                };
+                // Every leading system message goes into the one system block (SillyTavern sends a card as many).
+                let n_sys = msgs.iter().take_while(|m| m.role == "system").count();
+                let sys = msgs[..n_sys].iter().map(|m| m.content.trim()).collect::<Vec<_>>().join("\n");
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
                     for t in tools { s += "\n"; s += &t.dump(); }
@@ -480,12 +534,13 @@ impl Template {
                             s += &format!("\n<tool_response>\n{c}\n</tool_response>");
                             tool_end(&mut s, i);
                         }
-                        _ => {}  // later system messages are dropped
+                        // Qwen's own template refuses a later system message; dropping it lost text without a word (#143).
+                        _ => s += &format!("<|im_start|>system\n{c}<|im_end|>\n"),
                     }
                 }
                 if generate { s += if think { "<|im_start|>assistant\n<think>\n" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }; }
             }
-            Template::Json { reasoning } => {
+            Template::Json { reasoning, hybrid } => {
                 let sys = msgs.first().filter(|m| m.role == "system").map(|m| m.content.as_str());
                 if !tools.is_empty() {
                     s += "<|im_start|>system\n";
@@ -523,10 +578,28 @@ impl Template {
                         _ => {}
                     }
                 }
-                if generate { s += "<|im_start|>assistant\n"; }
+                if generate { s += if hybrid && !think { "<|im_start|>assistant\n<think>\n\n</think>\n\n" } else { "<|im_start|>assistant\n" }; }
             }
         }
         s
+    }
+
+    /// The template a request renders with, and its thinking switch. Qwen4 takes the request's `reasoning_effort`:
+    /// its own levels xhigh, high, low and off, and the OpenAI names clients send (max, medium, minimal, none) as the
+    /// nearest of them. Where its jinja raises, a request still gets a reply: an unknown level is ignored, and
+    /// thinking is off when either the level or `enable_thinking` (or a grammar) says so. Other templates are
+    /// returned as they are.
+    pub fn with_effort(self, effort: Option<&str>, think: Option<bool>) -> (Template, Option<bool>) {
+        let Template::Qwen4 { .. } = self else { return (self, think) };
+        let e = match effort.unwrap_or("") {
+            "xhigh" | "max" => "xhigh",
+            "high" | "medium" => "high",
+            "low" | "minimal" => "low",
+            "off" | "none" => "off",
+            _ => return (self, think),
+        };
+        let e = if think == Some(false) { "off" } else { e };
+        (Template::Qwen4 { effort: Some(e) }, Some(e != "off"))
     }
 
     /// The prompt that ends inside the last message when it is an assistant message without tool calls, so the
@@ -557,35 +630,67 @@ impl Template {
             if rest.is_empty() { break; }
             let inner;
             (inner, rest) = rest.strip_prefix(TAG)?.split_once("</tool_call>")?;
-            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
+            calls.push(match self { Template::Ds | Template::Flint => unreachable!(), Template::Xml | Template::Qwen4 { .. } => xml_call(inner, tools)?, Template::Json { .. } => json_call(inner)? });
         }
         Some((text[..start].trim_end().to_string(), calls))
     }
+    /// The calls of a reply that broke off inside a later call (max_tokens, a stop string) or went on past its
+    /// calls: those up to the last `</tool_call>`, the rest dropped. `None` when no call finished.
+    pub fn finished_calls(&self, text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+        if matches!(self, Template::Ds | Template::Flint) { return None; }
+        let end = text.rfind("</tool_call>")? + "</tool_call>".len();
+        self.parse_calls(&text[..end], tools)
+    }
+    /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
+    /// a prefix of what `parse_calls` gives for the finished reply. A finished call is whole; in the call still open
+    /// (`<function=` form, for a tool the request names) a string parameter grows as it comes, another value is added
+    /// when its `</parameter>` arrives. Other templates give finished calls only (DeepSeek and Flint none).
+    // ponytail: rescans the whole reply each token (quadratic); fine for the size of a reply.
+    pub fn partial_calls(&self, text: &str, tools: &[Json]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if matches!(self, Template::Ds | Template::Flint) { return out; }
+        let Some(start) = text.find(TAG) else { return out };
+        let mut rest = &text[start..];
+        while let Some(r) = rest.trim_start().strip_prefix(TAG) {
+            let Some((inner, after)) = r.split_once("</tool_call>") else {
+                if matches!(self, Template::Xml | Template::Qwen4 { .. }) && let Some(c) = xml_partial(r, tools) { out.push(c); }
+                break;
+            };
+            match if matches!(self, Template::Xml | Template::Qwen4 { .. }) { xml_call(inner, tools) } else { json_call(inner) } { Some(c) => out.push(c), None => break }
+            rest = after;
+        }
+        out
+    }
 }
 
-/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`. A
-/// parameter is a string when the model says so, else JSON (a string if it does not parse). The reply's thinking part
-/// is skipped, so a tag inside it is not taken for a call.
+/// DeepSeek reply: a `<｜DSML｜ calls>` block of `invoke` items with `parameter name=".." string="true|false"`.
 // ponytail: not run against the real model (the weights are deleted); the format is the template's own.
-fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> {
+fn ds_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { markup_calls(text, "｜DSML｜ ", "calls") }
+
+/// A `<{p}{block}>` block of `<{p}invoke name="..">` items with `<{p}parameter name=".." string="true|false">`
+/// (DeepSeek DSML, GigaChat 4 GCML). A parameter is a string when the model says so, else JSON (a string if it does
+/// not parse). The reply's thinking part is skipped, so a tag inside it is not taken for a call.
+pub fn markup_calls(text: &str, p: &str, block: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (open, close) = (format!("<{p}{block}>"), format!("</{p}{block}>"));
+    let (inv, inv_end, par, par_end) = (format!("<{p}invoke name=\""), format!("</{p}invoke>"), format!("<{p}parameter name=\""), format!("</{p}parameter>"));
     let from = text.rfind("</think>").map_or(0, |p| p + 8);
-    let start = from + text[from..].find(DS_CALLS)?;
-    let mut rest = text[start..].strip_prefix(DS_CALLS)?;
+    let start = from + text[from..].find(&open)?;
+    let mut rest = &text[start + open.len()..];
     let mut calls = Vec::new();
     loop {
         rest = rest.trim_start();
-        if let Some(x) = rest.strip_prefix("</｜DSML｜ calls>") {
+        if let Some(x) = rest.strip_prefix(close.as_str()) {
             if !x.trim().is_empty() || calls.is_empty() { return None; }
             break;
         }
-        let (name, mut r) = rest.strip_prefix("<｜DSML｜ invoke name=\"")?.split_once("\">")?;
+        let (name, mut r) = rest.strip_prefix(inv.as_str())?.split_once("\">")?;
         let mut args = Vec::new();
         loop {
             r = r.trim_start();
-            if let Some(x) = r.strip_prefix("</｜DSML｜ invoke>") { rest = x; break; }
-            let (head, x) = r.strip_prefix("<｜DSML｜ parameter name=\"")?.split_once("\">")?;
+            if let Some(x) = r.strip_prefix(inv_end.as_str()) { rest = x; break; }
+            let (head, x) = r.strip_prefix(par.as_str())?.split_once("\">")?;
             let (k, string) = head.split_once("\" string=\"")?;
-            let (v, x) = x.split_once("</｜DSML｜ parameter>")?;
+            let (v, x) = x.split_once(par_end.as_str())?;
             r = x;
             args.push((k.to_string(), if string == "true" { Json::Str(v.into()) } else { serde_json::from_str(v).unwrap_or_else(|_| Json::Str(v.into())) }));
         }
@@ -621,14 +726,47 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
         let (k, x) = r.strip_prefix("<parameter=")?.split_once('>')?;
         let (v, x) = x.split_once("</parameter>")?;
         r = x;
-        let v = v.strip_prefix('\n').unwrap_or(v);
-        let v = v.strip_suffix('\n').unwrap_or(v);
-        let string = props.get(k).get("type").as_str() == Some("string");
-        // The template prints earlier calls' booleans and null in Python spelling, and the model copies it.
-        let py = |v: &str| match v.trim() { "True" => Some(Json::Bool(true)), "False" => Some(Json::Bool(false)), "None" => Some(Json::Null), _ => None };
-        args.push((k.to_string(), if string { Json::Str(v.into()) } else { serde_json::from_str(v).ok().or_else(|| py(v)).unwrap_or_else(|| Json::Str(v.into())) }));
+        args.push((k.to_string(), xml_value(v, props.get(k))));
     }
     Some((name.to_string(), Json::Obj(args).dump()))
+}
+
+fn xml_value(v: &str, prop: &Json) -> Json {
+    let v = v.strip_prefix('\n').unwrap_or(v);
+    let v = v.strip_suffix('\n').unwrap_or(v);
+    // The template prints earlier calls' booleans and null in Python spelling, and the model copies it.
+    let py = |v: &str| match v.trim() { "True" => Some(Json::Bool(true)), "False" => Some(Json::Bool(false)), "None" => Some(Json::Null), _ => None };
+    if prop.get("type").as_str() == Some("string") { Json::Str(v.into()) } else { serde_json::from_str(v).ok().or_else(|| py(v)).unwrap_or_else(|| Json::Str(v.into())) }
+}
+
+/// The open call of `partial_calls`: `r` is the text after its `<tool_call>`.
+fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
+    let (name, mut r) = r.trim_start().strip_prefix("<function=")?.split_once('>')?;
+    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))?.get("parameters").get("properties");
+    let key = |k: &str| serde_json::to_string(k).unwrap();
+    let mut s = String::from("{");
+    while let Some((k, x)) = r.trim_start().strip_prefix("<parameter=").and_then(|x| x.split_once('>')) {
+        let sep = if s.len() > 1 { ", " } else { "" };
+        if let Some((v, x)) = x.split_once("</parameter>") {
+            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
+            r = x;
+            continue;
+        }
+        if props.get(k).get("type").as_str() == Some("string") {
+            // Hold back a tail that could still be the closing tag, with or without its preceding newline.
+            let v = x.strip_prefix('\n').unwrap_or(x);
+            let mut hold = 0;
+            for end in ["\n</parameter>", "</parameter>"] {
+                if let Some(n) = (1..=end.len().min(v.len())).rev().find(|&n| v.ends_with(&end[..n])) {
+                    hold = hold.max(n);
+                }
+            }
+            let q = key(&v[..v.len() - hold]);
+            s += &format!("{sep}{}: {}", key(k), &q[..q.len() - 1]);
+        }
+        break;
+    }
+    Some((name.to_string(), s))
 }
 
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
@@ -672,14 +810,27 @@ impl Hold {
 
 /// Splits a reply that starts inside an open think block into reasoning and answer at `</think>`,
 /// holding back a tail that could still become the tag.
-pub struct Think { open: bool, lead: bool, buf: String }
+pub struct Think { open: bool, lead: bool, start: bool, rlead: bool, buf: String }
 
 impl Think {
     const TAG: &'static str = "</think>";
-    pub fn new(open: bool) -> Think { Think { open, lead: false, buf: String::new() } }
+    pub fn new(open: bool) -> Think { Think { open, lead: false, start: !open, rlead: false, buf: String::new() } }
     /// (reasoning, answer) that are safe to send after adding `piece`.
     pub fn feed(&mut self, piece: &str) -> (String, String) {
         self.buf += piece;
+        // A template that does not open the block (Qwen3-0.6B) leaves the model to write `<think>` itself.
+        if self.start {
+            let t = self.buf.trim_start();
+            if t.len() < 7 && "<think>".starts_with(t) { return (String::new(), String::new()); }
+            self.start = false;
+            if let Some(r) = t.strip_prefix("<think>") { (self.buf, self.open, self.rlead) = (r.to_string(), true, true); }
+        }
+        // The newlines after a model-written `<think>`, which may come in later pieces.
+        if self.rlead {
+            let t = self.buf.trim_start_matches('\n');
+            if t.is_empty() { self.buf.clear(); return (String::new(), String::new()); }
+            (self.buf, self.rlead) = (t.to_string(), false);
+        }
         if !self.open { let b = std::mem::take(&mut self.buf); return (String::new(), self.answer(b)); }
         if let Some(p) = self.buf.find(Self::TAG) {
             self.open = false;
@@ -713,11 +864,91 @@ impl Think {
 #[cfg(test)]
 mod think_tests {
     use super::*;
+    /// Issue 143: SillyTavern sends a card as many system messages, some after the chat starts; none is lost.
+    #[test]
+    fn xml_keeps_every_system_message() {
+        let m = |r, c| Msg::new(r, c);
+        let p = Template::Xml.render(&[m("system", "A"), m("system", "B"), m("system", "C"), m("user", "hi"), m("system", "D"), m("user", "x")], &[], false, false, true);
+        assert!(p.starts_with("<|im_start|>system\nA\nB\nC<|im_end|>\n<|im_start|>user\nhi"), "{p}");
+        assert!(p.contains("<|im_end|>\n<|im_start|>system\nD<|im_end|>\n<|im_start|>user\nx"), "{p}");
+    }
+    /// Issue 136: a `developer` message is a `system` message; a role no template knows is still refused.
+    #[test]
+    fn developer_role_is_system() {
+        let m = |r: &str| Msg::from_json(&serde_json::from_str::<Json>(&format!(r#"{{"role":"{r}","content":"be brief"}}"#)).unwrap());
+        assert_eq!(m("developer").unwrap().role, "system");
+        assert!(m("narrator").is_err());
+    }
+    /// Issue 122: at every point of a reply, each streamed call is a prefix of the call the finished reply parses to,
+    /// and a long string parameter streams before its call ends.
+    #[test]
+    fn partial_calls_are_prefixes() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"write","parameters":{"properties":
+            {"path":{"type":"string"},"n":{"type":"integer"},"content":{"type":"string"}}}}}]"#).unwrap();
+        let text = "Ok.\n<tool_call>\n<function=write>\n<parameter=path>\na \"b\".rs\n</parameter>\n<parameter=n>\n3\n</parameter>\n\
+            <parameter=content>\nfn main() {\n\tprintln!(\"é\");\n}\n\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n\
+            <function=write>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>";
+        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+        let mut grew = false;
+        for (p, _) in text.char_indices() {
+            for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+                assert_eq!(f, &done[k].0);
+                assert!(done[k].1.starts_with(a.as_str()), "at {p}: {a:?} vs {:?}", done[k].1);
+                grew |= k == 0 && a.contains("println");
+            }
+        }
+        assert!(grew);
+        assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+        assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+    /// Issue 247: an empty string parameter has no value newline before its closing tag.
+    #[test]
+    fn partial_empty_string_parameter_does_not_leak_closing_tag() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"edit","parameters":{"properties":
+            {"file_path":{"type":"string"},"new_string":{"type":"string"},"old_string":{"type":"string"}}}}}]"#).unwrap();
+        let close = "</parameter>";
+        let text = format!(
+            "<tool_call>\n<function=edit>\n<parameter=file_path>\nreport.js\n{close}\n<parameter=new_string>\n{close}\n<parameter=old_string>\nlegacy\n{close}\n</function>\n</tool_call>"
+        );
+        let (_, done) = Template::Xml.parse_calls(&text, &tools).unwrap();
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        assert_eq!(args.get("new_string").as_str(), Some(""));
+        assert_eq!(args.get("old_string").as_str(), Some("legacy"));
+
+        for (p, _) in text.char_indices() {
+            let partial = Template::Xml.partial_calls(&text[..p], &tools);
+            if partial.is_empty() {
+                continue;
+            }
+            assert_eq!(partial.len(), 1);
+            assert_eq!(partial[0].0, "edit");
+            assert!(
+                done[0].1.starts_with(&partial[0].1),
+                "at byte {p}: {:?} is not a prefix of {:?}",
+                partial[0].1,
+                done[0].1
+            );
+        }
+    }
+
     #[test]
     fn image_source_must_be_a_url() {
         let req = |url: &str| crate::serve::chat_request(format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"{url}"}}}}]}}]}}"#).as_bytes());
         assert!(req("/etc/hostname").is_err());
         assert_eq!(req("data:image/png;base64,AA==").unwrap().messages[0].images.len(), 1);
+    }
+
+    #[test]
+    fn typed_image_text_is_not_an_image_mark() {
+        // A history that kept `<image>` as text after dropping the image, then one image part.
+        let q = crate::serve::chat_request(br#"{"messages":[
+            {"role":"user","content":"<image>\n<image> what is this?"},
+            {"role":"assistant","content":"a cat"},
+            {"role":"user","content":[{"type":"text","text":"and <image>?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#).unwrap();
+        let all: String = q.messages.iter().map(|m| m.content.as_str()).collect();
+        let n: usize = q.messages.iter().map(|m| m.images.len()).sum();
+        assert_eq!((n, all.matches(image_mark(&all)).count()), (1, 1));
+        assert_eq!(all.matches("<image>").count(), 3);
     }
     #[test]
     fn splits_across_tokens() {
@@ -726,6 +957,20 @@ mod think_tests {
         for p in ["hm", " ok\n</th", "ink>", "\n\nHi", "!"] { let (x, y) = t.feed(p); r += &x; a += &y; }
         let (x, y) = t.finish(); r += &x; a += &y;
         assert_eq!((r.trim_end(), a.as_str()), ("hm ok", "Hi!"));
+    }
+    /// The model opens the block itself when the template did not: it is still reasoning; other text is not.
+    #[test]
+    fn model_written_think_tag_opens_the_block() {
+        let run = |ps: &[&str]| {
+            let (mut t, mut r, mut a) = (Think::new(false), String::new(), String::new());
+            for p in ps { let (x, y) = t.feed(p); r += &x; a += &y; }
+            let (x, y) = t.finish(); r += &x; a += &y;
+            (r.trim_end().to_string(), a)
+        };
+        assert_eq!(run(&["<th", "ink>\nhm", "</think>\n\n4"]), ("hm".into(), "4".into()));
+        assert_eq!(run(&["<think>", "\n", "hm</think>", "4"]), ("hm".into(), "4".into()));
+        assert_eq!(run(&["<b>", "4"]), ("".into(), "<b>4".into()));
+        assert_eq!(run(&["<"]), ("".into(), "<".into()));
     }
 }
 
@@ -808,5 +1053,93 @@ mod flint_tests {
         let t = "Hel<tool_call>calc<arg_key>x</arg_key><arg_value>2</arg_value></tool_call>";
         assert_eq!(Template::Flint.parse_calls(t, &[]).unwrap(), ("Hel".into(), vec![("calc".into(), r#"{"x":2}"#.into())]));
         assert_eq!(Template::Flint.parse_calls("plain", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tests {
+    use super::*;
+    // Expected strings come from rendering the Qwen4-35B-A3B GGUF's chat template with jinja2 (tools/qwen4_ref/render_template.py).
+    const SYS_HIGH: &str = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+
+    #[test]
+    fn qwen4_plain_chat() {
+        let t = Template::Qwen4 { effort: None };
+        let u = [Msg::new("user", "Hi")];
+        assert_eq!(t.render(&u, &[], true, false, true), "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>");
+        assert_eq!(t.render(&u, &[], false, false, true), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        let mut a = Msg::new("assistant", "Hello.");
+        a.reasoning = Some("greet".into());
+        let m = [Msg::new("system", "Be brief."), Msg::new("user", "Hi"), a, Msg::new("user", "Bye")];
+        assert_eq!(t.render(&m, &[], true, false, true), format!("{SYS_HIGH}<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"));
+        assert_eq!(t.render(&m, &[], true, true, true), format!("{SYS_HIGH}<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"));
+        // Reasoning inline in the content is split off like a reasoning field; the reply after the last user turn keeps it.
+        let m = [Msg::new("user", "Hi"), Msg::new("assistant", "<think>\ngreet\n</think>\n\nHello.\n")];
+        assert_eq!(t.render(&m, &[], true, false, false), format!("{SYS_HIGH}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>greet</think>Hello.<|im_end|>\n"));
+    }
+
+    #[test]
+    fn qwen4_tools() {
+        let tool: Json = serde_json::from_str(r#"{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"days":{"type":"integer","description":"Days ahead"}},"required":["city"]}}}"#).unwrap();
+        let tool = tool_def(&tool).unwrap();
+        let mut a = Msg::new("assistant", "");
+        a.calls.push(Call { name: "get_weather".into(), args: serde_json::from_str(r#"{"city":"Paris","days":3}"#).unwrap() });
+        let m = [Msg::new("user", "Weather in Paris?"), a, Msg::new("tool", "Sunny, 21C")];
+        assert_eq!(Template::Qwen4 { effort: None }.render(&m, &[tool], true, false, true), "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\", \"description\": \"Days ahead\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nSunny, 21C\n<|im_end|>\n<|im_start|>assistant\n<think>");
+    }
+
+    #[test]
+    fn qwen4_detect() {
+        let src = include_str!("../tools/qwen4_ref/template.jinja");
+        assert_eq!(Template::detect(Some(src)), Template::Qwen4 { effort: None });
+        let q4_km = r#"{# Qwen4 GGUF variant #}
+{{- 'Reasoning effort is set to ' + effort + '.' -}}
+{{- '<|im_start|>assistant\\n<think>' -}}
+{{- think_completion + content -}}"#;
+        assert_eq!(Template::detect(Some(q4_km)), Template::Qwen4 { effort: None });
+        assert_eq!(Template::detect(Some("{{ 'Reasoning effort is set to high' }}")), Template::Xml);
+    }
+
+    #[test]
+    fn qwen4_effort() {
+        let t = Template::Qwen4 { effort: None };
+        let u = [Msg::new("user", "Hi")];
+        let render = |effort: &str, think: Option<bool>| {
+            let (t, think) = t.with_effort(Some(effort), think);
+            t.render(&u, &[], think.unwrap_or(true), false, true)
+        };
+        let want = |e: &str, open: &str| format!("<|im_start|>system\nReasoning effort is set to {e}.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{open}");
+        assert_eq!(render("low", None), want("low", "<think>"));
+        assert_eq!(render("xhigh", Some(true)), want("xhigh", "<think>"));
+        assert_eq!(render("off", None), want("off", "<think></think>"));
+        assert_eq!(render("none", None), want("off", "<think></think>"));
+        assert_eq!(render("off", Some(false)), want("off", "<think></think>"));
+        // The OpenAI names that the template does not have (clients send "medium" by default).
+        assert_eq!(render("medium", None), want("high", "<think>"));
+        assert_eq!(render("minimal", None), want("low", "<think>"));
+        assert_eq!(render("max", None), want("xhigh", "<think>"));
+        // Where the jinja raises: off wins a contradiction, and an unknown level leaves the default.
+        assert_eq!(render("off", Some(true)), want("off", "<think></think>"));
+        assert_eq!(render("low", Some(false)), want("off", "<think></think>"));
+        assert_eq!(render("7", None), want("high", "<think>"));
+        assert_eq!(render("7", Some(false)), want("off", "<think></think>"));
+        // Other templates ignore the level.
+        assert_eq!(Template::Xml.with_effort(Some("medium"), None), (Template::Xml, None));
+    }
+
+    /// The reply continues the prompt: after `<think>` it is reasoning until `</think>`; after `<think></think>` it is all answer.
+    #[test]
+    fn qwen4_reply_split() {
+        let run = |open: bool, ps: &[&str]| {
+            let (mut t, mut r, mut a) = (Think::new(open), String::new(), String::new());
+            for p in ps { let (x, y) = t.feed(p); r += &x; a += &y; }
+            let (x, y) = t.finish(); r += &x; a += &y;
+            (r, a)
+        };
+        let on = Template::Qwen4 { effort: None }.render(&[Msg::new("user", "Hi")], &[], true, false, true);
+        let off = Template::Qwen4 { effort: None }.render(&[Msg::new("user", "Hi")], &[], false, false, true);
+        assert!(on.trim_end().ends_with("<think>") && !off.trim_end().ends_with("<think>"));
+        assert_eq!(run(true, &["hm ok", "</think>", "Hi!"]), ("hm ok".into(), "Hi!".into()));
+        assert_eq!(run(false, &["Hi!", " there"]), ("".into(), "Hi! there".into()));
     }
 }

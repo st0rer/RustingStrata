@@ -49,7 +49,7 @@ impl Rope {
     }
 
     /// (cos, sin) for pair index i (dim 2i,2i+1) at position pos. Net mscale is 1 (attn factor cancels).
-    fn cs(&self, pos: f32, i: usize) -> (f32, f32) {
+    pub(crate) fn cs(&self, pos: f32, i: usize) -> (f32, f32) {
         let extrap = pos * self.base.powf(-2.0 * i as f32 / self.n_dims as f32);
         let interp = self.freq_scale * extrap;
         let theta = if self.ext != 0.0 {
@@ -183,6 +183,24 @@ pub fn swiglu_clamp(gate: f32, up: f32, limit: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_attention_rejects_bad_shapes() {
+        use crate::deepseek::mat::chain_ok;
+        // nh 2, hd 8, vd 64, w 66, 4 rope dims, q_lora 16, 2 output groups of rank 4, 3 cached rows.
+        let (nh, hd, vd, w) = (2, 8, 64, 66);
+        let ok = |n_rot, wq_b, wo_a: &[(usize, usize)], wo_b, idx: &[u32]| chain_ok(nh, hd, w, vd, n_rot, 16, wq_b, wo_a, wo_b, 3 * w, idx);
+        let ga = [(4, 8), (4, 8)];
+        assert!(ok(4, (16, 16), &ga, (32, 8), &[0, 2]));
+        assert!(!ok(10, (16, 16), &ga, (32, 8), &[0]), "more rope dims than the head");
+        assert!(!ok(3, (16, 16), &ga, (32, 8), &[0]), "odd rope dims");
+        assert!(!ok(4, (18, 16), &ga, (32, 8), &[0]), "wq_b rows not nh * hd");
+        assert!(!ok(4, (16, 12), &ga, (32, 8), &[0]), "wq_b cols not the query rank");
+        assert!(!ok(4, (16, 16), &[(4, 8), (4, 6)], (32, 8), &[0]), "a group of the wrong width");
+        assert!(!ok(4, (16, 16), &ga, (32, 6), &[0]), "wo_b cols not og * r");
+        assert!(!ok(4, (16, 16), &ga, (32, 8), &[3]), "key row past the cache");
+        assert!(!chain_ok(nh, hd, nh + 1, vd, 4, 16, (16, 16), &ga, (32, 8), 3 * w, &[0]), "rows narrower than vd + nh");
+    }
 
     #[test]
     fn rope_roundtrip_and_plain() {
