@@ -15,9 +15,9 @@
    - Pins the CUDA/host driver thread to physical Core 0 (`pin_host`) and pins `strata-experts-{i}` workers exclusively to primary HT logical processors on physical cores `1..=17`, avoiding Core 0 contention and HT sibling thrashing on the 45 MB L3 + 4Rx4 DDR3 bus.
 2. **Survival-Weighted `MOE_BMASS` in `CpuWorker` ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
    - During multi-token speculative verification (`nt >= 2`) on inner MoE layers when `--tail-skip > 0` or `STRATA_MOE_BMASS=1`, `tail_select_layer` runs `bmass_keep`: preserves anchor `t = 0`, all GPU/host-share experts (`slot != -1`), and all shared experts (`cnt >= 2`), pruning only low-mass `t >= 1` CPU-missed singletons (`sum(0.85^t * w) < 0.20`).
-3. **Haswell + 4Rx4 DDR3 Prefetch & Chunking ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
-   - `DecodeExpertScratch::run` and `group_rows` issue `_mm_prefetch(..., _MM_HINT_T0)` 2 rows ahead (`128`-byte step up to `512` B per row) to hide Quad-Rank DDR3 rank/row-buffer turnaround latency.
-   - `DecodeExpertScratch::run` selects 64-row chunks when `ff <= 1024` for even 17-core work distribution on medium-width MoE layers (Qwen Flash / Next / Qwen 4).
+3. **Haswell + 4Rx4 DDR3 Prefetch, 2-Row AVX2 (`dot2_*`) & Chunking ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
+   - `DecodeExpertScratch::run` uses `int_dot2` (`dot2_iq4xs`, `dot2_q4k`, `dot2_q5k`, `dot2_q6k`, `dot2_q8_0`) to decode **2 weight rows simultaneously** per activation block: halves `xq` L1d loads, breaks Haswell `vpmaddubsw`/`vpmaddwd`/`vpaddd` latency chains, overlaps two Line Fill Buffer weight streams to hide `4Rx4` DDR3-1866 rank-switch latency, and produces bit-exact results.
+   - `DecodeExpertScratch::run` and `group_rows` issue `_mm_prefetch(..., _MM_HINT_T0)` 2–3 rows ahead (`128`-byte step up to `512` B per row) and select 64-row chunks when `ff <= 1024` for balanced 17-core scaling.
 4. **Online Verify-Cost Calibration for Qwen 4 & Qwen Flash Next ([`src/gpu_model.rs`](../src/gpu_model.rs))**:
    - `dflash_spec_step`, `hybrid_spec_step`, and `ngram_spec_step` time `step`/`verify` passes and feed `NgramDrafter::observe_verify_cost` (`ApexChain` + `ApexCalib`) so draft lengths auto-adapt to real DDR3-1866 + CMP 50HX verify latency.
 
@@ -80,12 +80,15 @@ cargo build --release --features cuda
      cat /sys/kernel/mm/transparent_hugepage/enabled  # want [always] or [madvise]
      ```
 
-3. **CMP 50HX Persistence Mode & `nvidia-open` / `linux-cachyos-nvidia-open`**:
-   ```bash
-   sudo systemctl enable --now nvidia-persistenced
-   sudo nvidia-smi -pm 1
-   ```
-   Test `STRATA_MOE_PREFETCH=1` on Linux vs unset to check if `TU102`'s 5.5 MB L2 benefits on your exact quant.
+3. **CMP 50HX PCIe & P-State Quirks (`nvidia-pstated` / `cmp50hx-unlock` / `nvidia-open`)**:
+   - Check actual negotiated PCIe link (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta`): many CMP 50HX cards boot stuck in PCIe Gen 1.1 or limited lanes unless patched/retrained (e.g. `cmp50hx-unlock` PCIe Gen2/ReBar service + open physical `x16` slot).
+   - Enable persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) or an idle P-state governor (`nvidia-pstated` for unlocked CMP cards) so `TU102` doesn't get stuck in P8 throttling between prompts.
+   - Test `STRATA_MOE_PREFETCH=1` vs unset to check if `TU102`'s 5.5 MB L2 benefits on your exact quant.
+
+4. **Xeon E5-2696 v3 BIOS & Topology (`CoD`, Snoop Mode, Turbo Unlock)**:
+   - **Disable Cluster-on-Die (CoD)** in BIOS so all 18 cores + 45 MB L3 + 4×DDR3-1866 channels stay a single UMA node (unless explicitly splitting multi-node workloads).
+   - Compare **Early Snoop** vs **Home Snoop** on quad-rank `4Rx4` DDR3-1866 (Early Snoop often gives lower memory read latency on 1P X99/C612 boards).
+   - With all-core **Turbo Unlock**, apply `-50 mV` to `-70 mV` core/cache undervolt + active VRM cooling so sustained AVX2 MoE decode doesn't hit VRM/package thermal throttling.
 
 4. **Scheduler (`BORE` / `sched_ext` + `ananicy-cpp`) & CPU Frequency**:
    - Keep CachyOS CPU performance mode active (`cpupower frequency-set -g performance` or `powerprofilesctl set performance`) so E5-2696 v3 stays in all-core Turbo without C6 wake latency.
