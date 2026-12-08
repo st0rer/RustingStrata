@@ -3127,6 +3127,23 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
 }
 
 /// `batch_rows` for matrices that each read several inputs: matrix i takes inputs `xs[j]` for j in `mats[i].1`.
+/// Software prefetch 2 rows ahead into L1/L2 to hide Quad-Rank DDR3 (4Rx4) row/rank-switch latency on Haswell.
+#[inline(always)]
+unsafe fn prefetch_row(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let mut off = 0usize;
+        let lim = len.min(512);
+        while off < lim {
+            unsafe { _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T0); }
+            off += 128;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ptr, len);
+}
+
 /// Outputs are in row order, with the inputs in group order within each row. Reusing the weight row
 /// preserves the arithmetic of `batch_rows`.
 fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
@@ -3169,8 +3186,13 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
             return;
         };
         o.par_chunks_mut(16 * g.len()).enumerate().for_each(|(c, o)| {
+            let chunk_rows = o.len() / g.len();
             for (k, o) in o.chunks_exact_mut(g.len()).enumerate() {
                 let r = c * 16 + k;
+                if k + 2 < chunk_rows {
+                    let nr = r + 2;
+                    unsafe { prefetch_row(t.data.as_ptr().add(nr * rb), rb); }
+                }
                 let w = &t.data[r * rb..(r + 1) * rb];
                 let mut j = 0;
                 if let Some(dot8) = dot8 {
@@ -3320,7 +3342,7 @@ impl DecodeExpertScratch {
         self.input.clear();
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
-        let (gu_rows, down_rows) = (128usize, 128usize);
+        let (gu_rows, down_rows) = if ff <= 1024 { (64usize, 64usize) } else { (128usize, 128usize) };
         let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
@@ -3342,9 +3364,13 @@ impl DecodeExpertScratch {
                 let (j, ch) = (i / ga, i % ga);
                 let e = sel[j].0;
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-                for r in ch * gu_rows..((ch + 1) * gu_rows).min(2 * ff) {
+                let end_gu = ((ch + 1) * gu_rows).min(2 * ff);
+                for r in ch * gu_rows..end_gu {
                     // rows 0..ff are gate, ff..2ff up: a[2 j ff + r] as in `experts`
-                    let (t, rr) = if r < ff { (&ge, r) } else { (&ue, r - ff) };
+                    let (t, rr, half_end) = if r < ff { (&ge, r, ff.min(end_gu)) } else { (&ue, r - ff, end_gu - ff) };
+                    if rr + 2 < half_end {
+                        unsafe { prefetch_row(t.data.as_ptr().add((rr + 2) * rbg), rbg); }
+                    }
                     unsafe { *ap.0.add(2 * j * ff + r) = dg(&t.data[rr * rbg..(rr + 1) * rbg], xq) * t.scale; }
                 }
                 if left[j].fetch_sub(1, AcqRel) == 1 {
@@ -3365,7 +3391,13 @@ impl DecodeExpertScratch {
             while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
                 let de = down.expert(sel[j].0, n);
                 let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
-                for r in ch * down_rows..((ch + 1) * down_rows).min(ne) { unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; } }
+                let end_d = ((ch + 1) * down_rows).min(ne);
+                for r in ch * down_rows..end_d {
+                    if r + 2 < end_d {
+                        unsafe { prefetch_row(de.data.as_ptr().add((r + 2) * rbd), rbd); }
+                    }
+                    unsafe { *op.0.add(j * ne + r) = dd(&de.data[r * rbd..(r + 1) * rbd], x) * de.scale; }
+                }
             }
         });
         if !m.loras.is_empty() {

@@ -3244,7 +3244,10 @@ impl<'a> GpuModel<'a> {
         }).min(cap_delta).min(self.tmax() - 1);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
+            let t_step = std::time::Instant::now();
             let next = if smp.temp <= 0.0 { self.step_greedy(t)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
             return Ok((vec![t], next, 0));
         }
 
@@ -3363,6 +3366,7 @@ impl<'a> GpuModel<'a> {
             }
         }
 
+        let t_ver = std::time::Instant::now();
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -3376,6 +3380,8 @@ impl<'a> GpuModel<'a> {
                 }
             }
         };
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+        if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
 
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
@@ -3514,6 +3520,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let start = self.pos;
+        let t_ver = std::time::Instant::now();
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -3527,6 +3534,8 @@ impl<'a> GpuModel<'a> {
                 }
             }
         };
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+        if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
         if n < k_eff {
@@ -3650,6 +3659,7 @@ impl<'a> GpuModel<'a> {
                 toks.push(t);
                 toks.extend_from_slice(&draft);
                 let start = self.pos;
+                let t_ver = std::time::Instant::now();
                 let (n, next) = if smp.temp <= 0.0 {
                     self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
                 } else {
@@ -3660,11 +3670,16 @@ impl<'a> GpuModel<'a> {
                         match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
                     }
                 };
+                let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
                 self.drafts.0 += m;
                 self.drafts.1 += n;
                 if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
+                let nt_ver = toks.len();
                 toks.truncate(n + 1);
-                if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+                if let Some(ng) = self.ngram.as_mut() {
+                    ng.observe_verify_cost(nt_ver, ver_ms);
+                    ng.accept(&toks);
+                }
                 return Ok((toks, next, n));
             }
             let (toks, next, rw) = self.dflash_spec_step(t, smp)?;
@@ -3686,6 +3701,7 @@ impl<'a> GpuModel<'a> {
             toks.push(t);
             toks.extend_from_slice(&draft);
             let start = self.pos;
+            let t_ver = std::time::Instant::now();
             let (n, next) = if smp.temp <= 0.0 {
                 self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
             } else {
@@ -3696,12 +3712,17 @@ impl<'a> GpuModel<'a> {
                     match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
                 }
             };
+            let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
             self.drafts.0 += m;
             self.drafts.1 += n;
             if n < m { self.rollback_tokens(start, n + 1, &toks)?; }
+            let nt_ver = toks.len();
             toks.truncate(n + 1);
             self.tail_mut().ext_draft_pend.extend_from_slice(&toks);
-            if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+            if let Some(ng) = self.ngram.as_mut() {
+                ng.observe_verify_cost(nt_ver, ver_ms);
+                ng.accept(&toks);
+            }
             return Ok((toks, next, n));
         }
         if self.tail().mtp.is_none() { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
@@ -3720,6 +3741,7 @@ impl<'a> GpuModel<'a> {
         toks.push(t);
         toks.extend_from_slice(&draft);
         let start = self.pos;
+        let t_ver = std::time::Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -3730,6 +3752,7 @@ impl<'a> GpuModel<'a> {
                 match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
             }
         };
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         self.drafts.0 += m;
         self.drafts.1 += n;
         if n < m { self.rollback(start, n + 1)?; }
@@ -3740,8 +3763,12 @@ impl<'a> GpuModel<'a> {
             h.adapt_window = ((h.adapt_window << 1) | 1) & 0x0FFF;
             h.adapt_skip = 0;
         }
+        let nt_ver = toks.len();
         toks.truncate(n + 1);
-        if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
+        if let Some(ng) = self.ngram.as_mut() {
+            ng.observe_verify_cost(nt_ver, ver_ms);
+            ng.accept(&toks);
+        }
         Ok((toks, next, n))
     }
 
@@ -3761,12 +3788,17 @@ impl<'a> GpuModel<'a> {
             _ => Vec::new(),
         };
         if draft.is_empty() {
-            if let Some(ng) = self.ngram.as_mut() { ng.accept(&[t]); }
+            let t_step = std::time::Instant::now();
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
                 smp.pick(&self.step(t)?)? as u32
             };
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ng) = self.ngram.as_mut() {
+                ng.observe_verify_cost(1, step_ms);
+                ng.accept(&[t]);
+            }
             return Ok((vec![t], next));
         }
         let m = draft.len();
@@ -3774,6 +3806,7 @@ impl<'a> GpuModel<'a> {
         toks.push(t);
         toks.extend_from_slice(&draft);
         let start = self.pos;
+        let t_ver = std::time::Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..m).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -3784,13 +3817,16 @@ impl<'a> GpuModel<'a> {
                 match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
             }
         };
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         self.drafts.0 += m;
         self.drafts.1 += n;
         if n < m {
             self.rollback_tokens(start, n + 1, &toks)?;
         }
+        let nt_ver = toks.len();
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() {
+            ng.observe_verify_cost(nt_ver, ver_ms);
             ng.accept(&toks);
         }
         Ok((toks, next))

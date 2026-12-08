@@ -57,17 +57,74 @@ pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
     keep
 }
 
-/// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
-pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+/// Cached BMASS flag (`STRATA_MOE_BMASS`): `1` = on, `0` = off, unset = follow `TAIL_SKIP > 0`.
+static BMASS_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+static BMASS_TAU: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+static BMASS_MINK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+fn bmass_enabled(rank: usize) -> bool {
+    let env = *BMASS_ENV.get_or_init(|| std::env::var("STRATA_MOE_BMASS").ok().map(|v| v != "0"));
+    env.unwrap_or(rank > 0)
+}
+
+/// Veltra `MOE_BMASS` for multi-token speculative verification (`nt = kt / k >= 2`):
+/// always keeps the anchor token (`t == 0`), boundary MoE layers, GPU/host-share picks (`slot != -1`),
+/// experts shared across `>= 2` picks, top `min_k` picks per token, and picks whose survival-weighted
+/// mass `sum(0.85^t * w) >= tau`. Drops only low-mass `t >= 1` CPU-missed singletons.
+pub fn bmass_keep(v: &[u32], kt: usize, k: usize, min_k: usize, tau: f32) -> Vec<bool> {
+    let mut keep = vec![true; kt];
+    if k == 0 || kt <= k { return keep; }
+    let w = |j: usize| f32::from_bits(v[kt + j]);
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    let rank_of = |j: usize| {
+        let t0 = j / k * k;
+        (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count()
+    };
+    let mut stats = std::collections::HashMap::<u32, (u16, f32)>::with_capacity(kt);
+    for j in 0..kt {
+        let t = (j / k) as i32;
+        let mass = 0.85f32.powi(t) * w(j);
+        stats.entry(v[j]).and_modify(|(c, m)| { *c = c.saturating_add(1); *m += mass; }).or_insert((1, mass));
+    }
+    for j in k..kt {
+        if !cpu(j) { continue; }
+        let (cnt, mass) = stats[&v[j]];
+        if cnt < 2 && mass < tau && rank_of(j) >= min_k {
+            keep[j] = false;
+        }
+    }
+    keep
+}
+
+/// Which picks of the current request run, choosing BMASS on speculative inner layers when enabled
+/// (`STRATA_MOE_BMASS=1` or `--tail-skip > 0`) and `tail_keep` otherwise.
+pub(crate) fn tail_select_layer(v: &[u32], kt: usize, k: usize, inner_layer: bool) -> Vec<bool> {
     let rank = TAIL_SKIP.load(Ordering::Relaxed);
-    let keep = tail_keep(v, kt, k, rank);
-    if rank > 0 {
+    let nt = if k > 0 { kt / k } else { 0 };
+    let use_bmass = inner_layer && nt >= 2 && bmass_enabled(rank);
+    let keep = if use_bmass {
+        let tau = *BMASS_TAU.get_or_init(|| std::env::var("STRATA_BMASS_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.20));
+        let min_k = BMASS_MINK
+            .get_or_init(|| std::env::var("STRATA_BMASS_MINK").ok().and_then(|s| s.parse().ok()))
+            .unwrap_or_else(|| rank.max(4))
+            .min(k);
+        bmass_keep(v, kt, k, min_k, tau)
+    } else {
+        tail_keep(v, kt, k, rank)
+    };
+    if rank > 0 || use_bmass {
         let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
         let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
         TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
         TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
     }
     keep
+}
+
+/// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
+#[allow(dead_code)]
+pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+    tail_select_layer(v, kt, k, true)
 }
 
 /// Token `t`'s CPU picks that run, as (expert, weight), and whether it had any CPU pick at all. A token whose CPU
@@ -175,7 +232,8 @@ impl CpuWorker {
                     route_words.resize((3 * kt).next_multiple_of(4), 0);
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
-                    let keep = tail_select(v, kt, k);
+                    let inner = moe_layers.len() > 4 && moe_layers[2..moe_layers.len() - 2].contains(&il);
+                    let keep = tail_select_layer(v, kt, k, inner);
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
@@ -287,40 +345,151 @@ impl CpuWorker {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+#[cfg_attr(not(windows), allow(dead_code))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
 
+#[cfg(target_os = "linux")]
+type CoreTarget = usize;
+#[cfg(windows)]
+type CoreTarget = GroupAffinity;
+#[cfg(not(any(target_os = "linux", windows)))]
+type CoreTarget = usize;
+
+/// Parse physical core `GROUP_AFFINITY` records from Windows `GetLogicalProcessorInformationEx(RelationProcessorCore)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_win_cores(buf: &[u8]) -> Vec<GroupAffinity> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let ga_min = 32 + std::mem::size_of::<usize>() + 2;
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while let (Some(rel_b), Some(sz_b)) = (buf.get(off..off + 4), buf.get(off + 4..off + 8)) {
+        let rel = u32::from_ne_bytes(rel_b.try_into().unwrap());
+        let size = u32::from_ne_bytes(sz_b.try_into().unwrap()) as usize;
+        if size < 8 || off + size > buf.len() { break; }
+        if rel == RELATION_PROCESSOR_CORE && size >= ga_min {
+            let group_cnt = u16::from_ne_bytes(buf[off + 30..off + 32].try_into().unwrap());
+            if group_cnt >= 1 {
+                let m_off = off + 32;
+                let g_off = m_off + std::mem::size_of::<usize>();
+                let mask = usize::from_ne_bytes(buf[m_off..g_off].try_into().unwrap());
+                let group = u16::from_ne_bytes(buf[g_off..g_off + 2].try_into().unwrap());
+                if mask != 0 {
+                    out.push(GroupAffinity { mask, group, reserved: [0; 3] });
+                }
+            }
+        }
+        off += size;
+    }
+    out.sort_by_key(|ga| (ga.group, ga.mask.trailing_zeros()));
+    out
+}
+
+#[cfg(windows)]
+fn win_cores() -> Vec<GroupAffinity> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> i32;
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    if len == 0 { return Vec::new(); }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } == 0 {
+        return Vec::new();
+    }
+    parse_win_cores(&buf[..(len as usize).min(buf.len())])
+}
+
+#[cfg(target_os = "linux")]
+fn n_cores() -> usize {
+    pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count())
+}
+
+#[cfg(windows)]
+fn n_cores() -> usize { win_cores().len() }
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn n_cores() -> usize { 0 }
+
+#[cfg(target_os = "linux")]
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
-/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
-fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
-    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
-        .filter(|&c| first_sibling(c) == Some(c)).collect();
-    (cores.len() > n).then(|| cores[1..=n].to_vec())
+/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them.
+fn pin_cores(n: usize) -> Option<Vec<CoreTarget>> {
+    #[cfg(target_os = "linux")]
+    {
+        let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+            .filter(|&c| first_sibling(c) == Some(c)).collect();
+        return (cores.len() > n).then(|| cores[1..=n].to_vec());
+    }
+    #[cfg(windows)]
+    {
+        let cores = win_cores();
+        return (cores.len() > n).then(|| {
+            cores[1..=n].iter().map(|&ga| GroupAffinity {
+                mask: 1usize << ga.mask.trailing_zeros(),
+                group: ga.group,
+                reserved: [0; 3],
+            }).collect()
+        });
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { let _ = n; None }
 }
 
+#[cfg(target_os = "linux")]
 fn set_affinity(cpus: &[usize]) {
-    #[cfg(target_os = "linux")]
     unsafe {
         unsafe extern "C" { fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32; }
         let mut set = [0u64; 16];
         for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
         sched_setaffinity(0, 128, set.as_ptr());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cpus;
 }
 
-fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
+#[cfg(windows)]
+fn set_win_affinity(ga: GroupAffinity) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadGroupAffinity(thread: isize, ga: *const GroupAffinity, prev: *mut GroupAffinity) -> i32;
+    }
+    unsafe { SetThreadGroupAffinity(GetCurrentThread(), &ga, std::ptr::null_mut()); }
+}
+
+fn pin_to(cpu: CoreTarget) {
+    #[cfg(target_os = "linux")]
+    set_affinity(&[cpu]);
+    #[cfg(windows)]
+    set_win_affinity(cpu);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = cpu;
+}
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
 fn pin_host() {
-    let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
-    let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
-    if !cpus.is_empty() { set_affinity(&cpus); }
+    #[cfg(target_os = "linux")]
+    {
+        let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
+        let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
+        if !cpus.is_empty() { set_affinity(&cpus); }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(core0) = win_cores().into_iter().next() {
+            set_win_affinity(core0);
+        }
+    }
 }
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
@@ -466,5 +635,39 @@ mod tests {
         assert_eq!(cpu_picks(&v, 6, 2, 0, &keep), (vec![], true));
         assert_eq!(cpu_picks(&v, 6, 2, 1, &keep), (vec![], false));
         assert_eq!(cpu_picks(&v, 6, 2, 2, &keep), (vec![(5, 0.7)], true));
+    }
+
+    #[test]
+    fn bmass_protects_anchor_and_shared_cpu_experts() {
+        // k = 3, nt = 2, min_k = 1, tau = 0.20:
+        // t=0: (10,0.6,-1), (11,0.3,-1), (12,0.05,-1) -> all kept (t=0 protected)
+        // t=1: (11,0.5,-1 -> cnt=2 kept), (20,0.35,2 -> GPU kept), (21,0.08,-1 -> rank 2>=1, singleton, 0.85*0.08<0.20 -> DROPPED!)
+        let v = words(&[
+            (10, 0.60, -1), (11, 0.30, -1), (12, 0.05, -1),
+            (11, 0.50, -1), (20, 0.35, 2),  (21, 0.08, -1),
+        ]);
+        let keep = bmass_keep(&v, 6, 3, 1, 0.20);
+        assert_eq!(keep, [true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn parses_win_processor_core_group_affinity() {
+        let mut buf = Vec::new();
+        for (rel, mask, group) in [(0u32, 0b1100usize, 0u16), (3u32, 0b1111usize, 0u16), (0u32, 0b0011usize, 0u16)] {
+            let rec_sz = (32 + std::mem::size_of::<usize>() + 8) as u32;
+            let mut rec = vec![0u8; rec_sz as usize];
+            rec[0..4].copy_from_slice(&rel.to_ne_bytes());
+            rec[4..8].copy_from_slice(&rec_sz.to_ne_bytes());
+            rec[30..32].copy_from_slice(&1u16.to_ne_bytes());
+            let g_off = 32 + std::mem::size_of::<usize>();
+            rec[32..g_off].copy_from_slice(&mask.to_ne_bytes());
+            rec[g_off..g_off + 2].copy_from_slice(&group.to_ne_bytes());
+            buf.extend_from_slice(&rec);
+        }
+        let cores = parse_win_cores(&buf);
+        assert_eq!(cores.len(), 2);
+        assert_eq!(cores[0].mask, 0b0011);
+        assert_eq!(cores[1].mask, 0b1100);
+        assert_eq!(1usize << cores[1].mask.trailing_zeros(), 0b0100);
     }
 }

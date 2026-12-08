@@ -1,0 +1,49 @@
+# Xeon E5-2696 v3 + 128 GB DDR3L-1866 4Rx4 + CMP 50HX 20 GB — Qwen 4 & Qwen Flash Next Tuning
+
+## Hardware Profile & Bottlenecks
+
+| Component | Exact Spec | Key Engine Implication |
+| :--- | :--- | :--- |
+| **CPU** | Intel Xeon E5-2696 v3 (Haswell-EP, 18 cores / 36 threads, AVX2 + FMA3 + F16C, no AVX-512, 45 MB L3, all-core Turbo Boost unlock) | Build directly on this host (`.cargo/config.toml` sets `rustflags = ["-C", "target-cpu=native"]`) for AVX2+FMA+F16C. Never use >18 worker threads or HT siblings. Reserve physical Core 0 for the CUDA/mailbox driver thread (`--pin`). |
+| **RAM** | 128 GB = 4×32 GB Samsung `M386B4G70DM0-CMA3Q` (DDR3L-1866 PC3L-14900L **4Rx4** Load-Reduced / ECC, 4-channel, ~50 GB/s total read bandwidth, high quad-rank switching latency) | Prune redundant `t >= 1` CPU-missed singleton experts via `MOE_BMASS` (`--tail-skip` / `STRATA_MOE_BMASS=1`), keep 64-row MoE chunking for medium experts (`ff <= 1024`), and use software `_mm_prefetch` lookahead (`cpu_moe.rs`) across expert weight rows. |
+| **GPU** | NVIDIA CMP 50HX (Turing `TU102`, `sm_75`, 20 GB VRAM, PCIe Gen2/3 mining link, WDDM/TCC) | Keep VRAM free for active MoE cache slots (`--kv q8`, `--chunk 1024` for `qwen4exp` Hyper-Connections). Avoid pushing host-pinned weight DMA over the narrow CMP 50HX PCIe link when CPU experts are already fast (`--host-share 0`). |
+
+## Implemented Engine Optimizations for This Rig
+
+1. **Windows Physical-Core Thread Pinning (`--pin`, [`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
+   - Uses `GetLogicalProcessorInformationEx(RelationProcessorCore)` + `SetThreadGroupAffinity`.
+   - Pins the CUDA/host driver thread to physical Core 0 (`pin_host`) and pins `strata-experts-{i}` workers exclusively to primary HT logical processors on physical cores `1..=17`, avoiding Core 0 contention and HT sibling thrashing on the 45 MB L3 + 4Rx4 DDR3 bus.
+2. **Survival-Weighted `MOE_BMASS` in `CpuWorker` ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
+   - During multi-token speculative verification (`nt >= 2`) on inner MoE layers when `--tail-skip > 0` or `STRATA_MOE_BMASS=1`, `tail_select_layer` runs `bmass_keep`: preserves anchor `t = 0`, all GPU/host-share experts (`slot != -1`), and all shared experts (`cnt >= 2`), pruning only low-mass `t >= 1` CPU-missed singletons (`sum(0.85^t * w) < 0.20`).
+3. **Haswell + 4Rx4 DDR3 Prefetch & Chunking ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
+   - `DecodeExpertScratch::run` and `group_rows` issue `_mm_prefetch(..., _MM_HINT_T0)` 2 rows ahead (`128`-byte step up to `512` B per row) to hide Quad-Rank DDR3 rank/row-buffer turnaround latency.
+   - `DecodeExpertScratch::run` selects 64-row chunks when `ff <= 1024` for even 17-core work distribution on medium-width MoE layers (Qwen Flash / Next / Qwen 4).
+4. **Online Verify-Cost Calibration for Qwen 4 & Qwen Flash Next ([`src/gpu_model.rs`](../src/gpu_model.rs))**:
+   - `dflash_spec_step`, `hybrid_spec_step`, and `ngram_spec_step` time `step`/`verify` passes and feed `NgramDrafter::observe_verify_cost` (`ApexChain` + `ApexCalib`) so draft lengths auto-adapt to real DDR3-1866 + CMP 50HX verify latency.
+
+## Recommended Launch Presets
+
+Compile locally on the E5-2696 v3 machine first:
+```powershell
+cargo build --release --features cuda
+```
+
+### Qwen 4 (`qwen4exp`) / Qwen Flash Next (`qwen35moe` / `qwen3next`)
+```powershell
+# Balanced quality + high throughput on 20 GB CMP 50HX + 128 GB 4Rx4 DDR3 + E5-2696 v3 Turbo:
+.\target\release\rustingstrata.exe serve `
+  --model <path-to-qwen4-or-flash-next.gguf> `
+  --gpu `
+  --ctx 32768 `
+  --kv q8 `
+  --chunk 1024 `
+  --pin `
+  --threads 17 `
+  --cache-ram 8192 `
+  --spec-type ngram-simple
+```
+
+**Optional DDR3 bandwidth boost (minimal quality impact on long contexts/reasoning):**
+- Add `--tail-skip 4` (automatically activates `MOE_BMASS` during speculative verify while keeping `t = 0`, shared experts, and top-4 routing weights intact), or set `$env:STRATA_MOE_BMASS = "1"` with `--tail-skip 0` to keep `t = 0` decode 100% lossless and prune only `t >= 1` speculative CPU singletons.
+- Add `--arena` if benchmarking steady-state Windows heap/KV stability, and keep `--prefill-cpu` off unless prompt prefill is VRAM-bound.
+- Verify on Windows/BIOS: Power Plan = **High Performance** (keeps unlocked all-core Turbo active without C-state wake jitter), DDR3 running at full **1866 MT/s Quad-Channel** (`4` channels populated, NUMA/Node Interleaving off since single-socket 2696 v3).
