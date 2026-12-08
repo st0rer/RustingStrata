@@ -359,10 +359,19 @@ fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, e
 }
 
 /// Stop ids: eos plus the end-of-turn / end-of-message tokens (<|user|>, <|observation|>) that llama.cpp treats as EOG.
+/// Opt-in `STRATA_GLM_ROLE_STOP=1` also stops on role markers (`<|user|>`, `<|observation|>`, `<|assistant|>`, `<|system|>`).
 fn stop_ids(g: &Gguf, tok: &crate::tokenizer::Tokenizer) -> Vec<u32> {
+    let role_stop = std::env::var("STRATA_GLM_ROLE_STOP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false);
     let mut e = tok.eos_ids();
     for k in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
         if let Some(v) = g.meta.get(k).and_then(|v| v.as_u64()) && !e.contains(&(v as u32)) { e.push(v as u32); }
+    }
+    if role_stop {
+        for t in ["<|user|>", "<|observation|>", "<|assistant|>", "<|system|>"] {
+            if let Some(id) = tok.token_id(t) && !e.contains(&id) { e.push(id); }
+        }
     }
     e
 }

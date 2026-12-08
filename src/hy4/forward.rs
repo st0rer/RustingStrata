@@ -316,7 +316,13 @@ impl<'a> Hy4Model<'a> {
             out_hc: hcw("output_hc")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
-            engram_tab: if cfg.engram.is_some() { Some(host_mat(g, "per_layer_token_embd.weight")?) } else { None },
+            engram_tab: if cfg.engram.is_some() {
+                let tab = host_mat(g, "per_layer_token_embd.weight")?;
+                if std::env::var("STRATA_DS_EG_RANDOM").ok().as_deref() != Some("0") {
+                    crate::weights::random_access(tab.data);
+                }
+                Some(tab)
+            } else { None },
             keys: vec![vec![]; cfg.n_layer],
             idx_open: vec![vec![]; cfg.n_layer],
             idx_pools: vec![vec![]; cfg.n_layer],
