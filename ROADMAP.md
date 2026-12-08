@@ -1,40 +1,36 @@
-# Roadmap
+# Дорожная карта (Roadmap)
 
-Everything here is planned. New architectures and new models come first: when a new model comes out, it is supported
-before work returns to this list.
+Всё перечисленное здесь запланировано к реализации. В приоритете всегда поддержка новых архитектур и моделей: когда выходит новая модель, сначала добавляется её поддержка, а затем работа возвращается к этому списку.
 
-Ideas from users are welcome. Open an issue, or comment on one, to suggest an item or to move one up.
+Идеи от пользователей приветствуются. Откройте issue или оставьте комментарий, чтобы предложить задачу или поднять её приоритет.
 
-Every change keeps single-user greedy output unchanged by default. It must match llama.cpp in `tools/parity.py`
-before it ships.
+Каждое изменение по умолчанию сохраняет greedy-вывод для одного пользователя неизменным: перед выпуском вывод обязан совпадать с `llama.cpp` в `tools/parity.py`.
 
-## Serving
+## Сервинг (Serving)
 
-- Serving many users with MoE models on a machine with a lot of RAM and little VRAM. Continuous batching reads the
-  experts of a step once for all requests. Single-request speed must not drop.
-- Automatic shared prefix caching. Requests that start with the same tokens (a system prompt, a tool list, a long
-  document) reuse one KV prefix.
-- Tensor parallelism: split one model across GPUs by tensor, not only by layer.
-- Multi-node serving: run one model across more than one machine.
+- Обслуживание множества пользователей на MoE-моделях на машине с большим объёмом RAM и малым VRAM. Непрерывный батчинг (continuous batching) читает веса экспертов один раз на шаг для всех запросов. Скорость одиночного запроса при этом не должна падать.
+- Автоматическое кэширование общего префикса. Запросы, начинающиеся с одинаковых токенов (системный промпт, список инструментов, длинный документ), переиспользуют один общий KV-префикс.
+- Tensor parallelism: разбиение одной модели между GPU по тензорам, а не только по слоям.
+- Многоузловой (multi-node) инференс: запуск одной модели сразу на нескольких машинах.
 
-## Performance
+## Производительность
 
-- Faster prefill on a small card with the experts in RAM. Prefill is the slowest part on low-end hardware.
-- Inkling 2: faster prefill and decode, and less VRAM.
-- Vulkan as fast as CUDA on the same card, for every supported model. Today Vulkan is clearly slower.
-- Faster cold start from disk when a model is larger than both VRAM and RAM.
+- Более быстрый prefill на компактных видеокартах с экспертами в RAM — prefill остаётся самой медленной частью на младшем железе.
+- Inkling 2: более быстрые prefill и decode при меньшем потреблении VRAM.
+- Скорость Vulkan на уровне CUDA на одной и той же видеокарте для каждой поддерживаемой модели (пока Vulkan заметно отстаёт).
+- Быстрый холодный старт с диска, когда модель не помещается ни в VRAM, ни в RAM.
 
-## Backends
+## Бэкенды
 
-- Apple Silicon: a Metal backend for M-series Macs with unified memory.
+- Apple Silicon: бэкенд Metal для Mac на серии M с унифицированной памятью.
 
-## Features
+## Функции
 
-- Better MCP support in the chat page and the server.
-- Embedding and rerank pipelines with OpenAI-compatible endpoints.
-- More modalities beyond the current image input.
+- Улучшенная поддержка MCP в веб-чате и на сервере.
+- Пайплайны эмбеддингов и реранкинга с OpenAI-совместимыми эндпоинтами.
+- Новые модальности помимо текущего ввода изображений.
 
-## Model formats
+## Форматы моделей
 
-- Load Hugging Face Safetensors directly. Today the main models load only from GGUF.
-- Load the common quantized formats: FP8, AWQ, GPTQ and EXL2.
+- Прямая загрузка Hugging Face Safetensors (сейчас основные модели загружаются только из GGUF).
+- Поддержка популярных квантованных форматов: FP8, AWQ, GPTQ и EXL2.

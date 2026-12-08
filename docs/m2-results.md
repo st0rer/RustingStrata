@@ -1,17 +1,15 @@
-# M2 results: GPU forward
+# Результаты M2: прямой проход на GPU
 
-Model: Qwen3.6-35B-A3B-UD-Q2_K_XL, RTX 3060 12 GB, Ryzen 5 7600X. llama.cpp reference commit 5d8ccdf9d.
+Модель: Qwen3.6-35B-A3B-UD-Q2_K_XL, RTX 3060 12 GB, Ryzen 5 7600X. Эталонный коммит llama.cpp: 5d8ccdf9d.
 
-## Parity (20 prompts x 32 greedy positions vs llama-server)
+## Паритет (20 промптов x 32 жадных позиции против llama-server)
 
 `python -I tools/parity.py <model> --bin target/release/rustingstrata --extra=--gpu --tag gpu`
 
-- Top-1 agreement 631/640 = **98.59%** (gate: 99%).
-- Every miss on a prompt the CPU reference has also scored is the same miss, at the same position, with the same
-  llama.cpp top-2 gap (to 1e-3). GPU and CPU reference agree; the shortfall against llama.cpp is shared numerics
-  (llama.cpp quantizes activations to Q8 for its matmuls, the reference uses f32 activations), not a GPU defect.
-- Misses: top-2 gaps 0.005 to 0.35 logit.
+- Совпадение top-1: 631/640 = **98.59%** (критерий: 99%).
+- Каждое расхождение на промпте, который также оценивался на CPU-эталоне, — это то же самое расхождение, на той же позиции и с тем же разрывом top-2 относительно llama.cpp (с точностью до 1e-3). GPU и CPU-эталон совпадают; отставание от llama.cpp вызвано общей численной арифметикой (llama.cpp квантует активации в Q8 для матричных умножений, а эталон использует активации f32), а не дефектом GPU.
+- Расхождения: разрывы top-2 от 0.005 до 0.35 логита.
 
-## Speed (static placement, experts of 29/40 layers resident, CPU reference experts)
+## Скорость (статическое размещение, эксперты 29/40 слоёв резидентны, эталонные эксперты на CPU)
 
-~0.37 s/token; superseded by M3 (expert cache, CPU integer kernels, mapped-memory CPU worker).
+~0.37 s/токен; заменено этапом M3 (кэш экспертов, целочисленные ядра CPU, CPU-воркер в отображённой памяти).

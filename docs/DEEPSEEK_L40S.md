@@ -1,10 +1,10 @@
-# DeepSeek-V4.1 on 2x L40S + 1 TB RAM
+# DeepSeek-V4.1 на 2x L40S + 1 TB RAM
 
-Not yet measured on L40S. The settings follow from the code and from the synthetic 2-layer test
-(`tests/deepseek_synthetic.rs`, run on one RTX 3060 listed twice). Measure on the real host before you trust them, and
-add the numbers to [BENCHMARKS.md](BENCHMARKS.md) with their conditions.
+На L40S ещё не измерялось. Настройки следуют из кода и из синтетического 2-слойного теста
+(`tests/deepseek_synthetic.rs`, запускавшегося на одной RTX 3060, указанной дважды). Перед тем как полагаться на них, проведите замеры на реальном хосте и
+добавьте числа в [BENCHMARKS.md](BENCHMARKS.md) с указанием условий.
 
-## Recommended command
+## Рекомендуемая команда
 
 ```bash
 M=/models/DeepSeek-V4.1-Flash.gguf          # the first shard of a split GGUF also works
@@ -12,67 +12,67 @@ rustingstrata serve --model $M --gpu --device 0,1 --threads <physical cores> --a
 ```
 
 ```bash
-# quick speed check with the per-token profile
+# быстрая проверка скорости с по-токенным профилем
 STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512,4096 --tg 128
 ```
 
-What the model supports is in [MODELS.md](MODELS.md). All flags are in [USAGE.md](USAGE.md).
+Поддерживаемые моделью возможности описаны в [MODELS.md](MODELS.md). Все флаги приведены в [USAGE.md](USAGE.md).
 
-## Settings
+## Настройки
 
-Plain weights are the non-expert weights. The weight budget is the plain weights plus the expert cache.
+Обычные веса (plain weights) — это веса, не относящиеся к экспертам. Бюджет весов равен сумме обычных весов и кэша экспертов.
 
-| Flag or variable | Default | What it does |
+| Флаг или переменная | По умолчанию | Что делает |
 |---|---|---|
-| `--gpu` | on | DeepSeek uses the GPU with or without this flag. |
-| `STRATA_DS_GPU` | `1` | `0` runs everything on the CPU, which is slow. |
-| `--device 0,1` (`STRATA_DS_DEVICES`) | every CUDA device | The GPUs to use. |
-| `--threads N` | one per physical core | CPU threads. The CPU computes the experts that miss VRAM. |
-| `--ctx N` (`STRATA_DS_CTX`) | the trained context | Prompt plus reply limit in tokens. |
-| `STRATA_DS_GPU_FRACTION` | `0.95`, or `0.8` on a card with less than 8 GB free | Share of free VRAM for the weight budget. |
-| `STRATA_DS_GPU_EXPERTS` | unset | The weight budget in GB, split between the GPUs in proportion to their free VRAM. |
-| `STRATA_DS_ROOM_GB` | free VRAM less the expert cache and 768 MB | GB of plain weights a GPU takes before the layers move on to the next GPU. |
-| `STRATA_DS_CHUNK` | `512` | Prefill tokens per chunk. Larger means fewer weight passes and more scratch memory. |
-| `STRATA_DS_CPU_SHARE` | adapts per layer | Share of the VRAM misses that the CPU computes, 0 to 1. Set it only to test a fixed split. |
+| `--gpu` | включено | DeepSeek использует GPU независимо от того, указан ли этот флаг. |
+| `STRATA_DS_GPU` | `1` | `0` запускает всё на CPU, что работает медленно. |
+| `--device 0,1` (`STRATA_DS_DEVICES`) | все устройства CUDA | Список используемых GPU. |
+| `--threads N` | по одному на физическое ядро | Потоки CPU. CPU вычисляет экспертов, не попавших в VRAM. |
+| `--ctx N` (`STRATA_DS_CTX`) | обучающий контекст модели | Лимит промпта и ответа в токенах. |
+| `STRATA_DS_GPU_FRACTION` | `0.95`, или `0.8` на карте с менее чем 8 GB свободной памяти | Доля свободной VRAM под бюджет весов. |
+| `STRATA_DS_GPU_EXPERTS` | не задано | Бюджет весов в GB, распределяемый между GPU пропорционально их свободной VRAM. |
+| `STRATA_DS_ROOM_GB` | свободная VRAM за вычетом кэша экспертов и 768 MB | Объём обычных весов в GB, который берёт один GPU, прежде чем следующие слои перейдут на следующий GPU. |
+| `STRATA_DS_CHUNK` | `512` | Токенов prefill в одном чанке. Больше значение — меньше проходов по весам и больше scratch-памяти. |
+| `STRATA_DS_CPU_SHARE` | адаптируется по слоям | Доля промахов VRAM, вычисляемая на CPU, от 0 до 1. Задавайте только для проверки фиксированного распределения. |
 
-- To balance the two cards, set `STRATA_DS_ROOM_GB` to about half of the plain-weight total. A layer's plain weights
-  and its attention stay on one GPU.
-- `STRATA_DS_CHUNK`: a larger chunk gives each routed expert more tokens per weight read. With 384 experts and 6 used,
-  512 gives each expert about 8 tokens. 2048 gives about 32, if the scratch memory fits.
+- Чтобы сбалансировать две карты, установите `STRATA_DS_ROOM_GB` примерно в половину от общего объёма обычных весов. Обычные веса слоя
+  и его внимание остаются на одном GPU.
+- `STRATA_DS_CHUNK`: более крупный чанк даёт каждому выбранному эксперту больше токенов на одно чтение весов. При 384 экспертах и 6 активных
+  512 токенов дают около 8 токенов на эксперта. 2048 — около 32, если помещается scratch-память.
 
-## Check after start
+## Проверка после запуска
 
-- The log has a `cuda device N: ...` line for each GPU.
-- `STRATA_DS_PROF=1` prints one line per forward pass: the time in `experts` and `attn`, `gpu-round-trips`,
-  `vram-expert-lookups hit` and `miss`, and `disk_read_MB`.
-- With 1 TB of RAM the page cache holds the whole GGUF. Experts that miss VRAM are then read from RAM, not from disk.
-- `gpu-round-trips` counts the host-device synchronizations per token. Each one waits for the GPU, so fewer is better.
-  The count grows with the layer count. The synthetic 2-layer model reports 11 per decoded token on one GPU and 14
-  with the layers split over two device entries.
+- В логе есть строка `cuda device N: ...` для каждого GPU.
+- `STRATA_DS_PROF=1` печатает одну строку на каждый прямой проход: время в `experts` и `attn`, `gpu-round-trips`,
+  `vram-expert-lookups hit` и `miss`, а также `disk_read_MB`.
+- При 1 TB RAM кэш страниц удерживает весь GGUF. Эксперты, не попавшие в VRAM, читаются из RAM, а не с диска.
+- `gpu-round-trips` считает число синхронизаций host-device на токен. Каждая из них ждёт GPU, поэтому чем меньше, тем лучше.
+  Число растёт с количеством слоёв. Синтетическая 2-слойная модель показывает 11 на декодированный токен на одном GPU и 14
+  при распределении слоёв между двумя записями устройств.
 
-## CPU threads
+## Потоки CPU
 
-The experts that miss VRAM run on the CPU. On this host the CPU sets much of the decode speed, and most of the prefill
-speed when the expert cache is small. Time the CPU expert kernels on the serving host:
+Эксперты, не попавшие в VRAM, выполняются на CPU. На таком хосте CPU во многом определяет скорость decode и большую часть скорости prefill,
+когда кэш экспертов мал. Замерьте CPU-ядра экспертов на целевом сервере:
 
 ```bash
 cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <threads> 8
 ```
 
-It needs no model file and no GPU. It prints three numbers per quant type: the one-thread dot rate, the decode expert
-step and the prefill step. Run it with the physical cores of one socket, of both sockets, and with the logical count.
-Then try the same counts with `rustingstrata bench ... --threads N` and keep the fastest.
+Ей не нужны ни файл модели, ни GPU. Она выводит три числа на каждый тип квантования: скорость скалярного произведения в один поток, шаг экспертов на decode
+и шаг на prefill. Запустите её для числа физических ядер одного сокета, обоих сокетов и для числа логических потоков.
+Затем проверьте те же значения с `rustingstrata bench ... --threads N` и оставьте самое быстрое.
 
-Measured on the development machine only (Ryzen 5 7600X, 6 cores and 12 threads):
+Измерено только на машине разработчика (Ryzen 5 7600X, 6 ядер и 12 потоков):
 
-- The SMT threads made the CPU expert step 4% to 16% faster in decode and 9% to 21% faster in prefill. The full
-  DeepSeek model with SMT threads is not measured.
-- IQ2_XXS is compute-bound on the CPU, so more cores help in a near-linear way. Q4_K stops at the memory bandwidth.
+- Потоки SMT ускорили шаг экспертов на CPU на 4%–16% на decode и на 9%–21% на prefill. Полная
+  модель DeepSeek с потоками SMT не измерялась.
+- IQ2_XXS упирается в вычисления CPU, поэтому большее число ядер помогает почти линейно. Q4_K упирается в пропускную способность памяти.
 
 ## NUMA
 
-Not measured on two nodes. `numactl --interleave=all` is the reliable way to spread the model's pages over both
-sockets. Try it against one socket alone:
+На двух узлах не измерялось. `numactl --interleave=all` — надёжный способ распределить страницы модели по обоим
+сокетам. Сравните его с запуском на одном сокете:
 
 ```bash
 numactl --interleave=all rustingstrata serve ...
@@ -80,52 +80,52 @@ numactl --cpunodebind=0 --membind=0 rustingstrata serve ... --threads <cores of 
 echo 3 > /proc/sys/vm/drop_caches     # between the two runs, so the second reads the file under its own policy
 ```
 
-Choose the second only if the model fits in the RAM of one node.
+Выбирайте второй вариант только в том случае, если модель помещается в RAM одного узла.
 
-Without `numactl`, RustingStrata reads the GGUF into the page cache at load with one reader thread per CPU. The pages
-should then spread over both sockets, but the scheduler decides where the reader threads run.
+Без `numactl` RustingStrata при загрузке читает GGUF в кэш страниц, используя по одному читающему потоку на каждый CPU. Страницы
+при этом должны распределяться по обоим сокетам, но конкретное место выполнения читающих потоков определяет планировщик ОС.
 
-## Build
+## Сборка
 
-The release binary is built for x86-64-v3 (AVX2). On a CPU with AVX-512VL and VNNI it picks a copy of the prefill
-kernels for those features at run time, with the same result bits. A local build uses `-C target-cpu=native`.
+Релизный бинарник собирается под x86-64-v3 (AVX2). На CPU с поддержкой AVX-512VL и VNNI он во время выполнения выбирает копию ядер prefill
+для этих инструкций с побитово тем же результатом. Локальная сборка использует `-C target-cpu=native`.
 
-Prefill step of `ds_cpu_bench` on the development machine, 6 threads, 48 experts x 8 tokens. The columns are the
-release binary's AVX2 kernels alone, the release binary with the run-time copy, and a native build:
+Шаг prefill в `ds_cpu_bench` на машине разработчика, 6 потоков, 48 экспертов x 8 токенов. В столбцах указаны только
+ядра AVX2 из релизного бинарника, релизный бинарник с выбором AVX-512VL во время выполнения и нативная сборка:
 
-| Quant | x86-64-v3 kernels | With the run-time AVX-512VL copy | Native build |
+| Квантование | Ядра x86-64-v3 | С рантайм-копией AVX-512VL | Нативная сборка |
 |---|---|---|---|
 | Q2_K | 27.7-27.8 ms | 21.6-22.1 ms | 19.0-20.3 ms |
 | IQ1_M | 42.0-42.4 ms | 36.0 ms | 34.9-35.0 ms |
 | IQ2_XXS | 30.2-31.1 ms | 29.1-29.5 ms | 27.3-27.5 ms |
 | Q4_K | 32.9-34.6 ms | 35.2-35.5 ms | 28.5-29.2 ms |
 
-The build does not change decode: the memory bandwidth limits it.
+Сборка не влияет на decode: он ограничен пропускной способностью памяти.
 
-## Problems
+## Проблемы
 
-| What you see | What to do |
+| Что наблюдается | Что делать |
 |---|---|
-| The KV rows or the prefill scratch run out of memory on a long context | Lower `STRATA_DS_GPU_FRACTION`. |
-| `GPU N: ...; running without it` in the log | A GPU did not open, so the whole model runs on the CPU. Fix that GPU or leave it out of `--device`. |
-| The GGUF has MXFP4 experts | Not supported. Use an IQ2_XXS, Q2_K, Q4_K or other GGML k-quant or i-quant GGUF. |
-| Decode is much slower than llama.cpp on the same host | Collect the output below. |
+| Строкам KV или scratch-буферу prefill не хватает памяти на длинном контексте | Снизьте `STRATA_DS_GPU_FRACTION`. |
+| `GPU N: ...; running without it` в логе | GPU не открылся, поэтому вся модель выполняется на CPU. Исправьте этот GPU или исключите его из `--device`. |
+| В GGUF используются эксперты MXFP4 | Не поддерживается. Используйте GGUF формата IQ2_XXS, Q2_K, Q4_K или другой GGML k-quant либо i-quant. |
+| Decode намного медленнее, чем у llama.cpp на том же хосте | Соберите вывод команд ниже. |
 
 ```bash
 STRATA_DS_PROF=1 rustingstrata bench --model $M --gpu --device 0,1 --pp 512 --tg 64 --threads <N>
 cargo run --release --example ds_cpu_bench -- IQ2_XXS,Q4_K <N> 8
 ```
 
-Run both with N = the physical cores of one socket, of both sockets, and the logical count. Compare the decode GB/s
-of `ds_cpu_bench` with the bandwidth of one socket (from `mlc` or STREAM). Add the llama.cpp command line and its
-tokens per second, so both run the same quant and the same expert split.
+Запустите обе команды с N = числом физических ядер одного сокета, обоих сокетов и числом логических потоков. Сравните GB/s на decode
+из `ds_cpu_bench` с пропускной способностью одного сокета (по `mlc` или STREAM). Приложите командную строку llama.cpp и её
+скорость в токенах в секунду, чтобы оба движка работали на одном квантовании и одном разбиении экспертов.
 
-## Test and tuning switches
+## Переключатели для тестирования и настройки
 
-| Name | What it does |
+| Имя | Что делает |
 |---|---|
-| `STRATA_DS_PROF=1` | Prints per-token timings and `gpu-round-trips`. |
-| `STRATA_DS_CPU_ATTN=1` | Attention on the CPU with f32 keys. For checking only. |
-| `STRATA_Q4K_X8=0` | Turns off the 8-row prefill kernels. |
-| `STRATA_AVX512=1` | Selects the 512-bit kernels of a binary built with `-C target-feature=+avx512f,+avx512bw,...`. Not faster on Zen 4, so do not build for them there. Not measured on Intel Xeon. |
-| `STRATA_BENCH_GAP_US=300` | `ds_cpu_bench` only: idles 300 us before each timed run. |
+| `STRATA_DS_PROF=1` | Печатает по-токенные тайминги и `gpu-round-trips`. |
+| `STRATA_DS_CPU_ATTN=1` | Внимание на CPU с ключами f32. Только для проверки. |
+| `STRATA_Q4K_X8=0` | Отключает 8-строчные ядра prefill. |
+| `STRATA_AVX512=1` | Выбирает 512-битные ядра в бинарнике, собранном с `-C target-feature=+avx512f,+avx512bw,...`. На Zen 4 ускорения не даёт, поэтому там под них собирать не стоит. На Intel Xeon не измерялось. |
+| `STRATA_BENCH_GAP_US=300` | Только для `ds_cpu_bench`: простаивает 300 us перед каждым замеряемым прогоном. |

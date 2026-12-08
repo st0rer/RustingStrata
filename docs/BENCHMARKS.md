@@ -1,44 +1,44 @@
-# Benchmarks
+# Бенчмарки
 
-Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
-older runs are in the [benchmark history](README.md#benchmark-history).
+Все модели, которые запускает RustingStrata, измерены в сравнении с llama.cpp. Некоторые также измерены в сравнении с другими движками. Сырые логи и
+более ранние прогоны находятся в [истории бенчмарков](README.md#история-бенчмарков).
 
-Rules for every entry:
+Правила для каждой записи:
 
-- Same machine, same GGUF file, same prompt length, greedy decoding, one session. Each entry names its machine.
-- llama.cpp is tuned for the file (`-ncmoe`, `-ub`, flash attention). The setting is written next to the number.
-- A number that moves with the page cache, thermals or the text (MTP) is a range, with the caveat below it.
-- An entry that was not measured side by side says so.
+- Одна и та же машина, один и тот же файл GGUF, одинаковая длина промпта, жадное декодирование (greedy), одна сессия. В каждой записи указана машина.
+- llama.cpp настроен под конкретный файл (`-ncmoe`, `-ub`, flash attention). Параметры указаны рядом с результатом.
+- Показатель, который зависит от страничного кэша, температурного режима или текста (MTP), указан как диапазон с оговоркой ниже.
+- Если запись не измерялась бок о бок в одном прогоне, это указано явно.
 
-Reference machine unless stated: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
+Эталонная машина, если не указано иное: RTX 3060 12 GB, Ryzen 5 7600X, 32 GB RAM.
 
-Server method, for the entries that name it: both engines run as servers and answer the same streamed
-`/v1/chat/completions` request with 128 reply tokens, greedy. Prefill is the prompt tokens over the time to the first
-token. Decode is the other 127 tokens over the rest. Each server first answers one request that is not counted.
+Серверный метод (для записей, где он указан): оба движка запускаются как серверы и отвечают на один и тот же потоковый
+запрос `/v1/chat/completions` со 128 токенами ответа, жадное декодирование. Префилл — это отношение числа токенов промпта ко времени до первого
+токена. Декод — оставшиеся 127 токенов за остальное время. Каждый сервер предварительно обрабатывает один запрос, который не учитывается.
 
-## Summary
+## Сводка
 
-| Model (file) | Decode, RustingStrata | Decode, llama.cpp | Other engine | Entry |
+| Модель (файл) | Декод, RustingStrata | Декод, llama.cpp | Другой движок | Запись |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-Q5_K_M, 4241-token prompt | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [below](#qwen36-35b-a3b-ud-q5_k_m) |
-| Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 after 4K) | 68.4 (66.5) | - | [below](#qwen36-35b-a3b-ud-q2_k_xl) |
-| Qwen3.6-35B-A3B UD-Q3_K_M, 6474-token prompt | 83.0 tok/s (108.0 with MTP) | 67.5 (101.1 with MTP) | PolyStrata 79.2 (113.3 with MTP) | [below](#qwen36-35b-a3b-ud-q3_k_m-vs-polystrata) |
-| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), 8k prompt | 67.5 tok/s (no MTP) | 43.9 (no MTP); as servers with MTP 61.1 vs 44.7 | - | [below](#qwen4-35b-a3b-ud-q5_k_m) |
-| Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, 1262-token prompt | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [below](#qwen38-flash-next-gsq-rco-iq2_xs) |
-| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, 1.8k-token prompt (RTX 2080 SUPER) | 38.5 tok/s default, 41.5-43.1 opt-in | - | Strata 43.2 | [below](#qwen38-flash-next-gsq-rco-iq3_xxs-vs-strata) |
-| GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [below](#glm-53-flash-ud-q2_k_xl-119-gb) |
-| DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [below](#deepseek-v41-flash-iq2_xxs-249-gb) |
-| Inkling 2 Mini IQ4_NL (17.6 GB), 566-token prompt | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [below](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) |
-| Kolibri 1.1 Q4_K_M (43.4 GB), 561-token prompt | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [below](#kolibri-11-q4_k_m-434-gb) |
-| GigaChat 4 37B-A4B Q4_K_M (23 GB), 0.7k prompt | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [below](#gigachat-4-37b-a4b-q4_k_m) |
-| Ternary Bonsai 2 9B Q2_0 (2.6 GB), 512-token prompt | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (no PTQ1_0) | - | [below](#ternary-bonsai-2-ptq1_0-and-q2_0) |
-| Recursive Flint 39.8B UD-Q5_K_XL, 4102-token prompt | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [below](#recursive-flint-398b-ud-q5_k_xl) |
+| Qwen3.6-35B-A3B UD-Q5_K_M, промпт 4241 токен | 80.5 tok/s (75.1-82.0) | 64.4 (58.8-66.0) | - | [ниже](#qwen36-35b-a3b-ud-q5_k_m) |
+| Qwen3.6-35B-A3B UD-Q2_K_XL | 118.2 tok/s (113.4 после 4K) | 68.4 (66.5) | - | [ниже](#qwen36-35b-a3b-ud-q2_k_xl) |
+| Qwen3.6-35B-A3B UD-Q3_K_M, промпт 6474 токена | 83.0 tok/s (108.0 с MTP) | 67.5 (101.1 с MTP) | PolyStrata 79.2 (113.3 с MTP) | [ниже](#qwen36-35b-a3b-ud-q3_k_m-против-polystrata) |
+| Qwen4-35B-A3B UD-Q5_K_M (39.5 GB), промпт 8k | 67.5 tok/s (без MTP) | 43.9 (без MTP); как серверы с MTP 61.1 против 44.7 | - | [ниже](#qwen4-35b-a3b-ud-q5_k_m) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ2_XS, промпт 1262 токена | 33.0 tok/s (29.3-35.8) | 25.6 (23.2-26.9) | - | [ниже](#qwen38-flash-next-gsq-rco-iq2_xs) |
+| Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS, промпт 1.8k токенов (RTX 2080 SUPER) | 38.5 tok/s по умолчанию, 41.5-43.1 с доп. флагами | - | Strata 43.2 | [ниже](#qwen38-flash-next-gsq-rco-iq3_xxs-против-strata) |
+| GLM-5.3-Flash UD-Q2_K_XL (119 GB) | 1.35-1.57 tok/s | 0.57-0.62 | - | [ниже](#glm-53-flash-ud-q2_k_xl-119-gb) |
+| DeepSeek-V4.1-Flash IQ2_XXS (249 GB) | 2-3.6 tok/s | 0.3-1.5 | - | [ниже](#deepseek-v41-flash-iq2_xxs-249-gb) |
+| Inkling 2 Mini IQ4_NL (17.6 GB), промпт 566 токенов | 35.8 tok/s (35.6-36.1) | 31.1 (31.0-31.1) | - | [ниже](#inkling-2-mini-против-llamacpp-в-режиме-сервера-промпты-от-05k-до-32k) |
+| Kolibri 1.1 Q4_K_M (43.4 GB), промпт 561 токен | 33.4 tok/s (32.0-35.8) | 27.0 (9.7-34.8) | - | [ниже](#kolibri-11-q4_k_m-434-gb) |
+| GigaChat 4 37B-A4B Q4_K_M (23 GB), промпт 0.7k | 32.3 tok/s (24.0-40.2) | 37.2 (29.9-39.8) | - | [ниже](#gigachat-4-37b-a4b-q4_k_m) |
+| Ternary Bonsai 2 9B Q2_0 (2.6 GB), промпт 512 токенов | 77.3 tok/s (PTQ1_0 46.1) | 98.0 (без PTQ1_0) | - | [ниже](#ternary-bonsai-2-ptq1_0-и-q2_0) |
+| Recursive Flint 39.8B UD-Q5_K_XL, промпт 4102 токена | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) | - | [ниже](#recursive-flint-398b-ud-q5_k_xl) |
 
 ## Qwen3.6-35B-A3B UD-Q5_K_M
 
-- File: `Qwen3.6-35B-A3B-UD-Q5_K_M.gguf`, 25.2 GiB. It does not fit in VRAM: a third of the experts are on the GPU.
-- RustingStrata: commit 5a27ed1 (1.2.5).
-- llama.cpp: build 12191, with the best decode flags of a 9-config sweep over `-ncmoe`, `--moe-cache-mib` and
+- Файл: `Qwen3.6-35B-A3B-UD-Q5_K_M.gguf`, 25.2 GiB. Не помещается в VRAM: треть экспертов находится на GPU.
+- RustingStrata: коммит 5a27ed1 (1.2.5).
+- llama.cpp: сборка 12191 с лучшими флагами декодирования по итогам перебора 9 конфигураций `-ncmoe`, `--moe-cache-mib` и
   `--moe-cache-cpu-share`.
 
 ```bash
@@ -48,28 +48,28 @@ llama-server -cmoe --moe-cache-mib 7500 -ngl 99 -fa on -t 6 -ub 2048 -b 2048
 
 | | CUDA | llama.cpp |
 |---|---|---|
-| Decode after 4K prompt | **80.5 tok/s** (75.1-82.0) | 64.4 (58.8-66.0) |
-| Prefill, 4K prompt | **1530 tok/s** (1451-1596) | 1118-1122 with `-ncmoe 27`, its best prefill flags (2 runs, one load); 793 (367-1063) with the decode flags above |
+| Декод после промпта 4K | **80.5 tok/s** (75.1-82.0) | 64.4 (58.8-66.0) |
+| Префилл, промпт 4K | **1530 tok/s** (1451-1596) | 1118-1122 с `-ncmoe 27`, лучшие флаги для префилла (2 прогона, одна загрузка); 793 (367-1063) с флагами декодирования выше |
 
-- Prompt: 4241 tokens, the same file and script for both. Greedy, thinking off, 128 tokens, no drafts.
-- Two loads per engine in alternating order. A warm-up and the first 4K request of each load are thrown away.
-- Decode is the mean of runs 4-8 of each load (10 runs, range in brackets). Prefill is 4 new prompts per load (8 runs).
+- Промпт: 4241 токен, один и тот же файл и скрипт для обоих движков. Жадное декодирование, thinking отключён, 128 токенов, без черновых токенов (drafts).
+- По две загрузки на каждый движок в чередующемся порядке. Прогревочный запрос и первый запрос на 4K каждой загрузки отбрасываются.
+- Декод — среднее по прогонам 4–8 каждой загрузки (10 прогонов, в скобках диапазон). Префилл — по 4 новых промпта на загрузку (8 прогонов).
 
-Caveats:
+Оговорки:
 
-- Both engines climb for the first runs after a load. Over all 16 runs decode is 78.8 (63.6-82.0) against 60.3
+- Оба движка разгоняются в течение первых прогонов после загрузки. По всем 16 прогонам декод составляет 78.8 (63.6-82.0) против 60.3
   (31.3-66.0).
-- The replies were 128 tokens (RustingStrata) and 125 (llama.cpp, ended by itself).
-- About 20 GiB of RAM was free for the 25.2 GiB file, so neither engine had the whole file in the page cache.
-- Perplexity against llama.cpp was not run on this file. For UD-Q3_K_M it is
-  [below](#quality-vs-llamacpp-qwen36-35b-a3b-ud-q3_k_m).
+- Ответы составили 128 токенов (RustingStrata) и 125 (llama.cpp, остановился сам).
+- Для файла объёмом 25.2 GiB было свободно около 20 GiB RAM, поэтому ни один движок не удерживал весь файл в страничном кэше.
+- Перплексия в сравнении с llama.cpp на этом файле не измерялась. Для UD-Q3_K_M она приведена
+  [ниже](#качество-относительно-llamacpp-qwen36-35b-a3b-ud-q3_k_m).
 
 ## Qwen3.6-35B-A3B UD-Q2_K_XL
 
-- File: `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`, 11.7 GiB. It does not fit in VRAM.
-- RustingStrata: mean of 3 rounds of the command below.
-- llama.cpp: build 11876 (2026-10-28), `-ncmoe 12 -ub 2048 -b 2048`, flash attention. `llama-server` timings,
-  4047-token prompt plus 128 tokens, 3 runs. Its 4K prefill is about 1550 with the default ubatch.
+- Файл: `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf`, 11.7 GiB. Не помещается в VRAM.
+- RustingStrata: среднее по 3 раундам приведённой ниже команды.
+- llama.cpp: сборка 11876 (2026-10-28), `-ncmoe 12 -ub 2048 -b 2048`, flash attention. Замеры `llama-server`,
+  промпт 4047 токенов плюс 128 токенов, 3 прогона. Префилл 4K со значением ubatch по умолчанию составляет около 1550.
 
 ```bash
 rustingstrata bench --gpu --mtp 0 --pp 512,4096,32768 --tg 128 --reps 3 --ctx 32896
@@ -77,152 +77,150 @@ rustingstrata bench --gpu --mtp 0 --pp 512,4096,32768 --tg 128 --reps 3 --ctx 32
 
 | | CUDA | Vulkan | llama.cpp |
 |---|---|---|---|
-| Prefill, 4K prompt | 2216 tok/s (2169-2252) | 2154 (2140-2162) | ~2236 (2183-2310) |
-| Decode after 4K prompt | 113.4 tok/s (110.9-114.8) | 113.6 | 66.5 |
-| Decode, short prompt | 118.2 tok/s (117.0-118.8) | 117.3 | 68.4 |
-| Decode with MTP drafts (`--mtp 1`), short / after 4K | up to 160 / 152 tok/s | 158 / 154 | its MTP is slower |
-| 32K: prefill / decode | 1800 / 91.9 tok/s | 1582 / 90.7 | - |
-| Greedy top-1 agreement with llama.cpp (20 prompts x 32 tokens) | 98-99% | 98-99% | 98.3% (its batch vs token-by-token modes) |
+| Префилл, промпт 4K | 2216 tok/s (2169-2252) | 2154 (2140-2162) | ~2236 (2183-2310) |
+| Декод после промпта 4K | 113.4 tok/s (110.9-114.8) | 113.6 | 66.5 |
+| Декод, короткий промпт | 118.2 tok/s (117.0-118.8) | 117.3 | 68.4 |
+| Декод с черновыми токенами MTP (`--mtp 1`), короткий / после 4K | до 160 / 152 tok/s | 158 / 154 | его MTP работает медленнее |
+| 32K: префилл / декод | 1800 / 91.9 tok/s | 1582 / 90.7 | - |
+| Совпадение top-1 при greedy с llama.cpp (20 промптов x 32 токена) | 98-99% | 98-99% | 98.3% (его потоковый и батчевый режимы) |
 
-- MTP gains depend on the text. MTP on and off give identical greedy tokens.
-- Agreement counts a token when it matches llama.cpp run token by token or with the context as one batch.
-- The misses are near-ties. Expert placement adapts between runs, so greedy output can change there from run to run.
+- Выигрыш от MTP зависит от текста. С включённым и выключенным MTP получаются идентичные greedy-токены.
+- Совпадение засчитывается, когда токен совпадает с llama.cpp при запуске токен-за-токеном или при обработке контекста одним батчем.
+- Промахи приходятся на почти равные по вероятности варианты (near-ties). Размещение экспертов адаптируется между прогонами, поэтому там greedy-вывод может меняться от запуска к запуску.
 
-With less VRAM, simulated on the 3060 with `--vram-margin` (not measured on real 8 GB or 6 GB cards): ~8 GB
-keeps 116 / 110 tok/s decode (short / after 4K) and 2128 tok/s 4K prefill, ~6 GB 105 / 97 and 2056.
+При меньшем объёме VRAM (смоделировано на 3060 с помощью `--vram-margin`, на реальных картах 8 GB или 6 GB не измерялось): ~8 GB
+сохраняет 116 / 110 tok/s на декоде (короткий / после 4K) и 2128 tok/s на префилле 4K, ~6 GB — 105 / 97 и 2056.
 
-## Qwen3.6-35B-A3B UD-Q3_K_M vs PolyStrata
+## Qwen3.6-35B-A3B UD-Q3_K_M против PolyStrata
 
-- File: `Qwen3.6-35B-A3B-UD-Q3_K_M.gguf` (Unsloth, MTP layer included), 15.9 GiB. It does not fit in VRAM.
-- Prompt: about 3200 words of repo docs. 6474 tokens in RustingStrata and llama.cpp, 6476 in PolyStrata.
-- Request: chat template with thinking off, greedy, 128 generated tokens. One script sends it to each engine's
-  OpenAI-compatible server.
-- Prefill is the first request (cold). Decode is the mean of runs 2-4 on the warm server.
+- Файл: `Qwen3.6-35B-A3B-UD-Q3_K_M.gguf` (Unsloth, со слоем MTP), 15.9 GiB. Не помещается в VRAM.
+- Промпт: около 3200 слов из документации репозитория. 6474 токена в RustingStrata и llama.cpp, 6476 в PolyStrata.
+- Запрос: шаблон чата с выключенным thinking, greedy, 128 сгенерированных токенов. Один и тот же скрипт отправляет его на OpenAI-совместимый
+  сервер каждого движка.
+- Префилл замеряется на первом запросе (холодный). Декод — среднее по прогонам 2–4 на прогретом сервере.
 
 ```bash
-# RustingStrata. The MTP row uses --mtp 1.
+# RustingStrata. В строке с MTP используется --mtp 1.
 rustingstrata serve --gpu --ctx 8192 --mtp 0
-# PolyStrata with its Q3_K_M config (--tail-skip 6, expert profile)
+# PolyStrata со своей конфигурацией Q3_K_M (--tail-skip 6, профиль экспертов)
 serve/server.py --engine strata
-# llama.cpp b12191. The MTP row adds --spec-type draft-mtp.
+# llama.cpp b12191. В строке с MTP добавляется --spec-type draft-mtp.
 llama-server -ngl 99 -fa on -ub 2048 -b 2048 -c 8192
 ```
 
 | | RustingStrata | PolyStrata | llama.cpp |
 |---|---|---|---|
-| Prefill | 2088 tok/s | 1780 tok/s | 1408-1742 tok/s (depends on `-ncmoe`) |
-| Decode, no MTP | 83.0 tok/s | 79.2 tok/s (`--no-draft --lookup 0 --window 1`) | 67.5 tok/s (`-ncmoe 36 --moe-cache-mib 5000`); 50.4 with `-ncmoe 22`, no cache |
-| Decode with MTP | 108.0 tok/s (90% of drafts accepted) | 113.3 tok/s (defaults; acceptance not read) | 101.1 tok/s (87.5% accepted) |
+| Префилл | 2088 tok/s | 1780 tok/s | 1408-1742 tok/s (зависит от `-ncmoe`) |
+| Декод, без MTP | 83.0 tok/s | 79.2 tok/s (`--no-draft --lookup 0 --window 1`) | 67.5 tok/s (`-ncmoe 36 --moe-cache-mib 5000`); 50.4 с `-ncmoe 22`, без кэша |
+| Декод с MTP | 108.0 tok/s (принято 90% черновых токенов) | 113.3 tok/s (по умолчанию; доля принятия не считывалась) | 101.1 tok/s (принято 87.5%) |
 
-- PolyStrata without MTP needs `--no-draft --lookup 0 --window 1`: `--no-draft` alone leaves its n-gram guesses on.
-- llama.cpp sweep (decode tok/s, warm): `-ncmoe 22` no cache 50.4; 22 + 1500 MiB 61.9; 26 + 2500 MiB + share 0.5
-  65.4; 30 + 3000 + 0.5 63.4; 36 + 5000 + share 0 67.5. `-ncmoe 22` with a cache and MTP did not start.
+- Для отключения MTP в PolyStrata требуются флаги `--no-draft --lookup 0 --window 1`: один только `--no-draft` оставляет включённым подбор по n-граммам.
+- Перебор параметров llama.cpp (декод tok/s, на прогретом сервере): `-ncmoe 22` без кэша 50.4; 22 + 1500 MiB 61.9; 26 + 2500 MiB + share 0.5
+  65.4; 30 + 3000 + 0.5 63.4; 36 + 5000 + share 0 67.5. Вариант `-ncmoe 22` с кэшем и MTP не запустился.
 
-Caveats:
+Оговорки:
 
-- After the first request each engine serves the prompt from its prompt cache. Only the first request is a prefill
-  number.
-- PolyStrata's token count is 2 higher (different tokenizer files).
-- With MTP, PolyStrata is ahead of RustingStrata here (113.3 against 108.0). It was not checked why.
-- PolyStrata's engine for this model is built on llama.cpp's CUDA kernels. What else differs was not checked.
+- После первого запроса каждый движок обслуживает промпт из своего кэша промптов. Замером префилла является только первый запрос.
+- В PolyStrata число токенов на 2 больше (другие файлы токенизатора).
+- С MTP PolyStrata здесь опережает RustingStrata (113.3 против 108.0). Причина не выяснялась.
+- Движок PolyStrata для этой модели построен на CUDA-ядрах llama.cpp. Что ещё отличается, не проверялось.
 
 ## Qwen4-35B-A3B UD-Q5_K_M
 
-- File: `Qwen4-35B-A3B-UD-Q5_K_M-0000{1,2}-of-00002.gguf`, architecture `qwen4exp`, 39.5 GB in two files. It does not
-  fit in VRAM.
-- Machine: the reference machine, measured 2026-12-04 (RTX 3060 12 GB, Ryzen 5 7600X at 6 threads capped at 4.5 GHz,
+- Файл: `Qwen4-35B-A3B-UD-Q5_K_M-0000{1,2}-of-00002.gguf`, архитектура `qwen4exp`, 39.5 GB в двух файлах. Не
+  помещается в VRAM.
+- Машина: эталонная машина, замеры от 2026-12-04 (RTX 3060 12 GB, Ryzen 5 7600X на 6 потоках с ограничением 4.5 GHz,
   30 GB RAM, NVMe).
-- RustingStrata: this release.
-- llama.cpp: 1579b02 (b12977), CUDA build. `--n-cpu-moe` and `-ub` were swept per row and the best taken: pp512
-  `-ncmoe 28 -ub 2048 -b 2048`, pp8k and pp32k `-ncmoe 30 -ub 2048`, decode `-ncmoe 26` at 512 and `-ncmoe 28` at 8k
-  and 32k.
+- RustingStrata: данный релиз.
+- llama.cpp: 1579b02 (b12977), сборка CUDA. Для каждой строки выполнен перебор `--n-cpu-moe` и `-ub` и выбран лучший результат: pp512
+  `-ncmoe 28 -ub 2048 -b 2048`, pp8k и pp32k `-ncmoe 30 -ub 2048`, декод `-ncmoe 26` при 512 и `-ncmoe 28` при 8k
+  и 32k.
 
 ```bash
 rustingstrata bench --model <file> --gpu --pp 512,8192,32768 --tg 128 --reps 2 --ctx 33024
 llama-bench -fa 1 -t 6 -r 2
 ```
 
-No drafts on either side in this table. tok/s:
+В этой таблице оба движка без черновых токенов. tok/s:
 
-| Context | Prefill, RustingStrata | Prefill, llama.cpp | Decode, RustingStrata | Decode, llama.cpp |
+| Контекст | Префилл, RustingStrata | Префилл, llama.cpp | Декод, RustingStrata | Декод, llama.cpp |
 |---|---|---|---|---|
 | 512 | 554-581 | 463 (±12.6) | 69.0 | 43.6 |
 | 8192 | 1533 | 1082 | 67.5 | 43.9 |
 | 32768 | 1287 | 1196 | 64.6 | 42.3 |
 
-Vulkan, same card and command: prefill 444 / 1022 / 920 and decode 61.4 / 56.8 / 55.0 tok/s at 512 / 8192 / 32768.
-llama.cpp's Vulkan build is not measured yet.
+Vulkan на той же видеокарте и с той же командой: префилл 444 / 1022 / 920 и декод 61.4 / 56.8 / 55.0 tok/s при 512 / 8192 / 32768.
+Сборка Vulkan для llama.cpp ещё не замерялась.
 
-As servers, one streamed request:
+В режиме серверов, один потоковый запрос:
 
 ```bash
 rustingstrata serve --gpu --ctx 16384
 llama-server -ngl 99 --n-cpu-moe 28 -fa on -t 6 -c 16384
 ```
 
-Time to first token: 1190 vs 1367 ms for a 489-token prompt, 4956 vs 8629 ms for a 6648-token prompt.
+Время до первого токена (TTFT): 1190 против 1367 ms для промпта из 489 токенов, 4956 против 8629 ms для промпта из 6648 токенов.
 
-Several clients at once (RustingStrata `--parallel 4`, llama.cpp `-np 4 -ub 512`, same 400-word prompts, 128 reply
-tokens):
+Несколько клиентов одновременно (RustingStrata `--parallel 4`, llama.cpp `-np 4 -ub 512`, одинаковые промпты по 400 слов, 128 токенов ответа):
 
-| Clients | TTFT, RustingStrata | TTFT, llama.cpp | Total decode, RustingStrata | Total decode, llama.cpp |
+| Клиенты | TTFT, RustingStrata | TTFT, llama.cpp | Суммарный декод, RustingStrata | Суммарный декод, llama.cpp |
 |---|---|---|---|---|
 | 2 | 1.85 s | 2.57 s | 65.6 | 42.0 |
 | 3 | 2.70 s | 3.21 s | 70.2 | 53.1 |
 | 4 | 3.04 s | 3.70 s | 79.3 | 48.0 |
 
-With MTP drafts, one client, warm server (3 warm-up requests, then the median of 4), 400-word prompt, 256 reply
-tokens, decode tok/s:
+С черновыми токенами MTP, один клиент, прогретый сервер (3 прогревочных запроса, затем медиана по 4), промпт 400 слов, 256 токенов
+ответа, декод в tok/s:
 
 - RustingStrata `serve --gpu --mtp 0/1/2`: 57.2 / 61.1 / 37.1.
-- llama.cpp `llama-server -ngl 99 --n-cpu-moe 28 -fa on -t 6 -ub 512 -np 1 -c 16384`: no draft 28.9. With
-  `--spec-type draft-mtp --spec-draft-n-max 1/2/3`: 44.7 / 39.9 / 30.0 (acceptance about 0.28 at 3).
-- Best against best: 61.1 vs 44.7. Time to first token 1212 vs 1311 ms.
-- RustingStrata gains only 7% from one draft, and two drafts are slower than none.
+- llama.cpp `llama-server -ngl 99 --n-cpu-moe 28 -fa on -t 6 -ub 512 -np 1 -c 16384`: без черновых токенов 28.9. С
+  `--spec-type draft-mtp --spec-draft-n-max 1/2/3`: 44.7 / 39.9 / 30.0 (принятие около 0.28 при 3).
+- Лучший против лучшего: 61.1 против 44.7. Время до первого токена 1212 против 1311 ms.
+- RustingStrata получает лишь 7% прироста от одного чернового токена, а два черновых токена работают медленнее, чем без них.
 
-Memory, cold start (`smaps_rollup` plus `fincore` of the GGUF): RustingStrata touches 17.6-18.9 GB of the file and
-holds 0.5 GB of anonymous memory, llama.cpp 24.6-25.1 GB and 0.9 GB. VRAM 11.5 vs 10.4 GB (11.3 with MTP).
+Память, холодный старт (`smaps_rollup` плюс `fincore` файла GGUF): RustingStrata затрагивает 17.6–18.9 GB файла и
+удерживает 0.5 GB анонимной памяти, llama.cpp — 24.6–25.1 GB и 0.9 GB. VRAM: 11.5 против 10.4 GB (11.3 с MTP).
 
-Caveats:
+Оговорки:
 
-- One session, two runs a row. The engines ran in turn, not interleaved.
-- llama.cpp's pp512 moves a lot with `-ub`, `-b` and the page cache (an earlier sweep gave 224 ±34, `-ub 512` 148.7).
-  The number above is its best.
-- llama-server without drafts is slower here than `llama-bench` (28.9 vs 43.6).
+- Одна сессия, по два прогона на строку. Движки запускались по очереди, не вперемешку.
+- Показатель pp512 у llama.cpp сильно меняется в зависимости от `-ub`, `-b` и страничного кэша (более ранний перебор давал 224 ±34, `-ub 512` — 148.7).
+  Выше приведён лучший результат.
+- `llama-server` без черновых токенов здесь медленнее, чем `llama-bench` (28.9 против 43.6).
 
-[Community benchmark of Qwen4-35B-A3B UD-Q4_K_M on an RTX 4070 Ti 12 GB at 64K to 512K context](qwen4-long-context-results.md).
+[Бенчмарк сообщества для Qwen4-35B-A3B UD-Q4_K_M на RTX 4070 Ti 12 GB при контексте от 64K до 512K](qwen4-long-context-results.md).
 
 ## Qwen3.8-Flash-Next GSQ-RCO IQ2_XS
 
-- File: two-shard GGUF. Shard 1 is 39,225,954,592 B (SHA-256
-  `92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7`). Shard 2 is 28,800,138,432 B (SHA-256
+- Файл: GGUF из двух шардов. Шард 1 — 39,225,954,592 B (SHA-256
+  `92cee27ae5bbadcd732416a0f7a7f0acc092399dbbe8f5a5efa707c2ec0a49d7`). Шард 2 — 28,800,138,432 B (SHA-256
   `316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113`).
-- Machine: the reference machine with 30 GiB of RAM, measured 2026-11-10. Experts stream from the NVMe.
-- Prompt: a fixed WikiText-2 raw test passage plus one instruction. 1,262 tokens raw, 1,273 after the chat template.
-- Request: greedy, 128 generated tokens, the same OpenAI-compatible request for both engines.
-- Runs: one warm request, then three measured per session. Two sessions per engine in alternating order.
-- Decode is the mean of the six measured runs. Cold prefill is the first request of each session.
-- llama.cpp b12191 (commit `e95426f16`): `-c 4096 -ngl 99 -fa on -b 512 -ub 512 --cpu-moe --moe-cache-mib 4000`, its
-  best decode in a small sweep (`-ncmoe` 32-48, MoE cache 1500-4000 MiB).
+- Машина: эталонная машина с 30 GiB RAM, замеры от 2026-11-10. Эксперты подгружаются с NVMe.
+- Промпт: фиксированный фрагмент из тестового набора WikiText-2 raw плюс одна инструкция. 1,262 токена в исходном виде, 1,273 после шаблона чата.
+- Запрос: greedy, 128 сгенерированных токенов, одинаковый OpenAI-совместимый запрос для обоих движков.
+- Прогоны: один прогревочный запрос, затем три замеряемых за сессию. По две сессии на движок в чередующемся порядке.
+- Декод — среднее по шести замеряемым прогонам. Холодный префилл — первый запрос каждой сессии.
+- llama.cpp b12191 (коммит `e95426f16`): `-c 4096 -ngl 99 -fa on -b 512 -ub 512 --cpu-moe --moe-cache-mib 4000`, лучший
+  декод по итогам небольшого перебора (`-ncmoe` 32–48, кэш MoE 1500–4000 MiB).
 
 ```bash
 rustingstrata serve --gpu --ctx 4096 --mtp 0
 ```
 
-| Engine | Decode, no speculative | Cold prefill | Speculative/MTP |
+| Движок | Декод, без спекулятивного | Холодный префилл | Спекулятивное / MTP |
 |---|---:|---:|---|
-| RustingStrata 1.2.1 | 33.0 tok/s (29.3-35.8) | 109.3 tok/s (99.9-118.8) | not available |
-| llama.cpp b12191 | 25.6 tok/s (23.2-26.9) | 30.9 tok/s (29.2-32.6) | not available |
+| RustingStrata 1.2.1 | 33.0 tok/s (29.3-35.8) | 109.3 tok/s (99.9-118.8) | недоступно |
+| llama.cpp b12191 | 25.6 tok/s (23.2-26.9) | 30.9 tok/s (29.2-32.6) | недоступно |
 
-Neither engine can draft on this file:
+Ни один из движков не может использовать черновые токены на этом файле:
 
-- RustingStrata prints `--mtp 1: not supported for this model (hyper-connections): decoding without drafts`.
-- llama.cpp b12191 starts with `--spec-type draft-mtp` but fails with
+- RustingStrata выводит `--mtp 1: not supported for this model (hyper-connections): decoding without drafts`.
+- llama.cpp b12191 запускается с `--spec-type draft-mtp`, но завершается ошибкой
   `context type MTP requested but model doesn't contain MTP layers`.
 
-### Quality vs llama.cpp (Qwen3.8-Flash-Next IQ2_XS)
+### Качество относительно llama.cpp (Qwen3.8-Flash-Next IQ2_XS)
 
-Same GGUF, 36 WikiText-2 raw test chunks of 512 tokens (9,180 scored), MTP disabled. RustingStrata wrote the KLD base:
+Тот же GGUF, 36 чанков из тестового набора WikiText-2 raw по 512 токенов (9,180 оценено), MTP выключен. RustingStrata записала базу KLD:
 
 ```bash
 rustingstrata perplexity --model M1 --file CORPUS --ctx-len 512 --chunks 36 --gpu --mtp 0 --kld-base rusting.bin
@@ -230,93 +228,92 @@ llama-perplexity -m M1 -f CORPUS -c 512 --chunks 36 --kl-divergence --kl-diverge
   --cpu-moe --moe-cache-mib 4000 -ngl 99 -fa on -b 512 -ub 512
 ```
 
-| Metric | Result |
+| Метрика | Результат |
 |---|---:|
 | PPL RustingStrata / llama.cpp | 2.9212 / 2.9156 |
-| PPL ratio (llama.cpp / RustingStrata, per chunk) | 0.9987 +- 0.0019 |
-| Mean KLD (median) | 0.0098 (0.0016) |
-| Same top token | 96.78 +- 0.18% |
+| Отношение PPL (llama.cpp / RustingStrata, по чанкам) | 0.9987 +- 0.0019 |
+| Среднее KLD (медиана) | 0.0098 (0.0016) |
+| Совпадение top-токена | 96.78 +- 0.18% |
 | RMS Δp | 3.60 +- 0.09% |
-| Correlation of log-PPL | 99.58% |
+| Корреляция log-PPL | 99.58% |
 
-## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS vs Strata
+## Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS против Strata
 
-- Machine: not the reference machine. RTX 2080 SUPER 8 GB, Ryzen 9 7945HX (16 cores), 61 GB RAM, model on btrfs with
-  compression.
-- File: two-shard GGUF from ISTA-DASLab (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`, 44.9 + 28.8 GB).
-- Strata 0.2.24 (engine 0.1.72, source commit `03bb4f4`), built from source for sm_75 by its own
-  `setup.sh --build --gguf-dir`. Run with `--mtp off --low-ram off --context 8192`.
-- Strata's drafting was off (`--spec 2 --suffix-draft 0 --lookup-max-t 0`). Its log shows 0 of 0 drafts accepted.
-- RustingStrata: `serve --gpu --ctx 8192 --mtp 0`, at the commit and with the settings named in each row.
-- Prompt: 1,801 tokens (README text plus one instruction). A unique prefix makes every request a cold prefill.
-- Request: one script for both servers. Chat template with thinking off, greedy, 128 generated tokens, streaming.
-- Runs: one warm-up request, then 6 to 8 measured requests per server start. Decode and prefill are the last 3.
+- Машина: не эталонная машина. RTX 2080 SUPER 8 GB, Ryzen 9 7945HX (16 ядер), 61 GB RAM, модель на btrfs со
+  сжатием.
+- Файл: GGUF из двух шардов от ISTA-DASLab (`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`, 44.9 + 28.8 GB).
+- Strata 0.2.24 (движок 0.1.72, коммит исходников `03bb4f4`), собранный из исходников под sm_75 собственным скриптом
+  `setup.sh --build --gguf-dir`. Запущен с `--mtp off --low-ram off --context 8192`.
+- Генерация черновых токенов в Strata была выключена (`--spec 2 --suffix-draft 0 --lookup-max-t 0`). В логе указано 0 из 0 принятых черновых токенов.
+- RustingStrata: `serve --gpu --ctx 8192 --mtp 0`, на коммите и с настройками, указанными в каждой строке.
+- Промпт: 1,801 токен (текст README плюс одна инструкция). Уникальный префикс делает каждый запрос холодным префиллом.
+- Запрос: единый скрипт для обоих серверов. Шаблон чата с выключенным thinking, greedy, 128 сгенерированных токенов, потоковый режим.
+- Прогоны: один прогревочный запрос, затем от 6 до 8 замеряемых запросов на каждый запуск сервера. Декод и префилл — по последним 3.
 
-| Configuration | Resident experts | Decode | Prefill |
+| Конфигурация | Резидентные эксперты | Декод | Префилл |
 |---|---:|---:|---:|
-| RustingStrata `d235116` (baseline) | — | ~35.5 tok/s | ~440 tok/s |
-| RustingStrata `4dd70c8`, default settings | — | ~38.5 tok/s | ~450 tok/s |
+| RustingStrata `d235116` (базовый) | — | ~35.5 tok/s | ~440 tok/s |
+| RustingStrata `4dd70c8`, настройки по умолчанию | — | ~38.5 tok/s | ~450 tok/s |
 | RustingStrata `4dd70c8`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 1,073 | 42.56 tok/s (42.5-42.6) | 469.5 tok/s (466-472) |
-| RustingStrata `155f6bc`, same + `STRATA_STAGE_GROUPS=6` | — | 41.5-41.7 tok/s | 470-473 tok/s (server's own count ~495) |
-| RustingStrata `f79d72c`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 929 | 41.53 tok/s (41.3-41.7) | **646.4 tok/s** (642.6-651.1; server's own count 649-658) |
-| RustingStrata `f79d72c`, same + `--vram-margin 272` | 1,219 | **43.07 tok/s** (43.0-43.1) | **645.7 tok/s** (642.5-647.3) |
-| Strata 0.2.24 | ~40% hit rate | 43.1-43.3 tok/s | 536-549 tok/s |
+| RustingStrata `155f6bc`, то же + `STRATA_STAGE_GROUPS=6` | — | 41.5-41.7 tok/s | 470-473 tok/s (собственный счётчик сервера ~495) |
+| RustingStrata `f79d72c`, `STRATA_ARENA=1 STRATA_PIN=1 STRATA_PREFILL_CPU=1` | 929 | 41.53 tok/s (41.3-41.7) | **646.4 tok/s** (642.6-651.1; собственный счётчик сервера 649-658) |
+| RustingStrata `f79d72c`, то же + `--vram-margin 272` | 1,219 | **43.07 tok/s** (43.0-43.1) | **645.7 tok/s** (642.5-647.3) |
+| Strata 0.2.24 | ~40% попаданий | 43.1-43.3 tok/s | 536-549 tok/s |
 
-The rows name the settings of the measured commits. On the current build the tuned configuration is:
+В строках приведены настройки замеренных коммитов. На текущей сборке настроенная конфигурация выглядит так:
 
 ```bash
 rustingstrata serve --model MODEL.gguf --gpu --ctx 8192 --mtp 0 --arena --pin --prefill-cpu
 ```
 
-`--arena`, `--pin`, `--prefill-cpu`, `--cpu-frac`, `--no-fused` and `--host-share` are described in
-[USAGE.md](USAGE.md#flags). `--arena` uses ~45 GB RAM, adds ~7-11 s load time and evicts the file from the page cache.
-`--host-share` measured slower on this machine.
+Флаги `--arena`, `--pin`, `--prefill-cpu`, `--cpu-frac`, `--no-fused` и `--host-share` описаны в
+[USAGE.md](USAGE.md#флаги). `--arena` использует ~45 GB RAM, добавляет ~7–11 с ко времени загрузки и вытесняет файл из страничного кэша.
+`--host-share` на этой машине оказался медленнее.
 
-CLI `bench` on the same machine and model, warm page cache, same starting expert profile per pair. These rows are not
-directly comparable to the server rows above.
+CLI `bench` на той же машине и модели, тёплый страничный кэш, одинаковый исходный профиль экспертов в каждой паре. Эти строки не
+сопоставимы напрямую с серверными строками выше.
 
 ```bash
 rustingstrata bench --gpu --backend cuda --ctx 8192 --mtp 0 --chunk 2048 --pp 1801 --tg 128 --prompt-file README.md
 ```
 
-| Comparison | Resident experts | Decode | Prefill |
+| Сравнение | Резидентные эксперты | Декод | Префилл |
 |---|---:|---:|---:|
-| Default (no `STRATA_*`, 5 reps): `origin/main` (`0da5d11`) | 1,008 | 32.5 tok/s | 476.5 tok/s |
-| Default (no `STRATA_*`, 5 reps): `81b4654` | 1,027 | 37.6 tok/s (+16%) | 485.5 tok/s (+2%) |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `origin/main`, 8 threads | 1,027 | 31.4 tok/s | 473.7 tok/s |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 8 threads | 1,027 | 34.6 tok/s (+10%) | 485.5 tok/s |
-| Non-AVX-512 fallback (`STRATA_NO_Z=1`, 4 reps, 40.0% hit): `81b4654`, 16 threads | 1,027 | 38.4 tok/s | 485.1 tok/s |
-| Matched residency A/B (tuned flags, 4 reps): pre-`f79d72c` baseline | 960 | 35.5 tok/s | 580.7 tok/s |
-| Matched residency A/B (tuned flags, 4 reps): `f79d72c` | 960 | 39.7 tok/s (+12%) | 640.8 tok/s (+10%) |
+| По умолчанию (без `STRATA_*`, 5 повторов): `origin/main` (`0da5d11`) | 1,008 | 32.5 tok/s | 476.5 tok/s |
+| По умолчанию (без `STRATA_*`, 5 повторов): `81b4654` | 1,027 | 37.6 tok/s (+16%) | 485.5 tok/s (+2%) |
+| Запасной путь без AVX-512 (`STRATA_NO_Z=1`, 4 повтора, 40.0% попаданий): `origin/main`, 8 потоков | 1,027 | 31.4 tok/s | 473.7 tok/s |
+| Запасной путь без AVX-512 (`STRATA_NO_Z=1`, 4 повтора, 40.0% попаданий): `81b4654`, 8 потоков | 1,027 | 34.6 tok/s (+10%) | 485.5 tok/s |
+| Запасной путь без AVX-512 (`STRATA_NO_Z=1`, 4 повтора, 40.0% попаданий): `81b4654`, 16 потоков | 1,027 | 38.4 tok/s | 485.1 tok/s |
+| A/B с одинаковой резидентностью (с флагами настройки, 4 повтора): базовый до `f79d72c` | 960 | 35.5 tok/s | 580.7 tok/s |
+| A/B с одинаковой резидентностью (с флагами настройки, 4 повтора): `f79d72c` | 960 | 39.7 tok/s (+12%) | 640.8 tok/s (+10%) |
 
-Both engines run about 6 of the 10 routed experts of a layer on the CPU. Prefill is bound by staging the experts that
-miss VRAM over PCIe.
+Оба движка выполняют около 6 из 10 маршрутизируемых экспертов слоя на CPU. Префилл упирается в пересылку по PCIe экспертов, не попавших в VRAM.
 
-Caveats:
+Оговорки:
 
-- The `f79d72c` server rows were measured later the same day while `/usr/bin/sunshine` held ~122 MiB VRAM. Nothing
-  else was on the GPU for the earlier rows.
-- Resident expert counts differ across the server rows, so their decode does not isolate code changes at one cache
-  size. The 960-expert CLI A/B isolates `f79d72c`.
-- The opt-in rows need ~45 GB of RAM for the arena and pin threads. They were measured on this machine only.
-- Strata keeps its own expert arena in RAM. RustingStrata's default reads the mapped file.
-- Before each non-arena RustingStrata run the page cache held all of shard 1. An arena run drops it.
-- Prompt token counts differ by 2 (1,803 for Strata, 1,801 for RustingStrata; different tokenizer files).
-- Prefill gains depend on the workload. A shorter 1,217-token prompt with a fixed 10% CPU share prefilled slower on
-  `f79d72c` (251 vs 366 tok/s in one run each).
-- llama.cpp was not run on this machine.
+- Серверные строки `f79d72c` были замерены позже в тот же день, когда `/usr/bin/sunshine` занимал ~122 MiB VRAM. Для более ранних
+  строк на GPU больше ничего не работало.
+- Число резидентных экспертов в серверных строках различается, поэтому их декод не изолирует изменения кода при одном размере
+  кэша. CLI A/B-тест с 960 экспертами изолирует именно `f79d72c`.
+- Конфигурации с дополнительными флагами требуют ~45 GB RAM для арены и закрепления потоков (pin). Они измерялись только на этой машине.
+- Strata хранит собственную арену экспертов в RAM. По умолчанию RustingStrata читает отображённый в память (mmap) файл.
+- Перед каждым прогоном RustingStrata без арены в страничном кэше находился весь шард 1. Прогон с ареной сбрасывает его.
+- Число токенов в промпте отличается на 2 (1,803 у Strata, 1,801 у RustingStrata; разные файлы токенизатора).
+- Прирост на префилле зависит от нагрузки. Более короткий промпт длиной 1,217 токенов с фиксированной долей CPU 10% на
+  `f79d72c` выполнял префилл медленнее (251 против 366 tok/s в одном прогоне для каждого).
+- llama.cpp на этой машине не запускался.
 
 ## GLM-5.3-Flash UD-Q2_K_XL (119 GB)
 
-- File: four shards, 119 GB. The machine had 30 GB RAM, so experts stream from SSD through the page cache.
-- Machine: the reference machine, measured 2026-11-13.
+- Файл: четыре шарда, 119 GB. На машине было 30 GB RAM, поэтому эксперты подгружались с SSD через страничный кэш.
+- Машина: эталонная машина, замеры от 2026-11-13.
 - llama.cpp b12119: `-ngl 99 --cpu-moe -c 2048`.
-- Request: `/v1/chat/completions` with streaming, 64 greedy tokens. Order: llama.cpp, RustingStrata, RustingStrata,
+- Запрос: `/v1/chat/completions` в потоковом режиме, 64 greedy-токена. Порядок: llama.cpp, RustingStrata, RustingStrata,
   llama.cpp.
-- Short prompt: "Explain in two sentences why the sky is blue." (23 tokens after the chat template). Long prompt:
-  `tools/prompts/bench-natural.txt` (429 tokens).
-- Each prompt was sent twice per session. Decode is the mean of all runs. Prefill is the first request of each
-  session, because llama.cpp's repeat hits its prompt cache.
+- Короткий промпт: "Explain in two sentences why the sky is blue." (23 токена после шаблона чата). Длинный промпт:
+  `tools/prompts/bench-natural.txt` (429 токенов).
+- Каждый промпт отправлялся дважды за сессию. Декод — среднее по всем прогонам. Префилл — первый запрос каждой
+  сессии, поскольку повторный запрос у llama.cpp попадает в кэш промптов.
 
 ```bash
 STRATA_GLM_CTX=2048 rustingstrata serve --gpu
@@ -324,65 +321,65 @@ STRATA_GLM_CTX=2048 rustingstrata serve --gpu
 
 | | RustingStrata | llama.cpp |
 |---|---|---|
-| Decode, short prompt | 1.57 tok/s (1.48-1.70) | 0.57 (0.53-0.61) |
-| Decode, 429-token prompt | 1.35 tok/s (1.23-1.46) | 0.62 (0.56-0.67) |
-| First token, short prompt, cold / warm cache | 55 s / 17-19 s | 35-38 s / 6-8 s |
-| First token, 429-token prompt, cold | 84-93 s | 73-76 s |
-| Load until ready | 5 s | 66-73 s |
+| Декод, короткий промпт | 1.57 tok/s (1.48-1.70) | 0.57 (0.53-0.61) |
+| Декод, промпт 429 токенов | 1.35 tok/s (1.23-1.46) | 0.62 (0.56-0.67) |
+| Первый токен, короткий промпт, холодный / тёплый кэш | 55 s / 17-19 s | 35-38 s / 6-8 s |
+| Первый токен, промпт 429 токенов, холодный | 84-93 s | 73-76 s |
+| Загрузка до готовности | 5 s | 66-73 s |
 
-Quality vs llama.cpp, same GGUF and prompts, teacher-forced. llama.cpp b12119's own greedy tokens (32 per prompt on
-the three `tools/glm_ref/p{1,2,3}` prompts) go through RustingStrata's GPU forward. The top-5 distributions are
-compared at every step with the `completion_probabilities` in `tools/glm_ref/p{1,2,3}_llama.json`.
+Качество относительно llama.cpp, тот же GGUF и промпты, в режиме teacher forcing. Собственные greedy-токены llama.cpp b12119 (по 32 на промпт для
+трёх промптов `tools/glm_ref/p{1,2,3}`) пропускаются через прямой проход GPU в RustingStrata. Распределения top-5
+сравниваются на каждом шаге с `completion_probabilities` в `tools/glm_ref/p{1,2,3}_llama.json`.
 
 ```bash
-# STRATA_GLM_PRELOAD=0 was also set, to keep memory pressure down
+# Также была установлена переменная STRATA_GLM_PRELOAD=0, чтобы снизить давление на память
 STRATA_GLM_FORCE=<ids> STRATA_GLM_TOP5=1 rustingstrata generate -n 32
 ```
 
-| Metric | Result |
+| Метрика | Результат |
 |---|---|
-| Same top token | 96 / 96 |
-| Top-5 overlap | 91.9% |
-| Mean \|dlogprob\| over shared top-5 ids | 0.230 |
+| Совпадение top-токена | 96 / 96 |
+| Пересечение top-5 | 91.9% |
+| Среднее \|dlogprob\| по общим id в top-5 | 0.230 |
 
-Caveats:
+Оговорки:
 
-- Everything moves with the page cache, because the model is four times the size of RAM.
-- llama.cpp's repeated-prompt TTFT (8-14 s on the long prompt) is its prompt cache, not prefill.
-- One repeated 429-token RustingStrata request was OOM-killed under memory pressure. It is excluded.
+- Всё сильно зависит от страничного кэша, так как модель в четыре раза больше объёма RAM.
+- TTFT повторного промпта в llama.cpp (8–14 с на длинном промпте) — это кэш промптов, а не префилл.
+- Один повторный запрос RustingStrata на 429 токенов был завершён OOM-киллером из-за нехватки памяти. Он исключён.
 
-Previous paired run (2026-11-10, same machine, file and build): 1.25-1.40 tok/s against 0.47-0.56 on the short prompt,
-1.25-1.33 against 0.53 on a 550-token prompt, first token after 17-19 s against 40-41 s, a 550-token first token after
-206-209 s against 107-229 s, and 188/192 top-1 on 3 prompts x 64 tokens.
+Предыдущий парный прогон (2026-11-10, та же машина, файл и сборка): 1.25–1.40 tok/s против 0.47–0.56 на коротком промпте,
+1.25–1.33 против 0.53 на промпте из 550 токенов, первый токен через 17–19 с против 40–41 с, первый токен на 550 токенах через
+206–209 с против 107–229 с и 188/192 совпадений top-1 на 3 промптах x 64 токена.
 
 ## DeepSeek-V4.1-Flash IQ2_XXS (249 GB)
 
 | | RustingStrata | llama.cpp b12116 (`--cpu-moe`) |
 |---|---|---|
-| Decode | 2-3.6 tok/s | 0.3-1.5 tok/s |
-| Prefill | ~2 tok/s short, ~0.5 tok/s at 1400 tokens | 0.5-0.9 tok/s |
-| Top-1 agreement (teacher-forced) | 189/192 short, 21/23 on 1425 tokens | - |
+| Декод | 2-3.6 tok/s | 0.3-1.5 tok/s |
+| Префилл | ~2 tok/s короткий, ~0.5 tok/s на 1400 токенах | 0.5-0.9 tok/s |
+| Совпадение top-1 (teacher forcing) | 189/192 короткий, 21/23 на 1425 токенах | - |
 
-Not measured side by side: the llama.cpp numbers are its first cold runs, the RustingStrata numbers are later runs.
-The model files were deleted afterwards, so this entry cannot be repeated until they are downloaded again.
+Не измерялось бок о бок: цифры llama.cpp взяты из первых холодных прогонов, цифры RustingStrata — из более поздних прогонов.
+Файлы модели впоследствии были удалены, поэтому этот замер нельзя повторить без повторного скачивания.
 
-On data-center cards (not this machine, RustingStrata only), with the experts in the page cache:
+На серверных видеокартах (другая машина, только RustingStrata) при экспертах в страничном кэше:
 
-- End-to-end decode is 4.5-4.6 tok/s at the default 9 GB VRAM expert budget on an A100 80 GB and an H100 NVL.
-- At 60 GB it is 6.6 (A100) and 8.9 (H100 NVL) tok/s.
-- Both on one 30-token prompt and 33 decode tokens. See
+- Сквозной декод составляет 4.5–4.6 tok/s при бюджете экспертов в VRAM по умолчанию 9 GB на A100 80 GB и H100 NVL.
+- При бюджете 60 GB он составляет 6.6 (A100) и 8.9 (H100 NVL) tok/s.
+- Оба замера на одном промпте из 30 токенов и 33 токенах декодирования. См.
   [datacenter-nvidia-results.md](datacenter-nvidia-results.md#2026-11-10-deepseek-v41-flash-1017-iq2_xxs).
 
 ## Recursive Flint 39.8B UD-Q5_K_XL
 
-- File: `flint-UD-Q5_K_XL.gguf`, 27.9 GiB, 39.79 B parameters, 49 layers (2 dense, 47 MoE), 256 experts, top-6.
-- Machine: the reference machine, measured 2026-11-14.
-- Prompt: `tools/prompts/bench-natural.txt` repeated ten times, 4102 tokens.
-- Request: chat template, temperature 0, `enable_thinking: false`, 200 output tokens. The same OpenAI-compatible
-  streaming request for both engines.
-- Runs: one 4K request thrown away, then three measured.
-- RustingStrata: default placement. The 64.6 warm run used the 1.2.1 build, which has the same placement code as 1.2.2.
-- llama.cpp b12191 (commit `e95426f16`): `-ngl 99 -ncmoe 36 -fa on -t 6 -b 2048 -ub 2048 -c 8192`.
+- Файл: `flint-UD-Q5_K_XL.gguf`, 27.9 GiB, 39.79 B параметров, 49 слоёв (2 плотных, 47 MoE), 256 экспертов, top-6.
+- Машина: эталонная машина, замеры от 2026-11-14.
+- Промпт: `tools/prompts/bench-natural.txt`, повторённый десять раз, 4102 токена.
+- Запрос: шаблон чата, температура 0, `enable_thinking: false`, 200 выходных токенов. Одинаковый OpenAI-совместимый
+  потоковый запрос для обоих движков.
+- Прогоны: один запрос на 4K отбрасывался, затем три замеряемых.
+- RustingStrata: размещение по умолчанию. Тёплый прогон 64.6 использовал сборку 1.2.1, в которой код размещения такой же, как в 1.2.2.
+- llama.cpp b12191 (коммит `e95426f16`): `-ngl 99 -ncmoe 36 -fa on -t 6 -b 2048 -ub 2048 -c 8192`.
 
 ```bash
 rustingstrata serve --model M --gpu --ctx 8192
@@ -390,96 +387,95 @@ rustingstrata serve --model M --gpu --ctx 8192
 
 | | RustingStrata 1.2.2 | llama.cpp b12191 |
 |---|---:|---:|
-| Decode, warm | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) |
-| Decode, first 4K request after load | 24.3 tok/s | 47.5 |
-| Prefill, new 4K prompt, page cache warm | 1.14-1.30k tok/s | 0.85-1.02k |
-| Expert hit rate | 54.7% | - |
-| Worker busy | 12.98 ms/token | - |
-| Resident experts | 3244 / 12032 (7157 MB VRAM) | - |
-| Expert traffic | 622.1 MB/token | - |
+| Декод, тёплый | 64.6 tok/s (63.8-65.6) | 48.6 (47.5-49.3) |
+| Декод, первый запрос 4K после загрузки | 24.3 tok/s | 47.5 |
+| Префилл, новый промпт 4K, тёплый страничный кэш | 1.14-1.30k tok/s | 0.85-1.02k |
+| Попадания по экспертам | 54.7% | - |
+| Занятость воркера | 12.98 ms/token | - |
+| Резидентные эксперты | 3244 / 12032 (7157 MB VRAM) | - |
+| Трафик экспертов | 622.1 MB/token | - |
 
-Caveats:
+Оговорки:
 
-- RustingStrata ran before llama.cpp, so llama.cpp had the warmer page cache.
-- The first 4K request depends on the page cache. A second RustingStrata load decoded 55.9 and 58.8 on its first two
-  measured requests and was still climbing.
-- The prefill row is a new 4106-token prompt with the expert pages cached (llama.cpp mean 0.96k). The first prefill
-  after a model load ranged 0.07-1.0k for both. After the first request both use their prompt cache.
-- Decode follows the greedy text. A later RustingStrata run took the "However, they've pasted the same passage..."
-  route and decoded at 41-46 tok/s (51.2% hit). The 64.6 tok/s row is the fast route.
-- Not measured yet: a same-continuation comparison (teacher forcing) and quality (perplexity/KLD).
-- The file has no MTP/draft head, so neither engine used speculative decoding.
+- RustingStrata запускалась до llama.cpp, поэтому у llama.cpp страничный кэш был более тёплым.
+- Первый запрос на 4K зависит от страничного кэша. Вторая загрузка RustingStrata декодировала со скоростью 55.9 и 58.8 на своих первых двух
+  замеренных запросах и продолжала разгоняться.
+- Строка префилла — новый промпт из 4106 токенов со страницами экспертов в кэше (среднее у llama.cpp 0.96k). Первый префилл
+  после загрузки модели у обоих движков находился в диапазоне 0.07–1.0k. После первого запроса оба используют свой кэш промптов.
+- Декод зависит от сгенерированного greedy-текста. Более поздний прогон RustingStrata пошёл по ветке "However, they've pasted the same passage..."
+  и декодировал на скорости 41–46 tok/s (51.2% попаданий). Строка 64.6 tok/s соответствует быстрой ветке.
+- Пока не измерены: сравнение на одинаковом продолжении (teacher forcing) и качество (перплексия/KLD).
+- В файле нет головы MTP/draft, поэтому ни один движок не использовал спекулятивное декодирование.
 
-## Quality vs llama.cpp (Qwen3.6-35B-A3B UD-Q3_K_M)
+## Качество относительно llama.cpp (Qwen3.6-35B-A3B UD-Q3_K_M)
 
-Speed does not come from lost accuracy. Same GGUF, RTX 3060, llama.cpp b12191 `-ngl 99 -ncmoe 22`.
-Corpus: repo docs prose, 36 chunks x 512 tokens (9180 scored), not wikitext.
+Скорость достигается не за счёт потери точности. Тот же GGUF, RTX 3060, llama.cpp b12191 `-ngl 99 -ncmoe 22`.
+Корпус: проза из документации репозитория, 36 чанков x 512 токенов (9180 оценено), не wikitext.
 
-| Metric | Result |
+| Метрика | Результат |
 |---|---|
-| PPL RustingStrata / llama.cpp | 9.0714 / 9.0587 (ratio 0.9991 +- 0.0013) |
-| Mean KLD (median) | 0.0055 (0.0025) |
-| Same top token | 96.3 +- 0.2% |
+| PPL RustingStrata / llama.cpp | 9.0714 / 9.0587 (отношение 0.9991 +- 0.0013) |
+| Среднее KLD (медиана) | 0.0055 (0.0025) |
+| Совпадение top-токена | 96.3 +- 0.2% |
 | RMS dp | 1.83% |
-| Correlation of log-PPL | 99.88% |
+| Корреляция log-PPL | 99.88% |
 
 ```bash
 rustingstrata perplexity --model M --file F --ctx-len 512 --gpu --mtp 0 --kld-base base.bin
 llama-perplexity -m M -f F -c 512 --kl-divergence --kl-divergence-base base.bin
 ```
 
-llama.cpp's batch and token-by-token modes differ by about 1.7% in top-token agreement on their own.
+Батчевый и потокеновый режимы самой llama.cpp сами по себе расходятся примерно на 1.7% по совпадению top-токена.
 
 ## Inkling 2 Mini IQ4_NL (17.6 GB)
 
-- File: `Inkling-2-Mini-IQ4_NL.gguf`, architecture `inkling2_loop`, 26.07 B parameters.
-- Machine: the reference machine (30 GB RAM), measured 2026-11-21, warm page cache, one session.
-- RustingStrata: the command below with `--backend cuda`, with `--backend vulkan` and with `STRATA_DS_GPU=0`. Mean of
-  the two runs, the two runs in brackets.
-- llama.cpp c622f62, CUDA build, with `-ngl 18` and with `-ngl 0`. `-ngl 99` runs out of VRAM. 12, 16 and 20 layers
-  measured within 3% of 18 at 64 and 512 tokens.
+- Файл: `Inkling-2-Mini-IQ4_NL.gguf`, архитектура `inkling2_loop`, 26.07 B параметров.
+- Машина: эталонная машина (30 GB RAM), замеры от 2026-11-21, тёплый страничный кэш, одна сессия.
+- RustingStrata: приведённая ниже команда с `--backend cuda`, `--backend vulkan` и `STRATA_DS_GPU=0`. Среднее по
+  двум прогонам, в скобках оба прогона.
+- llama.cpp c622f62, сборка CUDA, с `-ngl 18` и с `-ngl 0`. При `-ngl 99` заканчивается VRAM. Значения 12, 16 и 20 слоёв
+  показали результаты в пределах 3% от 18 на 64 и 512 токенах.
 
 ```bash
 rustingstrata bench --pp 64,512,2048 --tg 64 --reps 2
 llama-bench -t 6 -r 2 -p 64,512,2048 -n 64
 ```
 
-| | Prefill 64 tokens | Prefill 512 | Prefill 2048 | Decode (tok/s) |
+| | Префилл 64 токена | Префилл 512 | Префилл 2048 | Декод (tok/s) |
 |---|---|---|---|---|
-| RustingStrata, CUDA | 120.7 (59.2, 182.2) | 259.2 (254.6, 263.9) | 220.2 (218.7, 221.8) | 34.5 / 31.2 / 31.2 after 64 / 512 / 2048 tokens |
-| RustingStrata, Vulkan (same card) | 82.7 (34.5, 130.9) | 226.9 (226.6, 227.1) | 182.6 (179.0, 186.2) | 27.3 / 27.5 / 24.5 |
-| RustingStrata, CPU only | 47.5 (47.1, 47.9) | 49.8 (49.7, 49.8) | 48.2 (48.2, 48.2) | 11.8 / 11.6 / 10.9 |
-| llama.cpp, CUDA build, `-ngl 18` | 124.7 ± 3.6 | 383.9 ± 7.2 | 322.6 ± 1.0 | 8.7 ± 1.3 |
-| llama.cpp, CUDA build, `-ngl 0` | 122.3 ± 5.0 | 377.5 ± 7.8 | 311.9 ± 4.4 | 10.5 ± 1.2 |
+| RustingStrata, CUDA | 120.7 (59.2, 182.2) | 259.2 (254.6, 263.9) | 220.2 (218.7, 221.8) | 34.5 / 31.2 / 31.2 после 64 / 512 / 2048 токенов |
+| RustingStrata, Vulkan (та же карта) | 82.7 (34.5, 130.9) | 226.9 (226.6, 227.1) | 182.6 (179.0, 186.2) | 27.3 / 27.5 / 24.5 |
+| RustingStrata, только CPU | 47.5 (47.1, 47.9) | 49.8 (49.7, 49.8) | 48.2 (48.2, 48.2) | 11.8 / 11.6 / 10.9 |
+| llama.cpp, сборка CUDA, `-ngl 18` | 124.7 ± 3.6 | 383.9 ± 7.2 | 322.6 ± 1.0 | 8.7 ± 1.3 |
+| llama.cpp, сборка CUDA, `-ngl 0` | 122.3 ± 5.0 | 377.5 ± 7.8 | 311.9 ± 4.4 | 10.5 ± 1.2 |
 
-Quality vs llama.cpp, same GGUF, teacher-forced (`tests/inkling2_forward.rs`). llama.cpp c622f62's greedy tokens (CPU
-build, `/completion` at temperature 0) go through RustingStrata's forward and the top token is compared at every step.
-Short prompt: 24 of 24. Prompt of several hundred tokens: at least 47 of 48 (one near tie). The same on the CPU, CUDA
-and Vulkan paths.
+Качество относительно llama.cpp, тот же GGUF, teacher forcing (`tests/inkling2_forward.rs`). Greedy-токены llama.cpp c622f62 (CPU-сборка,
+`/completion` при температуре 0) пропускаются через прямой проход RustingStrata, и на каждом шаге сравнивается top-токен.
+Короткий промпт: 24 из 24. Промпт из нескольких сотен токенов: не менее 47 из 48 (один near-tie). Одинаково на путях CPU, CUDA
+и Vulkan.
 
-Caveats:
+Оговорки:
 
-- RustingStrata prefilled at 0.6-0.7 of llama.cpp's speed from 512 tokens on in this run. Its prefill attention moved
-  to the GPU after it. The
-  [server comparison of 2026-11-25](#inkling-2-mini-against-llamacpp-as-servers-05k-to-32k-prompts) has the newer
-  numbers.
-- `llama-bench` decodes 64 tokens from an empty context, `bench` decodes them after the prompt. The decode columns
-  are not the same test.
-- The decode column was measured again later the same day, same command, on a newer build. A desktop app used part
-  of the GPU during that run.
-- The first run of the 64-token prompt is the first work of the process and is the slow one of the two.
-- A CPU-only llama.cpp build was not benchmarked with `llama-bench`. Its server reported 40.4 tok/s for the prompt and
-  11.0 tok/s for the reply earlier the same day (one run, not side by side).
-- Vulkan was run on the RTX 3060 only.
+- В этом прогоне начиная с 512 токенов RustingStrata выполняла префилл со скоростью 0.6–0.7 от скорости llama.cpp. После него attention для префилла был перенесён
+  на GPU. В
+  [серверном сравнении от 2026-11-25](#inkling-2-mini-против-llamacpp-в-режиме-сервера-промпты-от-05k-до-32k) приведены более новые
+  цифры.
+- `llama-bench` декодирует 64 токена с пустого контекста, `bench` декодирует их после промпта. Столбцы декода —
+  не один и тот же тест.
+- Столбец декода был перемерян позже в тот же день той же командой на более новой сборке. Во время того прогона часть GPU использовало настольное приложение.
+- Первый прогон промпта из 64 токенов — это первая операция процесса, поэтому он более медленный из двух.
+- Чисто CPU-сборка llama.cpp не тестировалась через `llama-bench`. Её сервер ранее в тот же день показал 40.4 tok/s на промпте и
+  11.0 tok/s на ответе (один прогон, не бок о бок).
+- Vulkan запускался только на RTX 3060.
 
-## Inkling 2 Mini against llama.cpp as servers, 0.5k to 32k prompts
+## Inkling 2 Mini против llama.cpp в режиме сервера, промпты от 0.5k до 32k
 
-- Files: `Inkling-2-Mini-UD-IQ2_XXS.gguf`, `Inkling-2-Mini-UD-IQ3_XXS.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`.
-- Machine: the reference machine (RTX 3060 12 GB, 30 GB RAM), measured 2026-11-25 in one session. The two engines ran
-  in turn for each file.
-- Method: the server method above, no prompt cache, timed by the client.
-- RustingStrata a3a6968, CUDA, no other flag.
-- llama.cpp 0ce7f213b, CUDA build, with the same `-c` and the flags of its row.
+- Файлы: `Inkling-2-Mini-UD-IQ2_XXS.gguf`, `Inkling-2-Mini-UD-IQ3_XXS.gguf`, `Inkling-2-Mini-IQ4_NL.gguf`.
+- Машина: эталонная машина (RTX 3060 12 GB, 30 GB RAM), замеры от 2026-11-25 за одну сессию. Оба движка запускались
+  по очереди для каждого файла.
+- Метод: описанный выше серверный метод, без кэша промптов, время замерялось на стороне клиента.
+- RustingStrata a3a6968, CUDA, без других флагов.
+- llama.cpp 0ce7f213b, сборка CUDA, с тем же `-c` и флагами, указанными в строке.
 
 ```bash
 rustingstrata serve --ctx 8192    # 0.5k and 3.8k
@@ -487,61 +483,60 @@ rustingstrata serve --ctx 40960   # 16k and 32k
 llama-server --device CUDA0 -np 1 -t 6
 ```
 
-Prefill / decode in tok/s, mean of 3 requests (0.5k, 3.8k) or 2 requests (16k, 32k):
+Префилл / декод в tok/s, среднее по 3 запросам (0.5k, 3.8k) или 2 запросам (16k, 32k):
 
-| File | Engine and flags | 0.5k (566 tokens) | 3.8k (4132) | 16k (16604) | 32k (32675) |
+| Файл | Движок и флаги | 0.5k (566 токенов) | 3.8k (4132) | 16k (16604) | 32k (32675) |
 |---|---|---|---|---|---|
 | UD-IQ2_XXS | RustingStrata | 487.7 / 59.0 | 386.6 / 51.1 | 286.5 / 42.1 | 217.9 / 34.5 |
-| | llama.cpp `-ngl 99` (`-ub 96` at 16k and 32k) | 407.9 / 43.0 | 378.3 / 39.8 | 240.0 / 36.2 | 194.2 / 31.2 |
+| | llama.cpp `-ngl 99` (`-ub 96` на 16k и 32k) | 407.9 / 43.0 | 378.3 / 39.8 | 240.0 / 36.2 | 194.2 / 31.2 |
 | UD-IQ3_XXS | RustingStrata | 440.1 / 52.0 | 344.5 / 44.2 | 252.9 / 35.0 | 190.1 / 28.6 |
 | | llama.cpp `-ngl 99 -ncmoe 6` | 328.6 / 33.5 | 335.9 / 31.6 | | |
-| | llama.cpp `-ngl 99 -ncmoe 8 -ub 64 -b 64` (a later run of the same day) | | | 138.9 / 26.8 | 122.9 / 24.2 |
+| | llama.cpp `-ngl 99 -ncmoe 8 -ub 64 -b 64` (более поздний прогон в тот же день) | | | 138.9 / 26.8 | 122.9 / 24.2 |
 | IQ4_NL | RustingStrata | 295.5 / 35.8 | 256.5 / 31.2 | 202.7 / 27.6 | 162.9 / 23.6 |
-| | llama.cpp `-ngl 99 -cmoe -ub 16 -b 16 --moe-cache-mib 8192 --moe-cache-cpu-share 0.95` (6144 at 16k and 32k) | 93.7 / 31.1 | 94.7 / 29.6 | 70.6 / 25.9 | 64.4 / 22.3 |
+| | llama.cpp `-ngl 99 -cmoe -ub 16 -b 16 --moe-cache-mib 8192 --moe-cache-cpu-share 0.95` (6144 на 16k и 32k) | 93.7 / 31.1 | 94.7 / 29.6 | 70.6 / 25.9 | 64.4 / 22.3 |
 | | llama.cpp `-ngl 99 -cmoe -ub 256 --moe-cache-mib 1408 --moe-cache-cpu-share 0.95` | 137.9 / 23.0 | 170.5 / 22.8 | | |
 
-Caveats:
+Оговорки:
 
-- The runs of one cell differ by at most 5%. The prefill margin at 3.8k is small for UD-IQ2_XXS and UD-IQ3_XXS:
-  llama.cpp's own server timings give it 382.9 and 339.7 tok/s there.
-- The llama.cpp flags are the best found by hand for each file and context on this card, not a full search. For IQ4_NL
-  one setting is best at decode and another at prefill, so both are in the table.
-- The 16k and 32k prompts are the same text repeated.
-- RustingStrata on UD-IQ3_XXS in the later run, from e14e8ca: 263.6 / 37.8 at 16k and 184.1 / 28.1 at 32k.
-- A desktop used 389 MiB of VRAM during the session.
+- Прогоны внутри одной ячейки различаются не более чем на 5%. Запас по префиллу на 3.8k для UD-IQ2_XXS и UD-IQ3_XXS невелик:
+  собственные замеры сервера llama.cpp дают ему 382.9 и 339.7 tok/s.
+- Флаги llama.cpp — лучшие из подобранных вручную для каждого файла и контекста на этой видеокарте, а не полный перебор. Для IQ4_NL
+  одна настройка лучше для декода, а другая — для префилла, поэтому в таблице приведены обе.
+- Промпты 16k и 32k представляют собой повторение одного и того же текста.
+- RustingStrata на UD-IQ3_XXS в более позднем прогоне, начиная с e14e8ca: 263.6 / 37.8 на 16k и 184.1 / 28.1 на 32k.
+- Во время сессии графическая оболочка занимала 389 MiB VRAM.
 
-Top token against llama.cpp (same day, same llama.cpp build and files). llama.cpp writes 48 greedy tokens after the
-prompt file sent as raw text (`/completion`). `rustingstrata score` reads the same prompt and those 48 tokens, and its
-top token is counted at each step. One run a cell.
+Сравнение top-токенов с llama.cpp (тот же день, та же сборка llama.cpp и файлы). llama.cpp записывает 48 greedy-токенов после файла
+промпта, отправленного как сырой текст (`/completion`). `rustingstrata score` читает тот же промпт и эти 48 токенов, и на каждом шаге
+подсчитывается совпадение его top-токена. По одному прогону на ячейку.
 
-| File | 540-token prompt | 4106-token prompt |
+| Файл | Промпт 540 токенов | Промпт 4106 токенов |
 |---|---|---|
-| UD-IQ2_XXS | 47 of 48 | 48 of 48 |
-| UD-IQ3_XXS | 47 of 48 | 46 of 48 |
-| IQ4_NL | 47 of 48 | 48 of 48 |
+| UD-IQ2_XXS | 47 из 48 | 48 из 48 |
+| UD-IQ3_XXS | 47 из 48 | 46 из 48 |
+| IQ4_NL | 47 из 48 | 48 из 48 |
 
-At each of the five steps that differ, llama.cpp's own first and second tokens are 0.05 to 0.31 apart in log
-probability.
+На каждом из пяти расходящихся шагов разница логарифмических вероятностей между первым и вторым токенами самой llama.cpp составляет от 0.05 до 0.31.
 
 ## Kolibri 1.1 Q4_K_M (43.4 GB)
 
-- File: `Kolibri-1.1-Q4_K_M.gguf`, architecture `kolibri1`. It does not fit in RAM plus VRAM.
-- Machine: the reference machine (RTX 3060 12 GB, 30 GB RAM, NVMe), measured 2026-11-25.
-- Method: the server method above. The request that is not counted has 0.5k tokens.
-- RustingStrata: default flags (9.7 GB of VRAM).
-- llama.cpp: the Kolibri fork at 5f4d22289, CUDA build, with `-ngl 4` (its best prefill here) and with
-  `-ngl 99 -cmoe` (its best decode here).
+- Файл: `Kolibri-1.1-Q4_K_M.gguf`, архитектура `kolibri1`. Не помещается в RAM плюс VRAM.
+- Машина: эталонная машина (RTX 3060 12 GB, 30 GB RAM, NVMe), замеры от 2026-11-25.
+- Метод: описанный выше серверный метод. Неучитываемый запрос имеет длину 0.5k токенов.
+- RustingStrata: флаги по умолчанию (9.7 GB VRAM).
+- llama.cpp: форк Kolibri на коммите 5f4d22289, сборка CUDA, с `-ngl 4` (лучший префилл здесь) и с
+  `-ngl 99 -cmoe` (лучший декод здесь).
 
 ```bash
 rustingstrata serve --model <file>
 llama-server -c 40000
 ```
 
-Mean, the range of the runs in brackets, the number of runs after it:
+Среднее, в скобках диапазон по прогонам, далее число прогонов:
 
-| Prompt | | Prefill (tok/s) | Decode (tok/s) | Runs |
+| Промпт | | Префилл (tok/s) | Декод (tok/s) | Прогоны |
 |---|---|---|---|---|
-| 0.5k (561 tokens) | RustingStrata | 181.0 (156.9-199.6) | 33.4 (32.0-35.8) | 5 |
+| 0.5k (561 токен) | RustingStrata | 181.0 (156.9-199.6) | 33.4 (32.0-35.8) | 5 |
 | | llama.cpp `-ngl 4` | 145.4 (93.8-165.5) | 15.5 (14.6-16.8) | 5 |
 | | llama.cpp `-ngl 99 -cmoe` | 98.5 (10.7-173.7) | 27.0 (9.7-34.8) | 5 |
 | 3.8k (3860) | RustingStrata | 148.7 (141.9-152.9) | 23.0 (22.4-23.4) | 3 |
@@ -554,154 +549,154 @@ Mean, the range of the runs in brackets, the number of runs after it:
 | | llama.cpp `-ngl 4` | 34.0 | 3.3 | 1 |
 | | llama.cpp `-ngl 99 -cmoe` | 32.9 | 9.3 | 1 |
 
-Quality vs llama.cpp, same GGUF, teacher-forced. The fork's greedy tokens (`-ngl 4`, 48 tokens) go through
-`rustingstrata score` and the top token is compared at every step: 45, 46, 44 and 46 of 48 after prompts of 2k, 3.8k,
-16k and 32k tokens. The fork against itself (CPU against GPU layers, or `-ngl 2` against `-ngl 4`) gives 45, 45, 40
-and 44 of 48. Every miss is at a step where the reference's two best tokens are close.
+Качество относительно llama.cpp, тот же GGUF, teacher forcing. Greedy-токены форка (`-ngl 4`, 48 токенов) пропускаются через
+`rustingstrata score`, и top-токен сравнивается на каждом шаге: 45, 46, 44 и 46 из 48 после промптов длиной 2k, 3.8k,
+16k и 32k токенов. Сам форк против себя же (слои на CPU против GPU или `-ngl 2` против `-ngl 4`) даёт 45, 45, 40
+и 44 из 48. Каждый промах приходится на шаг, где два лучших токена эталона близки друг к другу.
 
-Caveats:
+Оговорки:
 
-- The llama.cpp rows at 3.8k and above are one run each.
-- The llama.cpp runs were made before the last RustingStrata prefill change, in the same night, not interleaved. The
-  0.5k RustingStrata row before that change, run between the two llama.cpp rows, was 132.4 (110.0-148.0) / 33.2.
-- The low ends of the llama.cpp ranges at 0.5k are its first runs, with the experts not yet in the page cache. Its
-  later runs reach 148-166 (`-ngl 4`) and 129-174 (`-cmoe`) tok/s of prefill.
-- llama.cpp counts 564 tokens for the 0.5k prompt.
-- `--moe-cache-mib 5000` and `--moe-cache-mib 8000 --moe-cache-cpu-share 0.5` were also tried for llama.cpp at 3.8k.
-  They were slower in decode than `-cmoe` alone (34.9 / 3.8 and 37.6 / 6.6).
-- Speed on this file depends on the drive and on how much of the file the page cache holds.
+- Строки llama.cpp на 3.8k и выше — по одному прогону.
+- Прогоны llama.cpp были сделаны до последнего изменения префилла в RustingStrata, в ту же ночь, не вперемешку. Строка
+  0.5k для RustingStrata до этого изменения, выполненная между двумя строками llama.cpp, составляла 132.4 (110.0-148.0) / 33.2.
+- Нижние границы диапазонов llama.cpp на 0.5k — это первые прогоны, когда экспертов ещё нет в страничном кэше. Более поздние
+  прогоны достигают 148–166 (`-ngl 4`) и 129–174 (`-cmoe`) tok/s на префилле.
+- llama.cpp насчитывает 564 токена в промпте 0.5k.
+- На 3.8k для llama.cpp также пробовались `--moe-cache-mib 5000` и `--moe-cache-mib 8000 --moe-cache-cpu-share 0.5`.
+  На декоде они оказались медленнее одного `-cmoe` (34.9 / 3.8 и 37.6 / 6.6).
+- Скорость на этом файле зависит от накопителя и от того, какая часть файла находится в страничном кэше.
 
-Vulkan against CUDA on the same card, in a later session of 2026-11-25, after a change to how experts with no slot in
-VRAM are copied. Same request and method, `serve --backend vulkan` then `serve --backend cuda`, 3 requests at 0.5k and
-3.8k and 2 at 16k and 32k. No llama.cpp run in this session.
+Сравнение Vulkan против CUDA на той же видеокарте в более поздней сессии 2026-11-25, после изменения способа копирования экспертов, для которых нет
+слота в VRAM. Тот же запрос и метод, `serve --backend vulkan`, затем `serve --backend cuda`, 3 запроса на 0.5k и
+3.8k и 2 на 16k и 32k. В этой сессии llama.cpp не запускался.
 
-| Prompt | Vulkan prefill (tok/s) | Vulkan decode | CUDA prefill | CUDA decode |
+| Промпт | Префилл Vulkan (tok/s) | Декод Vulkan | Префилл CUDA | Декод CUDA |
 |---|---|---|---|---|
-| 0.5k (562 tokens) | 128.8 (114.3-139.2) | 26.8 (24.2-28.6) | 208.9 (178.6-231.8) | 33.7 (33.3-34.0) |
+| 0.5k (562 токена) | 128.8 (114.3-139.2) | 26.8 (24.2-28.6) | 208.9 (178.6-231.8) | 33.7 (33.3-34.0) |
 | 3.8k (3861) | 105.6 (100.3-110.7) | 19.5 (18.5-20.4) | 181.7 (172.6-188.1) | 26.4 (25.9-26.7) |
 | 16k (16166) | 103.0 (98.1-107.9) | 19.1 (18.7-19.4) | 155.3 (153.7-156.8) | 20.2 (20.0-20.4) |
 | 32k (31446) | 100.5 (100.4-100.5) | 19.2 (19.2-19.3) | 162.9 (159.2-166.5) | 21.6 (21.0-22.2) |
 
-- VRAM in use: 10.2 GB with Vulkan, 9.7 GB with CUDA.
-- Vulkan ran first, so CUDA had the warmer page cache. Vulkan was run on the RTX 3060 only.
-- Top token against llama.cpp's greedy tokens (48 steps): 43 and 46 with Vulkan, 44 and 46 with CUDA after the 2k and
-  3.8k prompts.
+- Занятая VRAM: 10.2 GB с Vulkan, 9.7 GB с CUDA.
+- Vulkan запускался первым, поэтому у CUDA страничный кэш был более тёплым. Vulkan запускался только на RTX 3060.
+- Совпадение top-токена с greedy-токенами llama.cpp (48 шагов): 43 и 46 на Vulkan, 44 и 46 на CUDA после промптов 2k и
+  3.8k.
 
 ## GigaChat 4 37B-A4B Q4_K_M
 
-- File: `GigaChat4-37B-A4B-Q4_K_M.gguf`, architecture `gigachat4`, 23 GB. It does not fit in VRAM.
-- Machine: the reference machine (RTX 3060 12 GB, Ryzen 5 7600X, 30 GB RAM, NVMe), measured 2026-11-29.
-- Method: the server method above. The request that is not counted has 0.5k tokens.
-- Prompts: each is a different slice of the repository's docs with a different first line, so no prompt cache is
-  reused. The length differs from run to run (the range is in the table).
-- llama.cpp: the GigaChat 4 branch at 0541e50e2, CUDA build (8.6 GB of VRAM).
+- Файл: `GigaChat4-37B-A4B-Q4_K_M.gguf`, архитектура `gigachat4`, 23 GB. Не помещается в VRAM.
+- Машина: эталонная машина (RTX 3060 12 GB, Ryzen 5 7600X, 30 GB RAM, NVMe), замеры от 2026-11-29.
+- Метод: описанный выше серверный метод. Неучитываемый запрос имеет длину 0.5k токенов.
+- Промпты: каждый представляет собой отдельный срез документации репозитория с разной первой строкой, поэтому кэш промптов не
+  переиспользуется. Длина меняется от прогона к прогону (диапазон указан в таблице).
+- llama.cpp: ветка GigaChat 4 на коммите 0541e50e2, сборка CUDA (8.6 GB VRAM).
 
 ```bash
-# RustingStrata, then the same with --mtp 1
+# RustingStrata, затем то же самое с --mtp 1
 rustingstrata serve --model <file> --gpu --ctx 8192
 llama-server -ngl 99 --n-cpu-moe 24 -c 8192
 ```
 
-Mean, the range of the runs in brackets:
+Среднее, в скобках диапазон по прогонам:
 
-| Prompt | | Prefill (tok/s) | Decode (tok/s) | Runs |
+| Промпт | | Префилл (tok/s) | Декод (tok/s) | Прогоны |
 |---|---|---|---|---|
-| 0.7k (697-765 tokens) | RustingStrata | 259.3 (233.5-317.7) | 32.3 (24.0-40.2) | 4 |
+| 0.7k (697-765 токенов) | RustingStrata | 259.3 (233.5-317.7) | 32.3 (24.0-40.2) | 4 |
 | 0.7k (545-720) | RustingStrata `--mtp 1` | 241.0 (190.3-279.5) | 33.3 (28.9-39.7) | 4 |
 | 0.7k (573-715) | llama.cpp `--n-cpu-moe 24` | 281.5 (244.7-303.5) | 37.2 (29.9-39.8) | 4 |
 | 3.5k (3440-3896) | RustingStrata | 301.6 (297.5-307.0) | 31.8 (29.2-33.3) | 3 |
 | 3.5k (3476-3872) | RustingStrata `--mtp 1` | 279.3 (277.2-280.4) | 30.3 (26.1-37.9) | 3 |
 | 3.5k (3586-4448) | llama.cpp `--n-cpu-moe 24` | 430.5 (387.4-455.5) | 39.9 (39.6-40.3) | 3 |
 
-- llama.cpp is faster on this file: by about 9% in prefill and 15% in decode at 0.7k, and by 43% and 25% at 3.5k.
-- RustingStrata's decode rises over the first requests while the expert placement adapts (24.0, 30.7, 34.3, 40.2 at
+- llama.cpp быстрее на этом файле: примерно на 9% на префилле и на 15% на декоде при 0.7k, и на 43% и 25% при 3.5k.
+- Декод RustingStrata растёт на первых запросах по мере адаптации размещения экспертов (24.0, 30.7, 34.3, 40.2 на
   0.7k).
-- With `--mtp 1` decode is within the run-to-run spread of the run without drafts.
+- С `--mtp 1` скорость декода находится в пределах разброса между прогонами без черновых токенов.
 
-Quality vs llama.cpp is in [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-gb): 625 of 640 top tokens agree over
-20 prompts.
+Качество относительно llama.cpp приведено в [MODELS.md](MODELS.md#gigachat-4-37b-a4b-q4_k_m-23-гб): на 20 промптах совпадают
+625 из 640 top-токенов.
 
-Caveats:
+Оговорки:
 
-- One session, the engines in turn (RustingStrata, RustingStrata `--mtp 1`, llama.cpp), not interleaved.
-- Other programs held about 11 GB of RAM, so the page cache did not keep the whole file. The first runs read experts
-  from the drive.
-- CUDA only.
+- Одна сессия, движки по очереди (RustingStrata, RustingStrata `--mtp 1`, llama.cpp), не вперемешку.
+- Другие программы занимали около 11 GB RAM, поэтому страничный кэш не вмещал весь файл. Первые прогоны читали экспертов
+  с накопителя.
+- Только CUDA.
 
-Prefill before and after the commit that streams a chunk's missed experts (2026-12-01, same machine):
+Префилл до и после коммита, реализующего потоковую передачу отсутствующих экспертов чанка (2026-12-01, та же машина):
 
 ```bash
 rustingstrata bench --model <file> --gpu --pp 512,3584 --tg 32 --reps 2
 ```
 
-| | pp512 (tok/s) | pp3584 (tok/s) | pp3584 with `STRATA_DS_CPU_SHARE=0` |
+| | pp512 (tok/s) | pp3584 (tok/s) | pp3584 с `STRATA_DS_CPU_SHARE=0` |
 |---|---|---|---|
-| before | 150.3, 181.4 | 308.1 (275.6-359.5) | 83.3 (78.4-88.1) |
-| streamed misses | 282.7, 346.2 | 374.4 (331.0-381.4) | 345.1 (321.9-368.2) |
+| до | 150.3, 181.4 | 308.1 (275.6-359.5) | 83.3 (78.4-88.1) |
+| потоковые промахи | 282.7, 346.2 | 374.4 (331.0-381.4) | 345.1 (321.9-368.2) |
 
-- "before" is release 1.4.5 (a6329c4) plus the sections-scratch commit. "streamed misses" is the commit that streams
-  a chunk's missed experts through three VRAM slots.
-- The binaries ran in turn, twice each. Every number is the median of the per-prompt rates from `STRATA_DS_PROF`.
-  pp512 is the warm second prompt of each run, so 2 values each.
-- Other jobs kept the load average at 5-13 and about 20 GB of RAM free. Another server held about 3 GB of VRAM.
-- Decode after the prompt did not change beyond the spread (33.3 vs 32.8 tok/s at 3.5k).
-- Parity vs llama.cpp over the same 20 prompts: 620 of 640 with the streaming commit, 619 of 640 for 1.4.5 in the same
-  session.
+- «до» — релиз 1.4.5 (a6329c4) плюс коммит sections-scratch. «потоковые промахи» — коммит, который потоково передаёт
+  отсутствующих в чанке экспертов через три слота VRAM.
+- Бинарники запускались по очереди, по два раза каждый. Каждое число — медиана скоростей по промптам из `STRATA_DS_PROF`.
+  pp512 — тёплый второй промпт каждого прогона, то есть по 2 значения.
+- Другие задачи держали среднюю загрузку (load average) на уровне 5–13 и свободными около 20 GB RAM. Ещё один сервер занимал около 3 GB VRAM.
+- Декод после промпта не изменился за пределами разброса (33.3 против 32.8 tok/s на 3.5k).
+- Паритет с llama.cpp по тем же 20 промптам: 620 из 640 с коммитом потоковой передачи, 619 из 640 для 1.4.5 в той же
+  сессии.
 
-## Ternary Bonsai 2 PTQ1_0 and Q2_0
+## Ternary Bonsai 2 PTQ1_0 и Q2_0
 
-- Models: PrismML's Ternary Bonsai 2 2B and 9B, architecture `qwen35`, dense. Every weight is in PTQ1_0 or Q2_0.
-- Files: 2B PTQ1_0 429 MB, 2B Q2_0 547 MB, 9B PTQ1_0 2.0 GB, 9B Q2_0 2.6 GB. Every file fits in VRAM.
-- Machine: the reference machine (RTX 3060 12 GB), measured 2026-11-29.
-- llama.cpp: the GigaChat 4 branch at 0541e50e2, CUDA build. It has Q2_0, not PTQ1_0.
+- Модели: Ternary Bonsai 2 2B и 9B от PrismML, архитектура `qwen35`, плотные (dense). Все веса в формате PTQ1_0 или Q2_0.
+- Файлы: 2B PTQ1_0 429 MB, 2B Q2_0 547 MB, 9B PTQ1_0 2.0 GB, 9B Q2_0 2.6 GB. Каждый файл помещается в VRAM.
+- Машина: эталонная машина (RTX 3060 12 GB), замеры от 2026-11-29.
+- llama.cpp: ветка GigaChat 4 на коммите 0541e50e2, сборка CUDA. Поддерживает Q2_0, но не PTQ1_0.
 
 ```bash
-# RustingStrata, also with --backend vulkan. Decode runs after the prompt.
+# RustingStrata, также с --backend vulkan. Декод выполняется после промпта.
 rustingstrata bench --model <file> --gpu --backend cuda --pp 512,4096 --tg 64 --reps 2
-# llama.cpp. Decode runs at an empty context.
+# llama.cpp. Декод выполняется на пустом контексте.
 llama-bench -ngl 99 -fa 1 -p 512,4096 -n 64
 ```
 
-Mean of the runs, the range in brackets where it is wide:
+Среднее по прогонам, при широком разбросе в скобках указан диапазон:
 
-| Model, file | Engine | pp512 (tok/s) | pp4096 (tok/s) | Decode (tok/s), after 512 / 4096 |
+| Модель, файл | Движок | pp512 (tok/s) | pp4096 (tok/s) | Декод (tok/s), после 512 / 4096 |
 |---|---|---|---|---|
 | 2B PTQ1_0 | RustingStrata CUDA | 3757.5 (2884.3-4630.6) | 4773.2 | 174.5 / 168.6 |
 | 2B PTQ1_0 | RustingStrata Vulkan | 4246.1 | 4583.3 | 132.2 / 127.6 |
 | 2B Q2_0 | RustingStrata CUDA | 4899.3 | 5048.1 | 285.8 / 272.8 |
 | 2B Q2_0 | RustingStrata Vulkan | 2997.4 (1208.2-4786.5) | 4963.2 | 281.7 / 269.7 |
-| 2B Q2_0 | llama.cpp CUDA | 7089 | 7207 | 288.8 (empty context) |
+| 2B Q2_0 | llama.cpp CUDA | 7089 | 7207 | 288.8 (пустой контекст) |
 | 9B PTQ1_0 | RustingStrata CUDA | 1126.7 | 1141.8 | 46.1 / 46.0 |
 | 9B PTQ1_0 | RustingStrata Vulkan | 1032.7 | 1083.5 | 33.8 / 33.2 |
 | 9B Q2_0 | RustingStrata CUDA | 1220.3 | 1263.4 | 77.3 / 74.6 |
 | 9B Q2_0 | RustingStrata Vulkan | 1150.9 | 1097.5 (1006.9-1188.1) | 75.5 / 63.4 |
-| 9B Q2_0 | llama.cpp CUDA | 2001 | 1975 | 98.0 (empty context) |
+| 9B Q2_0 | llama.cpp CUDA | 2001 | 1975 | 98.0 (пустой контекст) |
 
-- llama.cpp cannot run PTQ1_0, so on these files RustingStrata is the only one of the two.
-- On Q2_0, llama.cpp prefills 1.4 to 1.6 times faster and decodes the 9B 1.27 times faster. The 2B decodes at the
-  same speed.
-- PTQ1_0 is 22% smaller than Q2_0 but decodes slower here.
+- llama.cpp не умеет запускать PTQ1_0, поэтому для этих файлов доступна только RustingStrata.
+- На Q2_0 llama.cpp выполняет префилл в 1.4–1.6 раза быстрее и декодирует 9B в 1.27 раза быстрее. 2B декодируется с
+  одинаковой скоростью.
+- PTQ1_0 на 22% компактнее Q2_0, но декодируется здесь медленнее.
 
-Quality vs llama.cpp is in [MODELS.md](MODELS.md#ternary-bonsai-2-2b-and-9b-ptq1_0): 637 of 640 top tokens agree for
-each file.
+Качество относительно llama.cpp приведено в [MODELS.md](MODELS.md#ternary-bonsai-2-2b-и-9b-ptq1_0): для каждого файла совпадают
+637 из 640 top-токенов.
 
-Caveats: two runs a cell. The first run of a cell includes warm-up, which gives the wide ranges.
+Оговорки: по два прогона на ячейку. Первый прогон ячейки включает прогрев, что и даёт широкие диапазоны.
 
-## Not yet measured
+## Ещё не измерено
 
-- Qwen3-Next against llama.cpp in one table.
-- Speculative/MTP for Qwen3.8-Flash-Next: neither RustingStrata nor llama.cpp has an MTP head for this file.
-- Other GPUs: see [V100-results.md](V100-results.md) and [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
+- Qwen3-Next против llama.cpp в одной таблице.
+- Спекулятивное декодирование / MTP для Qwen3.8-Flash-Next: ни у RustingStrata, ни у llama.cpp нет головы MTP для этого файла.
+- Другие GPU: см. [V100-results.md](V100-results.md) и [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
-## Adding an entry
+## Добавление записи
 
-Write one section per model and file. Give:
+Оформляйте по одному разделу на модель и файл. Укажите:
 
-1. The machine.
-2. The file.
-3. The llama.cpp build and flags.
-4. The RustingStrata command.
-5. The number of runs.
-6. What is not equal between the engines.
+1. Машину.
+2. Файл.
+3. Сборку и флаги llama.cpp.
+4. Команду RustingStrata.
+5. Число прогонов.
+6. Что не совпадает в условиях между движками.
 
-Put raw logs next to the other results in `docs/` or link them.
+Сырые логи кладите рядом с другими результатами в `docs/` или приводите ссылки на них.

@@ -1,36 +1,39 @@
-# Xeon E5-2696 v3 + 128 GB DDR3L-1866 4Rx4 + CMP 50HX 20 GB — Qwen 4 & Qwen Flash Next Tuning
+# Xeon E5-2696 v3 + 128 ГБ DDR3L-1866 4Rx4 + CMP 50HX 20 ГБ — Настройка под Qwen 4 и Qwen Flash Next
 
-## Hardware Profile & Bottlenecks
+## Профиль железа и узкие места
 
-| Component | Exact Spec | Key Engine Implication |
+| Компонент | Точная спецификация | Ключевое влияние на движок |
 | :--- | :--- | :--- |
-| **CPU** | Intel Xeon E5-2696 v3 (Haswell-EP, 18 cores / 36 threads, AVX2 + FMA3 + F16C, no AVX-512, 45 MB L3, all-core Turbo Boost unlock) | Build directly on this host (`.cargo/config.toml` sets `rustflags = ["-C", "target-cpu=native"]`) for AVX2+FMA+F16C. Never use >18 worker threads or HT siblings. Reserve physical Core 0 for the CUDA/mailbox driver thread (`--pin`). |
-| **RAM** | 128 GB = 4×32 GB Samsung `M386B4G70DM0-CMA3Q` (DDR3L-1866 PC3L-14900L **4Rx4** Load-Reduced / ECC, 4-channel, ~50 GB/s total read bandwidth, high quad-rank switching latency) | Prune redundant `t >= 1` CPU-missed singleton experts via `MOE_BMASS` (`--tail-skip` / `STRATA_MOE_BMASS=1`), keep 64-row MoE chunking for medium experts (`ff <= 1024`), and use software `_mm_prefetch` lookahead (`cpu_moe.rs`) across expert weight rows. |
-| **GPU** | NVIDIA CMP 50HX (Turing `TU102`, `sm_75`, 20 GB VRAM, **unlocked compute / Tensor Cores (`m16n8k8` FP16 + `m8n8k16` INT8) & unlocked PCIe Gen2 x16** (~6–7 GB/s DMA)) | Keep VRAM for active MoE cache slots (`--kv q8` or `--kv q4` with Marlin `f16x2` KV dequant, `--chunk 1024..2048`). Unlocked `m8n8k16` INT8 TC (`turing_i8`) + PCIe Gen2 x16 allow async prefill expert staging (`stage_early` + `adjust_cpu_frac`) to feed GPU efficiently; for 1-token **decode**, CPU 4-ch DDR3-1866 (~50 GB/s) remains ~7–8× wider than PCIe Gen2 x16 (~6–7 GB/s), so keep `--host-share 0` and let Xeon handle decode misses. |
+| **CPU** | Intel Xeon E5-2696 v3 (Haswell-EP, 18 ядер / 36 потоков, AVX2 + FMA3 + F16C, без AVX-512, 45 МБ L3, all-core Turbo Boost unlock) | Собирайте бинарник прямо на этой машине (`.cargo/config.toml` задаёт `rustflags = ["-C", "target-cpu=native"]`) для активации AVX2+FMA+F16C. Никогда не ставьте >18 рабочих потоков и не грузите HT-потоки. Оставьте физическое Ядро 0 под драйвер CUDA и опрос mailbox (`--pin`). |
+| **RAM** | 128 ГБ = 4×32 ГБ Samsung `M386B4G70DM0-CMA3Q` (DDR3L-1866 PC3L-14900L **4Rx4** Load-Reduced ECC, 4 канала, ~50 ГБ/с чтения, повышенная задержка переключения 4 рангов) | Отсекайте избыточные `t >= 1` одиночные промахи экспертов на CPU через `MOE_BMASS` (`--tail-skip` / `STRATA_MOE_BMASS=1`), держите нарезку по 64 строки для средних MoE (`ff <= 1024`) и программную предвыборку `_mm_prefetch` (`cpu_moe.rs`). Во всех пулах Rayon включён x86 MXCSR `FTZ|DAZ` во избежание 100-тактовых FP-assist остановок на субнормалах. |
+| **GPU** | NVIDIA CMP 50HX (Turing `TU102`, `sm_75`, 20 ГБ VRAM, **разблокированный compute / Tensor Cores (`m16n8k8` FP16 + `m8n8k16` INT8) и разблокированный PCIe Gen2 x16** (~6–7 ГБ/с DMA)) | Берегите VRAM под кэш горячих экспертов (`--kv q8`, либо `--kv q4` с Marlin `f16x2` деквантом, `--chunk 1024..2048`). Разблокированный INT8 TC `m8n8k16` (`turing_i8`) и PCIe Gen2 x16 позволяют эффективно стримить экспертов в **prefill** (`stage_early` + `adjust_cpu_frac`); для 1-токенного **decode** 4-канальная DDR3-1866 (~50 ГБ/с) по-прежнему в 7–8× шире PCIe Gen2 x16 (~6–7 ГБ/с), поэтому оставляйте `--host-share 0`. |
 
-## Implemented Engine Optimizations for This Rig
+## Внедрённые оптимизации движка под этот конфиг
 
-1. **Windows Physical-Core Thread Pinning (`--pin`, [`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
-   - Uses `GetLogicalProcessorInformationEx(RelationProcessorCore)` + `SetThreadGroupAffinity`.
-   - Pins the CUDA/host driver thread to physical Core 0 (`pin_host`) and pins `strata-experts-{i}` workers exclusively to primary HT logical processors on physical cores `1..=17`, avoiding Core 0 contention and HT sibling thrashing on the 45 MB L3 + 4Rx4 DDR3 bus.
-2. **Survival-Weighted `MOE_BMASS` in `CpuWorker` ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
-   - During multi-token speculative verification (`nt >= 2`) on inner MoE layers when `--tail-skip > 0` or `STRATA_MOE_BMASS=1`, `tail_select_layer` runs `bmass_keep`: preserves anchor `t = 0`, all GPU/host-share experts (`slot != -1`), and all shared experts (`cnt >= 2`), pruning only low-mass `t >= 1` CPU-missed singletons (`sum(0.85^t * w) < 0.20`).
-3. **Haswell + 4Rx4 DDR3 Prefetch, 2-Row AVX2 (`dot2_*`) & Chunking ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
-   - `DecodeExpertScratch::run` uses `int_dot2` (`dot2_iq4xs`, `dot2_q4k`, `dot2_q5k`, `dot2_q6k`, `dot2_q8_0`) to decode **2 weight rows simultaneously** per activation block: halves `xq` L1d loads, breaks Haswell `vpmaddubsw`/`vpmaddwd`/`vpaddd` latency chains, overlaps two Line Fill Buffer weight streams to hide `4Rx4` DDR3-1866 rank-switch latency, and produces bit-exact results.
-   - `DecodeExpertScratch::run` and `group_rows` issue `_mm_prefetch(..., _MM_HINT_T0)` 2–3 rows ahead (`128`-byte step up to `512` B per row) and select 64-row chunks when `ff <= 1024` for balanced 17-core scaling.
-4. **Online Verify-Cost Calibration for Qwen 4 & Qwen Flash Next ([`src/gpu_model.rs`](../src/gpu_model.rs))**:
-   - `dflash_spec_step`, `hybrid_spec_step`, and `ngram_spec_step` time `step`/`verify` passes and feed `NgramDrafter::observe_verify_cost` (`ApexChain` + `ApexCalib`) so draft lengths auto-adapt to real DDR3-1866 + CMP 50HX verify latency.
+1. **Привязка к физическим ядрам (`--pin`, [`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
+   - Использует `GetLogicalProcessorInformationEx(RelationProcessorCore)` + `SetThreadGroupAffinity` на Windows (и sysfs-топологию + `sched_setaffinity` на Linux).
+   - Фиксирует поток CUDA/хоста на физическом Ядре 0 (`pin_host`), а воркеров `strata-experts-{i}` — строго на первых логических потоках физических ядер `1..=17`, убирая конкуренцию за Ядро 0 и перегрузку шины/L3 HT-братьями.
+2. **Взвешенное отсечение `MOE_BMASS` в `CpuWorker` ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
+   - Во время многотокенной спекулятивной верификации (`nt >= 2`) на внутренних MoE-слоях при `--tail-skip > 0` или `STRATA_MOE_BMASS=1` сохраняет якорный токен `t = 0`, всех GPU/резидентных экспертов (`slot != -1`) и общих экспертов (`cnt >= 2`), отбрасывая только слабые одиночные CPU-промахи на `t >= 1` (`sum(0.85^t * w) < 0.20`).
+3. **2-строчный AVX2 `dot2_*`, предвыборка для 4Rx4 DDR3 и нарезка чанков ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
+   - `DecodeExpertScratch::run` использует `int_dot2` (`dot2_iq4xs`, `dot2_q4k`, `dot2_q5k`, `dot2_q6k`, `dot2_q8_0`) для одновременного декодирования **2 строк весов** на каждый блок активаций (`xq`): вдвое снижает загрузки `xq` из L1d, разрывает цепочки зависимостей `vpmaddubsw`/`vpmaddwd`/`vpaddd` на Haswell и перекрывает два потока LFB, скрывая задержки переключения рангов `4Rx4` DDR3-1866 (побитово точно).
+   - Выдаёт `_mm_prefetch(..., _MM_HINT_T0)` на 2–3 строки вперёд (`шаг 128 Б` до `512 Б` на строку) и переключается на 64-строчные чанки при `ff <= 1024`.
+4. **PTX-оптимизации для Turing `sm_75` ([`src/cuda/kernels.cu`](../src/cuda/kernels.cu), [`src/cuda/mod.rs`](../src/cuda/mod.rs))**:
+   - Исправлен хост-диспатч `turing_i8` (`m8n8k16` INT8 Tensor Core `gemmi_*` в `q8_x`/`mmq`/`int8_gemm`), добавлены `lop3.b32` в распаковку `Q3_K`/`Q5_K`/`Q6_K`, бес-`I2F` Marlin `f16x2` деквантование для `--kv q4`, `ld.global.cs` в `QR<8/12/13>` и 128-битная `uint4`-запись в WC mailbox `moe_route`.
+5. **Онлайн-калибровка стоимости верификации и быстрый SSE-стриминг (`--serve`)**:
+   - `dflash_spec_step`, `hybrid_spec_step` и `ngram_spec_step` замеряют время `step`/`verify` и калибруют `NgramDrafter::observe_verify_cost` (`ApexChain` + `ApexCalib`), а однопроходный `suffix_draft_with_order` ускоряет CPU-драфтинг.
+   - HTTP-сервер в [`src/main.rs`](../src/main.rs) включает `TCP_NODELAY` и отправляет SSE-события одним `write_all`.
 
-## Recommended Launch Presets
+## Рекомендуемые команды запуска
 
-Compile locally on the E5-2696 v3 machine first:
+Сначала соберите движок локально прямо на машине с E5-2696 v3:
 ```powershell
 cargo build --release --features cuda
 ```
 
 ### Qwen 4 (`qwen4exp`) / Qwen Flash Next (`qwen35moe` / `qwen3next`)
 ```powershell
-# Balanced quality + high throughput on 20 GB CMP 50HX + 128 GB 4Rx4 DDR3 + E5-2696 v3 Turbo:
+# Баланс максимального качества и высокой скорости на 20 ГБ CMP 50HX + 128 ГБ 4Rx4 DDR3 + E5-2696 v3 Turbo:
 .\target\release\rustingstrata.exe serve `
   --model <path-to-qwen4-or-flash-next.gguf> `
   --gpu `
@@ -43,65 +46,66 @@ cargo build --release --features cuda
   --spec-type ngram-simple
 ```
 
-**Optional DDR3 bandwidth boost (minimal quality impact on long contexts/reasoning):**
-- Add `--tail-skip 4` (automatically activates `MOE_BMASS` during speculative verify while keeping `t = 0`, shared experts, and top-4 routing weights intact), or set `$env:STRATA_MOE_BMASS = "1"` with `--tail-skip 0` to keep `t = 0` decode 100% lossless and prune only `t >= 1` speculative CPU singletons.
-- Add `--arena` if benchmarking steady-state Windows heap/KV stability, and keep `--prefill-cpu` off unless prompt prefill is VRAM-bound.
-- Verify on Windows/BIOS: Power Plan = **High Performance** (keeps unlocked all-core Turbo active without C-state wake jitter), DDR3 running at full **1866 MT/s Quad-Channel** (`4` channels populated, NUMA/Node Interleaving off since single-socket 2696 v3).
+**Дополнительный прирост полосы DDR3 (минимальное влияние на качество длинных рассуждений):**
+- Добавьте `--tail-skip 4` (включает `MOE_BMASS` при верификации, оставляя `t = 0`, общих экспертов и топ-4 веса нетронутыми), либо задайте `$env:STRATA_MOE_BMASS = "1"` при `--tail-skip 0`, чтобы генерация `t = 0` была на 100% без потерь, а отсекались только спекулятивные `t >= 1` CPU-промахи.
+- Добавьте `--arena` для стабильного удержания памяти KV на Windows, и не включайте `--prefill-cpu`, если prefill помещается в VRAM.
+- Настройки Windows/BIOS: схема питания — **Высокая производительность (High Performance)**, 4 канала DDR3 на **1866 MT/s**, Single-Node UMA (Cluster-on-Die выключен).
 
 ---
 
-## CachyOS Linux Deep Tuning (`linux-cachyos` + Btrfs + ZRAM + BORE / `sched_ext`)
+## Глубокая настройка под CachyOS Linux (`linux-cachyos` + Btrfs + ZRAM + BORE / `sched_ext`)
 
-### Engine-level Linux Fixes Included
-- **Coordinator Core 0 Isolation & Timer Slack ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**: `strata-cpu-experts` now explicitly moves off Core 0 (`pin_coordinator`) onto worker cores `1..=17`, and Linux host/worker threads set `PR_SET_TIMERSLACK = 1000` ns so `wait_done` / `wait_req` sleeps don't suffer Linux's default 50 µs timer slack.
-- **HugePage Anonymous Remapping for CUDA Pinning ([`src/cuda/mod.rs`](../src/cuda/mod.rs))**: When `STRATA_MLOCK_EXPERTS=1` triggers `remap_anon` for `cuMemHostRegister_v2`, it now issues `madvise(..., MADV_HUGEPAGE)` to back CUDA-pinned MoE pages with 2 MB Transparent HugePages (reducing Haswell 64-entry dTLB / 1024-entry STLB misses).
-- **`STRATA_HUGEPAGE=0` Fix ([`src/gguf.rs`](../src/gguf.rs))**: Respects `STRATA_HUGEPAGE=0` cleanly instead of treating any set env var as enabled.
+### Встроенные в движок фиксы для Linux
+- **Изоляция координатора от Ядра 0 и `PR_SET_TIMERSLACK` ([`src/cpu_worker.rs`](../src/cpu_worker.rs)):** поток `strata-cpu-experts` уходит с Ядра 0 (`pin_coordinator`) на рабочие ядра `1..=17`, а таймерный slack снижается до `1000` нс вместо дефолтных 50 мкс Linux.
+- **`MADV_POPULATE_READ` при прогреве весов ([`src/weights.rs`](../src/weights.rs)):** при старте `preload` на ядре Linux 5.14+ заселяет PTE заранее одним системным вызовом `madvise(..., 22)` на каждые 2 МБ, убирая minor page faults на первом токене.
+- **2 МБ HugePages при CUDA-пининге ([`src/cuda/mod.rs`](../src/cuda/mod.rs)):** `remap_anon` выставляет `madvise(..., MADV_HUGEPAGE)` для `cuMemHostRegister_v2`, снижая промахи dTLB/STLB на Haswell.
+- **Фикс `STRATA_HUGEPAGE=0` ([`src/gguf.rs`](../src/gguf.rs)):** корректно отключает THP при значении `"0"`.
 
-### CachyOS System Setup & Launch Recipe
+### Настройка CachyOS и команда запуска
 
-1. **Btrfs `compress=zstd` Trap (CachyOS Default)**:
-   - On compressed Btrfs, any GGUF larger than ~120 GB (or streamed without `--arena`) decompresses chunks repeatedly in kernel space (~2× slower CPU MoE decode).
-   - Before placing models in your directory, disable Btrfs CoW/compression on that folder (only affects new files created/copied inside it):
+1. **Ловушка Btrfs `compress=zstd` (включена в CachyOS по умолчанию):**
+   - На сжатом разделе Btrfs при потоковом чтении больших GGUF ядро тратит CPU на постоянную распаковку блоков.
+   - Перед копированием моделей отключите CoW и сжатие на целевой папке:
      ```bash
      mkdir -p ~/models
-     chattr +C ~/models   # disables CoW and compression for newly copied GGUF files
+     chattr +C ~/models   # отключает CoW и сжатие для новых копируемых туда GGUF
      ```
-   - Never store GGUF files in `/tmp` on CachyOS (`/tmp` is `tmpfs` in RAM and doubles RAM consumption).
+   - Никогда не храните GGUF в `/tmp` в CachyOS (`/tmp` смонтирован в `tmpfs` в RAM и съедает двойной объём памяти).
 
-2. **ZRAM (`vm.swappiness`) + `RLIMIT_MEMLOCK` + 2 MB HugePages (128 GB DDR3)**:
-   - CachyOS enables ZRAM with high `vm.swappiness` (often 100–150), which can compress/swap idle anonymous MoE pages into CPU ZRAM!
-   - Grant unlimited `mlock` for `STRATA_MLOCK_EXPERTS=1` (`/etc/security/limits.d/99-strata.conf`):
+2. **ZRAM (`vm.swappiness`), `RLIMIT_MEMLOCK` и Transparent HugePages (128 ГБ DDR3):**
+   - В CachyOS по умолчанию высокий `vm.swappiness` под ZRAM (100–150), что может сжимать неактивные страницы MoE в CPU ZRAM.
+   - Выдайте безлимитный `memlock` для `STRATA_MLOCK_EXPERTS=1` (`/etc/security/limits.d/99-strata.conf`):
      ```text
      * soft memlock unlimited
      * hard memlock unlimited
      ```
-   - Verify THP allows `madvise`:
+   - Проверьте режим THP:
      ```bash
-     cat /sys/kernel/mm/transparent_hugepage/enabled  # want [always] or [madvise]
+     cat /sys/kernel/mm/transparent_hugepage/enabled  # нужно [always] или [madvise]
      ```
 
-3. **Unlocked CMP 50HX (`cmp50 unlock` + PCIe Gen2 x16 + `turing_i8`)**:
-   - Confirm active link & unlocked clocks/power (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta` -> `Speed 5GT/s (Gen2), Width x16`). Enable persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) or `nvidia-pstated` so `TU102` holds boost clocks cleanly.
-   - With `cmp50 unlock` (active Tensor Cores `m16n8k8` FP16 + `m8n8k16` INT8 fixed in `cuda/mod.rs`) and PCIe Gen2 x16 (~6–7 GB/s DMA), **prefill** (`--chunk 1024..2048`) benefits from async expert staging over PCIe alongside CPU threads (`adjust_cpu_frac`), especially with `STRATA_MLOCK_EXPERTS=1` pinned pages.
-   - **KV cache choice (`--kv q4` vs `--kv q8`)**: with the Marlin `f16x2` Q4 KV dequantizer (`kernels.cu` `ldkv<2>`), `--kv q4` avoids Turing's 1/4-rate `I2F` penalty and frees extra GBs inside the 20 GB VRAM pool for hot Qwen 4 / Qwen Flash Next experts on long contexts (`--ctx 32768..65536`).
-   - **Decode split policy**: even on unlocked PCIe Gen2 x16 (~6–7 GB/s), 17 cores on 4-channel DDR3L-1866 (~50 GB/s) still outperform PCIe zero-copy per-token `gemv`, so keep `--host-share 0` for decode while letting `stage_early` + `turing_i8` accelerate prompt prefill.
-   - Test `STRATA_MOE_PREFETCH=1` and `STRATA_GEMV_LOADW=1` against baseline on live prompts to pick the fastest option for your specific GGUF quant.
+3. **Разблокированная CMP 50HX (`cmp50 unlock` + PCIe Gen2 x16 + `turing_i8`):**
+   - Проверьте реальный линк после старта (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta` -> `Speed 5GT/s (Gen2), Width x16`). Включите persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) или `nvidia-pstated`, чтобы `TU102` не зависал в P8 между запросами.
+   - С активным `cmp50 unlock` (полные тензорные ядра `m16n8k8` FP16 + `m8n8k16` INT8 с фиксом `turing_i8` в `cuda/mod.rs`) и PCIe Gen2 x16 (~6–7 ГБ/с DMA) **prefill** (`--chunk 1024..2048`) эффективно использует асинхронный стейджинг экспертов поверх CPU (`stage_early` + `adjust_cpu_frac`), особенно при `STRATA_MLOCK_EXPERTS=1`.
+   - **Выбор KV-кэша (`--kv q4` против `--kv q8`):** благодаря Marlin `f16x2` декванту в `ldkv<2>` режим `--kv q4` не упирается в 1/4-rate `I2F` и освобождает дополнительные гигабайты из 20 ГБ VRAM под горячих экспертов Qwen 4 / Qwen Flash Next на длинных контекстах (`--ctx 32768..65536`).
+   - **Политика разделения для decode:** даже на PCIe Gen2 x16 (~6–7 ГБ/с) 17 ядер Xeon на 4-канальной DDR3-1866 (~50 ГБ/с) быстрее zero-copy DMA по PCIe для одиночных токенов — оставляйте `--host-share 0`.
+   - Проверьте `STRATA_MOE_PREFETCH=1` и `STRATA_GEMV_LOADW=1` на ваших GGUF-квантизациях.
 
-4. **Xeon E5-2696 v3 BIOS & Topology (`CoD`, Snoop Mode, Turbo Unlock)**:
-   - **Disable Cluster-on-Die (CoD)** in BIOS so all 18 cores + 45 MB L3 + 4×DDR3-1866 channels stay a single UMA node (unless explicitly splitting multi-node workloads).
-   - Compare **Early Snoop** vs **Home Snoop** on quad-rank `4Rx4` DDR3-1866 (Early Snoop often gives lower memory read latency on 1P X99/C612 boards).
-   - With all-core **Turbo Unlock**, apply `-50 mV` to `-70 mV` core/cache undervolt + active VRM cooling so sustained AVX2 MoE decode doesn't hit VRM/package thermal throttling.
+4. **BIOS для Xeon E5-2696 v3 (`CoD`, Snoop Mode, Turbo Unlock):**
+   - **Отключите Cluster-on-Die (CoD)** в BIOS, чтобы все 18 ядер + 45 МБ L3 + 4 канала DDR3-1866 работали единым UMA-доменом.
+   - Сравните **Early Snoop** и **Home Snoop** для 4-ранговой `4Rx4` DDR3-1866.
+   - При all-core **Turbo Unlock** сделайте андервольт ядра/кэша `-50..-70 мВ` и обеспечьте обдув VRM.
 
-4. **Scheduler (`BORE` / `sched_ext` + `ananicy-cpp`) & CPU Frequency**:
-   - Keep CachyOS CPU performance mode active (`cpupower frequency-set -g performance` or `powerprofilesctl set performance`) so E5-2696 v3 stays in all-core Turbo without C6 wake latency.
-   - If using `sched_ext` on CachyOS, `scx_bpfland` or default `BORE` with `-p` / `nice -n -5` gives low Core-0 CUDA latency; ensure `ananicy-cpp` does not demote `rustingstrata`.
+5. **Планировщик CachyOS (`BORE` / `sched_ext`) и частоты CPU:**
+   - Держите профиль производительности (`cpupower frequency-set -g performance` или `powerprofilesctl set performance`), чтобы E5-2696 v3 держал all-core Turbo без задержек пробуждения из C6.
+   - Убедитесь, что `ananicy-cpp` не понижает приоритет процесса `rustingstrata`.
 
-5. **Recommended CachyOS Launch Command (Qwen 4 / Qwen Flash Next)**:
+6. **Рекомендуемая команда запуска под CachyOS (Qwen 4 / Qwen Flash Next):**
    ```bash
-   # Build locally on Xeon E5-2696 v3 (targets native Haswell AVX2+FMA+F16C; optional LLD linker):
+   # Сборка прямо на Xeon E5-2696 v3 (под Haswell AVX2+FMA+F16C):
    RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
 
-   # Launch with mlock + 2 MB THP arena + Core-0 CUDA isolation + BMASS:
+   # Запуск с mlock + 2 МБ THP ареной + изоляцией Core-0 для CUDA + BMASS:
    STRATA_MLOCK_EXPERTS=1 \
    STRATA_HUGEPAGE=1 \
    STRATA_MOE_PREFETCH=1 \
@@ -118,5 +122,4 @@ cargo build --release --features cuda
      --spec-type ngram-simple \
      --tail-skip 4
    ```
-   *(If exact unpruned `t = 0` logits are desired instead of `--tail-skip 4`, drop `--tail-skip 4` and pass `STRATA_MOE_BMASS=1` so only speculative `t >= 1` CPU singletons are pruned.)*
-
+   *(Если нужны строго неизменённые логиты на шаге `t = 0`, уберите `--tail-skip 4` и передайте `STRATA_MOE_BMASS=1`, чтобы отсекались только спекулятивные `t >= 1` CPU-промахи.)*

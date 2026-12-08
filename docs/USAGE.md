@@ -1,89 +1,89 @@
-# Usage
+# Использование
 
-Every command, flag and environment variable of `rustingstrata`. Install and quick start: [README](../README.md).
-A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
+Все команды, флаги и переменные окружения `rustingstrata`. Установка и быстрый старт: [README](../README.md).
+Настройка сервера для других пользователей: [HOSTING.md](HOSTING.md). Замеры скорости: [BENCHMARKS.md](BENCHMARKS.md).
 
-## Commands
+## Команды
 
-| Command | What it does |
+| Команда | Назначение |
 |---|---|
-| (none) | Starts the server on http://127.0.0.1:8080 and opens the chat page. |
-| `interface` | Asks for the model, the mode and the main settings, then runs the command they make. |
-| `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
-| `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
-| `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Speed test. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
-| `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
-| `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
-| `update` | Replaces the binary with the newest release. `update --check` only checks. |
-| `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
+| (без команды) | Запускает сервер на http://127.0.0.1:8080 и открывает страницу чата. |
+| `interface` | Запрашивает модель, режим и основные настройки, затем запускает сформированную команду. |
+| `chat --model M` | Чат в терминале. `-n` ограничивает длину ответа (по умолчанию 2048 токенов). |
+| `generate --model M --prompt TEXT` | Генерирует `-n` токенов (по умолчанию 32). `--prompt -` читает stdin. |
+| `serve` | Веб-чат и API-сервер. См. [API сервера](#api-сервера). |
+| `bench --model M` | Тест скорости. По умолчанию: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
+| `calibrate --model M` | Подбирает оптимальные настройки для текущей машины. См. [Калибровка](#калибровка). |
+| `stats` | Выводит статистику ответов `serve` за все запуски в разрезе моделей и имён API-ключей. |
+| `update` | Заменяет бинарный файл на новейший релиз. `update --check` только проверяет наличие обновлений. |
+| `info`, `check`, `perplexity`, `score` | Инструменты разработчика. Запустите их с флагом `--help`. |
 
-A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
-turns them off.
+При ошибке команда выводит одну строку `error: ...` и завершается со статусом 1. Цвета выводятся только в терминал. `NO_COLOR=1`
+отключает их.
 
-`serve` adds each answered chat to `usage.json` next to the default models folder
-(`~/.local/share/rusting_strata/usage.json` on Linux). Delete the file to start `stats` again.
+`serve` записывает каждый выполненный запрос чата в `usage.json` рядом с каталогом моделей по умолчанию
+(`~/.local/share/rusting_strata/usage.json` в Linux). Удалите этот файл, чтобы сбросить статистику `stats`.
 
-## Terminal
+## Терминал
 
-`rustingstrata interface` asks for the model, the mode (terminal chat, chat page, API server or speed test), GPU or CPU,
-the context length and, for a server, the address. Enter takes the default in brackets. It prints the command it runs,
-so you can copy it.
+`rustingstrata interface` запрашивает модель, режим (чат в терминале, веб-чат, API-сервер или тест скорости), GPU или CPU,
+длину контекста и, для сервера, адрес. Нажатие Enter выбирает значение по умолчанию в квадратных скобках. Команда выводит
+итоговую строку запуска, чтобы её можно было скопировать.
 
-- Models: the last 10 picked here, the models folder, and the Hugging Face and llama.cpp caches. The last row takes a
-  path to a file or a folder. `--models-dir DIR` lists another folder.
-- GPUs: every NVIDIA card by default. For other cards type their numbers, such as 0,1.
+- Модели: последние 10 выбранных здесь моделей, каталог моделей, а также кэши Hugging Face и llama.cpp. Последняя строка принимает
+  путь к файлу или каталогу. `--models-dir DIR` добавляет ещё один каталог.
+- GPU: по умолчанию все карты NVIDIA. Для других карт введите их номера, например `0,1`.
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--pretty` | off | Status panel on stderr instead of the timestamped speed logs. Needs a terminal, not `TERM=dumb`. |
-| `--graph` | off | Adds Braille graphs of prefill and decode speed. Requires `--pretty`. |
-| `--status-interval T` | `500ms` with `--pretty`, else `2s` | `100ms` through `5s`. Or `STRATA_STATUS_INTERVAL`; the flag wins. |
+| `--pretty` | выкл | Панель состояния в stderr вместо логов скорости с метками времени. Требуется терминал (не `TERM=dumb`). |
+| `--graph` | выкл | Добавляет графики (символами Брайля) скорости prefill и decode. Требуется `--pretty`. |
+| `--status-interval T` | `500ms` с `--pretty`, иначе `2s` | От `100ms` до `5s`. Либо `STRATA_STATUS_INTERVAL`; флаг имеет приоритет. |
 
-`update` works on Linux and Windows x86_64. The old binary stays as `rustingstrata.old` until the next update. A
-source build is replaced by the release build. A binary under `/usr/` or `/opt/` (the AUR package
-`rustingstrata-bin`) or in winget's or Scoop's folders is left alone: use the package manager.
+`update` работает на Linux и Windows x86_64. Старый бинарный файл сохраняется как `rustingstrata.old` до следующего обновления.
+Сборка из исходников заменяется релизной сборкой. Бинарный файл в `/usr/` или `/opt/` (пакет AUR
+`rustingstrata-bin`), а также в каталогах winget или Scoop не затрагивается: используйте соответствующий пакетный менеджер.
 
-At start, `serve` and a double-clicked binary ask GitHub once, with a 5 s limit, and print one line if a newer release
-is out. `STRATA_NO_UPDATE_CHECK=1` turns that off.
+При запуске `serve` и бинарный файл, открытый двойным кликом, один раз обращаются к GitHub с таймаутом 5 с и выводят одну строку, если вышел более новый релиз.
+`STRATA_NO_UPDATE_CHECK=1` отключает эту проверку.
 
-## Chat page
+## Страница чата
 
-`rustingstrata` with no arguments opens the chat page. The page offers these models:
+`rustingstrata` без аргументов открывает страницу чата. На странице доступны следующие модели:
 
-- The models folder: `%LOCALAPPDATA%\rusting_strata\models` on Windows, `~/.local/share/rusting_strata/models`
-  elsewhere, or `serve --models-dir`.
-- GGUF files in the Hugging Face cache (`~/.cache/huggingface/hub`, `HF_HUB_CACHE`, `HF_HOME`) and in llama.cpp's
-  cache (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
-- Downloads from Hugging Face. Set `HF_TOKEN` for gated repos.
-- A `.gguf` file by the full path the server sees. In a container that is a path inside the container.
+- Каталог моделей: `%LOCALAPPDATA%\rusting_strata\models` на Windows, `~/.local/share/rusting_strata/models`
+  в остальных ОС или `serve --models-dir`.
+- GGUF-файлы в кэше Hugging Face (`~/.cache/huggingface/hub`, `HF_HUB_CACHE`, `HF_HOME`) и в кэше llama.cpp
+  (`~/.cache/llama.cpp`, `LLAMA_CACHE`).
+- Загрузки с Hugging Face. Установите `HF_TOKEN` для закрытых (gated) репозиториев.
+- Файл `.gguf` по полному пути, который видит сервер. Внутри контейнера это путь внутри контейнера.
 
-Chats are kept on disk, one file per chat in `chats/` in the folder that holds `mcp.json` (see below). That works
-when the page is opened on the same computer, or with the admin key. Otherwise the page keeps them in the browser.
-The routes are `GET /api/chats` (`?q=` searches), `GET /api/chat?id=`, `POST /api/chat` and `POST /api/chat/delete`.
+Чаты хранятся на диске, по одному файлу на чат в `chats/` в том же каталоге, где находится `mcp.json` (см. ниже). Это работает,
+если страница открыта на том же компьютере или с ключом администратора. В остальных случаях страница хранит чаты в браузере.
+Маршруты: `GET /api/chats` (`?q=` для поиска), `GET /api/chat?id=`, `POST /api/chat` и `POST /api/chat/delete`.
 
-Empty sampler fields in the settings leave the server's flags in effect. `#selftest` after the address runs the page's
-checks.
+Пустые поля сэмплера в настройках оставляют в силе флаги сервера. `#selftest` после адреса запускает встроенные проверки
+страницы.
 
-The models tab sets `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` and
-`--auto-unload`. "Apply and reload" loads the model again with them. They stay until the server restarts. CPU threads
-(`--threads`) set there give that load a thread pool of its own; 0 takes the server's back. For a GPU model with
-no calibration file the page offers "calibrate".
+Вкладка моделей задаёт `--ctx`, `--kv`, `--cache-ram`, `--vram-margin`, `--mtp`, `--chunk`, `--parallel`, `--device` и
+`--auto-unload`. Кнопка «Apply and reload» перезагружает модель с этими параметрами. Они действуют до перезапуска сервера.
+Число потоков CPU (`--threads`), заданное там, выделяет этой загрузке собственный пул потоков; `0` возвращает настройку сервера.
+Для GPU-модели без файла калибровки страница предлагает кнопку «calibrate».
 
-The image projector (`--mmproj`) and the n-gram table (`--ple`) are set there too, by full path, and they belong to
-the model that loads with them: another model keeps its own. Empty takes the default back (the flag, else a file next
-to the model); `none` loads no projector.
+Там же по полному пути задаются проектор изображений (`--mmproj`) и n-граммная таблица (`--ple`), которые привязываются к
+загружаемой с ними модели: другая модель сохраняет собственные значения. Пустое значение возвращает вариант по умолчанию
+(из флага, иначе файл рядом с моделью); `none` отключает загрузку проектора.
 
-`POST /api/load` does the same for a script, with the admin key only. It takes `"path"`, `"calibrate": true` and
-`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` as a string such as
-`"0,1"`, `auto_unload` in seconds (0 for never), `threads` (0 for the server's), `mmproj`, `ple`, `status_interval`,
-`pretty` and `graph`.
+`POST /api/load` делает то же самое для скриптов, только с ключом администратора. Он принимает `"path"`, `"calibrate": true` и
+`"options"`: `ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`, `chunk`, `parallel`, `device` в виде строки вроде
+`"0,1"`, `auto_unload` в секундах (`0` — никогда не выгружать), `threads` (`0` — значение сервера), `mmproj`, `ple`, `status_interval`,
+`pretty` и `graph`.
 
-### Tools (MCP)
+### Инструменты (MCP)
 
-The chat page can call the tools of Model Context Protocol servers. List them in a JSON file, in the format other MCP
-clients use. Pass it with `serve --mcp FILE` or `STRATA_MCP`. The default is `mcp.json` in the `rusting_strata` folder
-that holds the default models folder.
+Страница чата может вызывать инструменты серверов Model Context Protocol. Опишите их в JSON-файле в том же формате, что и
+для других MCP-клиентов. Передайте его через `serve --mcp FILE` или `STRATA_MCP`. По умолчанию используется `mcp.json` в каталоге
+`rusting_strata`, где лежит каталог моделей по умолчанию.
 
 ```json
 {"mcpServers": {
@@ -92,270 +92,269 @@ that holds the default models folder.
 }}
 ```
 
-- The `tools` switch beside `think` turns tools on. The tools tab in settings lists the servers and their tools, and
-  says why a server did not start. Untick a server or a tool to keep it from the model.
-- Each call waits for your answer unless "run tools without asking" is on. The tab also limits the tool rounds per
-  reply and the length of a tool result.
-- Tool definitions cost context and prefill time. The model needs a chat template with tool calls. The Qwen families
-  have one.
-- Only text results work. Resources, prompts, sampling and OAuth sign-in are not supported.
-- `STRATA_MCP_TIMEOUT` (seconds, default 120) limits one answer from a server.
-- On Windows a command starts through `cmd /c`. This path is not tested yet.
-- API clients send their own `tools` and are not affected.
+- Переключатель `tools` рядом с `think` включает инструменты. Вкладка инструментов в настройках перечисляет серверы и их инструменты,
+  а также причину, по которой сервер не запустился. Снимите отметку с сервера или инструмента, чтобы скрыть его от модели.
+- Каждый вызов ждёт вашего подтверждения, если не включён режим «run tools without asking». На этой же вкладке ограничивается число
+  раундов вызова инструментов на один ответ и длина результата инструмента.
+- Определения инструментов расходуют контекст и время prefill. У модели должен быть шаблон чата с поддержкой вызова инструментов.
+  Семейства Qwen такой шаблон имеют.
+- Поддерживаются только текстовые результаты. Ресурсы, промпты, сэмплинг и вход через OAuth не поддерживаются.
+- `STRATA_MCP_TIMEOUT` (в секундах, по умолчанию 120) ограничивает время одного ответа сервера.
+- На Windows команда запускается через `cmd /c`. Этот путь ещё не тестировался.
+- API-клиенты передают собственные `tools` и эта настройка на них не влияет.
 
-The routes are `GET /api/mcp`, `POST /api/mcp/reload` and `POST /api/mcp/call`. With keys set they need the admin
-key. Without keys they answer only requests from the same computer that name it `localhost`, `127.0.0.1` or `[::1]`
-and carry no proxy header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). Behind a reverse proxy or a tunnel always set
-`--api-key`: a proxy that adds no such header looks like a local browser.
+Маршруты: `GET /api/mcp`, `POST /api/mcp/reload` и `POST /api/mcp/call`. Если заданы ключи, требуется ключ администратора.
+Без ключей они отвечают только на запросы с этого же компьютера, в которых указан адрес `localhost`, `127.0.0.1` или `[::1]`
+и отсутствуют прокси-заголовки (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`). За обратным прокси или туннелем обязательно задавайте
+`--api-key`: прокси, не добавляющий такие заголовки, выглядит как локальный браузер.
 
-### Run commands
+### Выполнение команд
 
-The model can run shell commands and keep files for each chat. Each command runs in a new Docker container, so Docker
-must be installed and running. The settings show a "set up" button that builds the image (a few hundred MB, once).
+Модель может запускать shell-команды и сохранять файлы для каждого чата. Каждая команда выполняется в новом Docker-контейнере,
+поэтому Docker должен быть установлен и запущен. В настройках есть кнопка «set up», которая собирает образ (несколько сотен МБ, один раз).
 
-- The container has no network, a read-only system, no extra rights, and limits on CPU (1), memory (512 MB),
-  processes and time (20 s by default, at most 60 s). Output past 64 KB is cut.
-- It runs as your user. Its only writable folder is `/workspace`, which is `workspaces/<chat id>` in the folder that
-  holds `mcp.json`. Files there stay until the chat is deleted. One file may be up to 32 MB.
-- `STRATA_SANDBOX_NET=1` turns the network on. `STRATA_SANDBOX_IMAGE` names another image; "set up" then pulls it.
-- Do not give a command anything secret: the model sees its output.
+- У контейнера нет сети, корневая ФС только для чтения, нет дополнительных привилегий, действуют ограничения на CPU (1), память (512 МБ),
+  число процессов и время (20 с по умолчанию, максимум 60 с). Вывод свыше 64 КБ обрезается.
+- Контейнер запускается от вашего пользователя. Единственный доступный для записи каталог — `/workspace`, соответствующий `workspaces/<chat id>`
+  в каталоге с `mcp.json`. Файлы там сохраняются до удаления чата. Максимальный размер одного файла — 32 МБ.
+- `STRATA_SANDBOX_NET=1` включает сеть. `STRATA_SANDBOX_IMAGE` задаёт другой образ; кнопка «set up» в этом случае скачает его.
+- Не передавайте командам ничего секретного: модель видит весь их вывод.
 
-Projects group chats. A project's chats share its instructions, which go before each chat's own system prompt, and
-one folder: `workspaces/<project id>`, kept until the project is deleted. A project can use a folder on this computer
-instead. Commands then change the real files there, so pick a folder you can lose or have a copy of. Every `.git`
-in it (submodules too) is read-only for commands, and a `.git` a command makes anywhere in it is removed after it. A command can still change
-or add any file, including scripts you run later, so use a folder you can check with `git diff` before you run
-anything in it. A command can also lay out files that git reads as a bare repository; `git config --global
-safe.bareRepository explicit` makes git ignore those. The folder must exist. It cannot be the
-disk root, your home folder or a folder that holds it, a hidden folder in home such as `~/.ssh`, a system folder such
-as `/etc` or `/usr`, the folder that holds `mcp.json`, or a folder another project uses. It is never deleted by the
-page: deleting the project leaves it as it is. The file list skips `.git`, `node_modules` and `target` and
-shows at most 1000 files. Deleting a project keeps its chats, outside any project. Projects are kept in `projects/`
-beside `chats/`. The routes are `GET /api/projects`, `POST /api/project` and `POST /api/project/delete`.
+Проекты группируют чаты. Чаты одного проекта разделяют общие инструкции, которые подставляются перед системным промптом каждого чата,
+и один каталог: `workspaces/<project id>`, хранящийся до удаления проекта. Вместо этого проект может использовать каталог на вашем компьютере.
+Тогда команды будут менять реальные файлы в нём, поэтому выбирайте каталог, который не жалко потерять или для которого есть копия.
+Каждый каталог `.git` внутри него (включая подмодули) доступен командам только для чтения, а любой созданный командой `.git` удаляется по завершении.
+Команда всё равно может изменить или добавить любой файл, включая скрипты, которые вы потом запустите, поэтому выбирайте каталог, который можно
+проверить через `git diff` перед запуском чего-либо внутри. Команда также может создать файлы, которые git воспримет как bare-репозиторий;
+`git config --global safe.bareRepository explicit` заставит git игнорировать их. Каталог должен существовать. Им не может быть
+корень диска, ваш домашний каталог или его родительский каталог, скрытый каталог в домашнем вроде `~/.ssh`, системный каталог вроде
+`/etc` или `/usr`, каталог, где лежит `mcp.json`, или каталог другого проекта. Страница никогда не удаляет этот каталог: при удалении проекта
+он остаётся нетронутым. Список файлов пропускает `.git`, `node_modules` и `target` и показывает не более 1000 файлов. Удаление проекта
+сохраняет его чаты (они становятся чатами вне проекта). Проекты хранятся в `projects/` рядом с `chats/`.
+Маршруты: `GET /api/projects`, `POST /api/project` и `POST /api/project/delete`.
 
-The routes are `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
-`GET /api/sandbox/file`, `POST /api/sandbox/file` and `POST /api/sandbox/delete`. They are guarded like the MCP routes:
-with keys set they need the admin key, without keys they answer only this computer. Behind a reverse proxy or a tunnel
-always set `--api-key`: a proxy that adds no such header looks like a local browser.
+Маршруты песочницы: `GET /api/sandbox`, `POST /api/sandbox/setup`, `POST /api/sandbox/run`, `GET /api/sandbox/files`,
+`GET /api/sandbox/file`, `POST /api/sandbox/file` и `POST /api/sandbox/delete`. Они защищены так же, как маршруты MCP:
+при заданных ключах нужен ключ администратора, без ключей они отвечают только с этого компьютера. За обратным прокси или туннелем
+обязательно задавайте `--api-key`: прокси без прокси-заголовков выглядит как локальный браузер.
 
-## Flags
+## Флаги
 
-Flags apply to `chat`, `generate`, `bench` and `serve` unless noted. A load prints the values it uses and where each
-came from:
+Флаги применимы к `chat`, `generate`, `bench` и `serve`, если не указано иное. При загрузке модели выводятся используемые значения
+и их источники:
 
 ```
 settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (default), threads 6 (default), cache-ram 4096 MB
 ```
 
-### Model and device
+### Модель и устройство
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--gpu` | off | Runs on the GPU. Experts that do not fit in VRAM run on the CPU. |
-| `--backend NAME` | `cuda` if it loads, else `vulkan` | `cuda`, `vulkan` or `hip` (AMD through ROCm, see [HIP.md](HIP.md)). |
-| `--device LIST` | `0` | GPU index, or several. See [Several GPUs](#several-gpus). |
-| `--fast-cpu` | off | Without `--gpu`: a faster CPU path, for a machine without a usable GPU. |
-| `--threads N` | calibrated, else the cores | CPU threads for expert work. `--gpu` and `--fast-cpu` runs count physical cores (Linux, Windows and macOS), other runs logical ones. |
-| `--mmproj PATH` | an `mmproj*.gguf` next to the model | Projector for image input. See [VISION.md](VISION.md). |
-| `--lora PATH:SCALE` | none | LoRA adapter at run time. See [LORA.md](LORA.md). |
-| `--ple FILE` | below | Qwen3.8 Flash-Next: the GGUF with the n-gram table. Or `STRATA_PLE`. |
-| `--preset FILE` | none | Reads flags from a file. See [Presets](#presets). |
+| `--gpu` | выкл | Запуск на GPU. Эксперты, не помещающиеся в VRAM, выполняются на CPU. |
+| `--backend NAME` | `cuda`, если загружается, иначе `vulkan` | `cuda`, `vulkan` или `hip` (AMD через ROCm, см. [HIP.md](HIP.md)). |
+| `--device LIST` | `0` | Индекс GPU или несколько через запятую. См. [Несколько GPU](#несколько-gpu). |
+| `--fast-cpu` | выкл | Без `--gpu`: более быстрый путь для CPU на машинах без подходящего GPU. |
+| `--threads N` | из калибровки, иначе по ядрам | Потоки CPU для вычисления экспертов. Запуски с `--gpu` и `--fast-cpu` считают физические ядра (Linux, Windows и macOS), остальные — логические. |
+| `--mmproj PATH` | `mmproj*.gguf` рядом с моделью | Проектор для ввода изображений. См. [VISION.md](VISION.md). |
+| `--lora PATH:SCALE` | нет | LoRA-адаптер на этапе выполнения. См. [LORA.md](LORA.md). |
+| `--ple FILE` | см. ниже | Qwen3.8 Flash-Next: GGUF с n-граммной таблицей. Или `STRATA_PLE`. |
+| `--preset FILE` | нет | Читает флаги из файла. См. [Пресеты](#пресеты). |
 
-- `--fast-cpu`: on an i5-8365U with UHD 620, Qwen3.5 2B IQ4_XS decodes 7.6 tok/s against 2.5 tok/s on Vulkan. Greedy
-  text can differ from the CPU reference at a near tie.
-- DeepSeek, GLM, Hy4, Inkling 2, Kolibri and Gemma 4 ignore `--fast-cpu`. Models with multiple PLE layers and
-  SenseNova-Loop (`sensenova_loop`) prefill token by token.
-- Q1_0, PQ2_0, Q8_1, Q8_K and MXFP4 files run only on the CPU. PTQ1_0 weights (Ternary Bonsai from PrismML) are copied
-  at load: 34/28 of the file's size in RAM, 6.3 GB for the 27B.
-- `--ple`: a model file with no table (`per_layer_token_embd.weight`, a `-noPLE` file) takes the one `.gguf` next to
-  it whose name has `PLE` in it. With none or several, the load stops and asks for `--ple`. The flag also names the
-  shard of a split model that is in another folder. With your own table in `--ple`, the shard that held the old
-  table can be deleted: the load skips the one missing shard. See [MODELS.md](MODELS.md).
+- `--fast-cpu`: на i5-8365U с UHD 620 модель Qwen3.5 2B IQ4_XS декодирует со скоростью 7.6 tok/s против 2.5 tok/s на Vulkan.
+  Жадная генерация (greedy) может отличаться от эталона CPU в спорных точках.
+- DeepSeek, GLM, Hy4, Inkling 2, Kolibri и Gemma 4 игнорируют `--fast-cpu`. Модели с несколькими слоями PLE и
+  SenseNova-Loop (`sensenova_loop`) выполняют prefill по одному токену.
+- Файлы Q1_0, PQ2_0, Q8_1, Q8_K и MXFP4 работают только на CPU. Веса PTQ1_0 (Ternary Bonsai от PrismML) копируются при загрузке:
+  34/28 размера файла в RAM, 6.3 ГБ для версии 27B.
+- `--ple`: файл модели без таблицы (`per_layer_token_embd.weight`, файл `-noPLE`) берёт единственный `.gguf` рядом с собой,
+  в имени которого есть `PLE`. Если таких файлов нет или их несколько, загрузка останавливается и запрашивает `--ple`.
+  Флаг также указывает шард разделённой (split) модели, лежащий в другом каталоге. При указании собственной таблицы через `--ple`
+  шард со старой таблицей можно удалить: загрузка пропустит этот один отсутствующий шард. См. [MODELS.md](MODELS.md).
 
-### Context and memory
+### Контекст и память
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--ctx N` | 4096 | KV cache size in tokens. |
-| `--vram-margin MB` | 512 | VRAM left free. `512,256` is per device in `--device` order, `0:512,1:256` per GPU index. |
-| `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
-| `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
-| `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. |
-| `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
+| `--ctx N` | 4096 | Размер KV-кэша в токенах. |
+| `--vram-margin MB` | 512 | Свободная VRAM, оставляемая в запасе. `512,256` задаётся в порядке `--device`, `0:512,1:256` — по индексу GPU. |
+| `--ram-margin MB`, `--max-ram MB` | 512, 0 | Оставляемая свободная RAM хоста или абсолютный лимит. См. [LORA.md](LORA.md). |
+| `--cache-ram MB` | 4096 | Память хоста для отложенных (parked) диалогов. См. [Кэширование промптов](#кэширование-промптов). |
+| `--arena` | выкл | Считывает модель в RAM при загрузке вместо отображения (mmap), если она помещается с запасом в 6 ГБ. |
+| `--tail-skip R` | 0 (выкл) | Пропускает экспертов с низким рангом вне VRAM. Быстрее декодирование, другие ответы. |
 
-- `--ctx`: for Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 it limits prompt plus reply. Their default is the
-  context the model was trained on.
-- `--vram-margin 256` keeps more experts in VRAM on a GPU that drives no display (+1-2% prefill). 128 runs out of
-  memory.
-- `--arena` drops the file from the page cache. Before a later run that maps the model, `cat` the file to `/dev/null`.
-- `--tail-skip R`: a token ranks its picked experts from 0 by routed weight. An expert outside VRAM at rank R or lower
-  is not computed. With Qwen3.6's 8 picks a token, `--tail-skip 6` drops at most the last two.
-- On a GTX 1660 SUPER with 1.7 GB of Qwen3.6-35B-A3B's experts in VRAM, `--tail-skip 6` decodes 6% faster and changes
-  the most likely next token at 5% of positions. The run ends with a `tail skip: N of M CPU expert picks dropped` line.
-- `--tail-skip` works on the main engine and Inkling 2, not with `--parallel`, and on Inkling 2 not with
-  `--fixed-experts`. The idea is PolyStrata's route tail skip.
+- `--ctx`: для Inkling 2, Hy4, GLM, DeepSeek, Kolibri и Gemma 4 ограничивает сумму промпта и ответа. По умолчанию используется
+  длина контекста, на которой модель обучалась.
+- `--vram-margin 256` удерживает больше экспертов в VRAM на GPU, к которому не подключён дисплей (+1–2% к prefill). При 128 память заканчивается.
+- `--arena` вытесняет файл из кэша страниц ОС. Перед последующим запуском с отображением файла в память (mmap) выполните `cat` файла в `/dev/null`.
+- `--tail-skip R`: токен ранжирует выбранных экспертов от 0 по весу маршрутизации. Эксперт вне VRAM с рангом R или ниже
+  не вычисляется. При 8 экспертах на токен в Qwen3.6 флаг `--tail-skip 6` отбрасывает не более двух последних.
+- На GTX 1660 SUPER с 1.7 ГБ экспертов Qwen3.6-35B-A3B в VRAM флаг `--tail-skip 6` ускоряет декодирование на 6% и меняет
+  наиболее вероятный следующий токен на 5% позиций. В конце запуска выводится строка `tail skip: N of M CPU expert picks dropped`.
+- `--tail-skip` работает на основном движке и в Inkling 2, но не с `--parallel`, а в Inkling 2 также не работает с
+  `--fixed-experts`. Идея взята из route tail skip в PolyStrata.
 
-### K/V cache
+### Кэш K/V
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--kv TYPE` | `f16` | `f16`, `q8`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
-| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. |
+| `--kv TYPE` | `f16` | `f16`, `q8`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` или `turbo3-2`. |
+| `--k TYPE`, `--v TYPE` | от `--kv` | CUDA: только одна половина отдельно, например `--k f16 --v q4`. Без `turbo4-3`, `turbo4-2`, `turbo3-2`. |
 
-- `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
-- `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
-- `turbo4` (TurboQuant, CUDA only) takes about 28% of the f16 size. The other turbo types are narrower.
-- Every type but `f16` rounds keys and values, so the output can differ.
-- The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
-- Vulkan takes `f16`, `q8`, `q4` and `q2`, the same type for K and V.
-- Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
-- A model with experts keeps `--ctx` of K/V for its one slot: the expert slots take the VRAM a cache that started
-  small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
-  slots get the difference. Qwen3.8-Flash-Next (q8, `--vram-margin 3000`, one slot) then decodes 37.7/35.2/44.7
-  instead of 35.8/33.7/42.3 tok/s at 8K/32K/64K, with 144 to 1300 more experts resident.
-- `STRATA_KV_WINDOW=1`: a cache that cannot grow for lack of VRAM keeps the last `cap - chunk - 128` positions
-  (rounded up to 128) as a sliding window and drops the older rows, instead of failing with "no VRAM to grow a slot's
-  KV cache". A line says where the window starts. Greedy output equals a full cache attending through the same window.
-  The window drops BOS and the system prompt once it passes them, so it is off by default. With `--mtp`, and for a QSA
-  model on Vulkan, the error stays.
+- `q8` уменьшает KV-кэш вдвое (345 вместо 650 МБ на 32K). Декодирование на 32K медленнее примерно на 6%, prefill на 32K — на 14%.
+- `q4` и `q2` занимают около 28% и 19% от размера f16 — для очень длинных контекстов. q2 сильнее всего расходится с f16.
+- `turbo4` (TurboQuant, только CUDA) занимает около 28% от размера f16. Остальные типы turbo ещё компактнее.
+- Все типы, кроме `f16`, округляют ключи и значения, поэтому вывод может отличаться.
+- Размерность головы (head size) должна быть кратна 32. `--llama-numerics` требует кэш f16.
+- Vulkan принимает `f16`, `q8`, `q4` и `q2` — один и тот же тип для K и V.
+- Передавайте `calibrate` те же `--kv`, `--k` и `--v`, что и при последующих запусках.
+- Модель с экспертами сразу резервирует `--ctx` кэша K/V для своего единственного слота: слоты экспертов занимают VRAM,
+  в которую иначе рос бы кэш. `STRATA_KV_GROW_MOE=1` запускает кэш с 512 позиций и удваивает его по мере необходимости, а разницу
+  получают слоты экспертов. Qwen3.8-Flash-Next (`q8`, `--vram-margin 3000`, один слот) при этом декодирует со скоростью 37.7/35.2/44.7
+  вместо 35.8/33.7/42.3 tok/s на 8K/32K/64K, вмещая на 144–1300 больше резидентных экспертов.
+- `STRATA_KV_WINDOW=1`: кэш, который не может вырасти из-за нехватки VRAM, хранит последние `cap - chunk - 128` позиций
+  (округлено вверх до 128) как скользящее окно и отбрасывает старые строки вместо падения с ошибкой `"no VRAM to grow a slot's KV cache"`.
+  В логе выводится строка, с какой позиции начинается окно. Жадная генерация совпадает с полным кэшем, смотрящим через то же окно.
+  Поскольку окно отбрасывает BOS и системный промпт, когда доходит до них, по умолчанию оно выключено. При `--mtp` и для моделей QSA
+  на Vulkan ошибка сохраняется.
 
-#### KV cache in host RAM
+#### KV-кэш в оперативной памяти хоста
 
-`STRATA_KV_HOST=all` keeps the KV cache of every attention layer in host RAM instead of VRAM, and the VRAM it frees
-holds expert slots. `STRATA_KV_HOST=N` moves the layers from block N on, counted from 0 (`0` is the same as `all`).
-Any other value, such as `ALL`, a negative number or a block past the last, moves nothing. CUDA and HIP: Vulkan
-ignores the variable and keeps the cache in VRAM.
+`STRATA_KV_HOST=all` размещает KV-кэш каждого слоя внимания в оперативной памяти хоста вместо VRAM, а освободившуюся VRAM
+занимают слоты экспертов. `STRATA_KV_HOST=N` переносит слои начиная с блока N (отсчёт с 0; `0` эквивалентно `all`).
+Любое другое значение, например `ALL`, отрицательное число или индекс за пределами последнего блока, ничего не переносит.
+Работает в CUDA и HIP; Vulkan игнорирует эту переменную и оставляет кэш в VRAM.
 
-- The cache is pinned memory that the GPU maps, so the page cache cannot reclaim it: 1.4 GB for 262K tokens of `q4`
-  on Qwen3.6-35B-A3B and on Qwen4-35B-A3B, 144 MB of it per attention layer. Every `--parallel` slot pins its own
-  whole `--ctx` (4 slots: 5.6 GB), even on a model without routed experts, whose cache in VRAM grows with the request
-  instead. The load does not check the RAM: size `--ctx` and `--parallel` to fit.
-- It asks for 2 MB huge pages and takes 4 KB pages when there are none; those cost the CPU attention about 30% in
-  TLB misses. If pinning fails, the load stops with the `cuMemHostRegister` (CUDA) or `hipHostRegister` (HIP) error.
-- A dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the count), and reads its
-  whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8` or `q4`; with `q2`, a
-  turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead.
-- A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
-  to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
-  whole cache over PCIe.
-- Prefill copies a layer's cache into a VRAM pair the size of one layer's K and V caches and runs the usual kernel on
-  it. Without VRAM for the pair the load says so and prefill reads the cache over PCIe, as with `STRATA_HA_NO_STAGE=1`.
+- Кэш представляет собой закреплённую (pinned) память, отображённую на GPU, поэтому кэш страниц ОС не может её вытеснить:
+  1.4 ГБ для 262K токенов `q4` на Qwen3.6-35B-A3B и Qwen4-35B-A3B, по 144 МБ на каждый слой внимания. Каждый слот `--parallel`
+  закрепляет весь свой `--ctx` целиком (4 слота: 5.6 ГБ), даже на модели без маршрутизируемых экспертов, чей кэш в VRAM
+  иначе растёт с запросом. При загрузке объём RAM не проверяется: подбирайте `--ctx` и `--parallel` под доступную память.
+- Запрашиваются огромные страницы по 2 МБ, а при их отсутствии используются страницы по 4 КБ; это замедляет внимание на CPU
+  примерно на 30% из-за промахов TLB. Если закрепление не удаётся, загрузка останавливается с ошибкой `cuMemHostRegister` (CUDA)
+  или `hipHostRegister` (HIP).
+- Слой плотного (dense) внимания декодирует на CPU на всех логических ядрах (количество задаёт `STRATA_HA_THREADS`) и читает
+  весь свой кэш на каждом токене, поэтому скорость снижается по мере роста контекста. Для этого нужны `--kv f16`, `q8` или `q4`;
+  с `q2`, типами turbo или разными типами `--k` и `--v` GPU вместо этого читает кэш по PCIe.
+- Слой с разреженным вниманием (как у Qwen4) или скользящим окном декодирует на GPU, который читает по PCIe только те строки,
+  к которым обращается, поэтому длинный контекст обходится дёшево. Слой с attention sinks также декодирует на GPU, но читает весь
+  кэш целиком по PCIe.
+- Prefill копирует кэш слоя в пару буферов в VRAM размером с K- и V-кэш одного слоя и запускает на ней обычный кернел.
+  Если VRAM для такой пары не хватает, загрузка сообщает об этом, и prefill читает кэш по PCIe — как при `STRATA_HA_NO_STAGE=1`.
 
-GTX 1660 SUPER (6 GB) at a 1300 MHz clock lock, Ryzen 7 5700X with 32 GB of DDR4-3000, one slot, `--ctx 262144 --kv
-q4`, `STRATA_HA_THREADS` unset (16 threads). Decode after a short prompt and after a 28K-token one, and the prefill of
-that prompt, in tok/s:
+GTX 1660 SUPER (6 ГБ) с зафиксированной частотой 1300 МГц, Ryzen 7 5700X с 32 ГБ DDR4-3000, один слот, `--ctx 262144 --kv q4`,
+`STRATA_HA_THREADS` не задана (16 потоков). Скорость декодирования после короткого промпта и после промпта в 28K токенов,
+а также prefill этого промпта, в tok/s:
 
-| Model | Setting | Experts in VRAM | Decode | Decode at 28K | Prefill |
+| Модель | Настройка | Экспертов в VRAM | Decode | Decode на 28K | Prefill |
 |---|---|---|---|---|---|
-| Qwen4-35B-A3B UD-IQ2_XXS | cache in VRAM | 333 | 37.6 | 34.3 | 315 |
+| Qwen4-35B-A3B UD-IQ2_XXS | кэш в VRAM | 333 | 37.6 | 34.3 | 315 |
 | | `STRATA_KV_HOST=all` | 1825 | 42.7 | 38.1 | 321 |
 | | `STRATA_KV_HOST=all --chunk 2048` | 2453 | 44.3 | 40.0 | 311 |
-| Qwen3.6-35B-A3B UD-Q2_K_XL | cache in VRAM | 1693 | 53.1 | 39.8 | 373 |
+| Qwen3.6-35B-A3B UD-Q2_K_XL | кэш в VRAM | 1693 | 53.1 | 39.8 | 373 |
 | | `STRATA_KV_HOST=all` | 3019 | 48.6 | 17.9 | 372 |
 
-The third row also sets `--chunk 2048`, which halves Qwen4's prefill buffers (1141 to 611 MB): that VRAM holds the
-extra experts. Qwen4's sparse attention gains at every depth. Qwen3.6's dense attention loses 8% after a short prompt
-and 55% at 28K: its CPU attention reads all 28K rows of each of its 10 attention layers every token.
+Третья строка также задаёт `--chunk 2048`, что вдвое уменьшает буферы prefill у Qwen4 (с 1141 до 611 МБ): освободившаяся VRAM вмещает
+дополнительных экспертов. Разреженное внимание Qwen4 выигрывает на любой глубине контекста. Плотное внимание Qwen3.6 теряет 8% после
+короткого промпта и 55% на 28K: его внимание на CPU читает все 28K строк каждого из 10 слоёв внимания на каждом токене.
 
-### Sampling
+### Сэмплирование
 
-Decoding is greedy unless `--temp` is above 0. The penalties and DRY also need a temperature above 0. They count only
-the tokens of the reply, and not inside a tool call.
+Декодирование выполняется жадно (greedy), пока `--temp` не станет больше 0. Штрафы и DRY также требуют температуру выше 0.
+Они учитывают только токены ответа и не применяются внутри вызова инструмента.
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--temp T` | 0 | Sampling temperature. |
-| `--top-k K` | 0 (all) | Samples only from the K most likely tokens. |
-| `--top-p P` | 1 | Top-p. |
-| `--min-p P` | 0 (off) | Drops tokens whose probability is below P times the best token's. 0 to 1. |
-| `--seed N` | from the clock | Random seed. |
-| `--presence-penalty X`, `--frequency-penalty X` | 0 | As in the OpenAI API, -2 to 2. |
-| `--repeat-penalty X` | 1 (off) | Lowers every token among the last `--penalty-last-n` of the reply. 1.1 is usual. |
-| `--penalty-last-n N` | 64 | Window of the three penalties. 0 turns them off, -1 takes the whole reply. |
-| `--dry-multiplier X` | 0 (off) | The DRY sampler, against repetition loops. |
-| `--dry-base X`, `--dry-allowed-length N` | 1.75, 2 | DRY base, and the repeat length that stays free. |
-| `--force-sampling` | off | `serve`: ignores the sampling fields of requests. |
+| `--temp T` | 0 | Температура сэмплирования. |
+| `--top-k K` | 0 (все) | Сэмплирует только из K наиболее вероятных токенов. |
+| `--top-p P` | 1 | Top-p (ядерное сэмплирование). |
+| `--min-p P` | 0 (выкл) | Отбрасывает токены, чья вероятность ниже P от вероятности лучшего токена. От 0 до 1. |
+| `--seed N` | от системных часов | Начальное значение генератора случайных чисел. |
+| `--presence-penalty X`, `--frequency-penalty X` | 0 | Как в OpenAI API, от -2 до 2. |
+| `--repeat-penalty X` | 1 (выкл) | Понижает вероятность каждого токена среди последних `--penalty-last-n` токенов ответа. Обычно 1.1. |
+| `--penalty-last-n N` | 64 | Окно для трёх штрафов. `0` отключает их, `-1` охватывает весь ответ. |
+| `--dry-multiplier X` | 0 (выкл) | Сэмплер DRY против зацикливания повторов. |
+| `--dry-base X`, `--dry-allowed-length N` | 1.75, 2 | База DRY и длина повтора, не облагаемая штрафом. |
+| `--force-sampling` | выкл | `serve`: игнорирует параметры сэмплирования из запросов. |
 
-### Thinking
+### Рассуждения (Thinking)
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--think false` | on | Turns thinking off (`chat` and `serve`). |
-| `--thinking-budget N` | 0 (no limit) | Ends thinking after N tokens by inserting `</think>` (`chat` and `serve`). |
-| `--reasoning-effort LEVEL` | none | `serve`: the `reasoning_effort` of a request that sends none. |
-| `--preserve-thinking false` | on | Follows the template. See [Prompt caching](#prompt-caching). |
+| `--think false` | вкл | Выключает рассуждения (`chat` и `serve`). |
+| `--thinking-budget N` | 0 (без лимита) | Завершает рассуждения после N токенов, вставляя `</think>` (`chat` и `serve`). |
+| `--reasoning-effort LEVEL` | нет | `serve`: значение `reasoning_effort` для запроса, в котором оно не указано. |
+| `--preserve-thinking false` | вкл | Следует шаблону модели. См. [Кэширование промптов](#кэширование-промптов). |
 
-`--reasoning-effort` takes `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to
-0.99 (Inkling 2). Any other value stops the start. `none` turns thinking off. The levels act only on models whose
-template reads one. Qwen4 takes `xhigh`, `high` and `low`.
+`--reasoning-effort` принимает `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` или число от 0 до
+0.99 (Inkling 2). Любое другое значение прерывает запуск. `none` отключает рассуждения. Уровни действуют только для моделей,
+чей шаблон их считывает. Qwen4 принимает `xhigh`, `high` и `low`.
 
-### Speed
+### Скорость
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--chunk N` | calibrated, else 4096 | Prefill chunk in tokens (GPU). |
-| `--short N` | calibrated, else 32 | Prompts shorter than N tokens go token by token. |
-| `--mtp [N]` | calibrated, else 0 | Drafts N tokens a step with the model's MTP head. |
-| `--mtp-model PATH` | an MTP head next to the model | Takes the MTP head from a companion GGUF. Without the flag, a model with no head takes `mtp-<model file name>` from its folder, or the only MTP head there. |
-| `--draft-model PATH` | none | Drafts with a separate model. Needs `--gpu`. Not with `--parallel`. |
-| `--spec-type LIST` | `none` | Drafts from text already in the context, with no draft model. |
-| `--spec-draft-n-max N` | 16 | `--spec-type`: most draft tokens checked per step. |
-| `--spec-ngram-size-n N`, `--spec-ngram-size-m N`, `--spec-ngram-min-hits N` | 12, 48, 1 | `--spec-type`: key length, draft window, hits before drafting. |
-| `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` | none | `--spec-type`: lookup cache files. |
-| `--prefill-cpu`, `--cpu-frac F` | off, adapts | Prompt chunks run a share of the experts outside VRAM on the CPU. `--cpu-frac` fixes the share, 0 to 1. Output can differ slightly. |
-| `--pin` | off | Pins the CPU expert threads to physical cores. Measured on one machine only. |
-| `--host-share N` | 0 (off) | Needs `--arena`, CUDA. It was slower in every measurement. |
-| `--no-fused` | off | Uses the two-pass CPU expert path. |
-| `--fixed-experts` | off | Never moves experts, for runs that repeat. Or `STRATA_FIXED_EXPERTS=1`. |
-| `--llama-numerics` | off | Matches llama.cpp's numerics for parity runs. Slower. |
+| `--chunk N` | из калибровки, иначе 4096 | Чанк prefill в токенах (GPU). |
+| `--short N` | из калибровки, иначе 32 | Промпты короче N токенов обрабатываются по одному токену. |
+| `--mtp [N]` | из калибровки, иначе 0 | Предсказывает N черновых токенов за шаг с помощью MTP-головы модели. |
+| `--mtp-model PATH` | MTP-голова рядом с моделью | Берёт MTP-голову из сопутствующего GGUF-файла. Без флага модель без собственной головы берёт `mtp-<имя файла модели>` из своего каталога или единственную MTP-голову там. |
+| `--draft-model PATH` | нет | Спекулятивная генерация с отдельной моделью. Требует `--gpu`. Не работает с `--parallel`. |
+| `--spec-type LIST` | `none` | Предсказание черновых токенов по тексту, уже имеющемуся в контексте, без черновой модели. |
+| `--spec-draft-n-max N` | 16 | `--spec-type`: максимальное число черновых токенов, проверяемых за шаг. |
+| `--spec-ngram-size-n N`, `--spec-ngram-size-m N`, `--spec-ngram-min-hits N` | 12, 48, 1 | `--spec-type`: длина ключа, окно черновика, число совпадений перед генерацией черновика. |
+| `--lookup-cache-static FILE`, `--lookup-cache-dynamic FILE` | нет | `--spec-type`: файлы кэша поиска. |
+| `--prefill-cpu`, `--cpu-frac F` | выкл, адаптивно | При обработке чанков промпта часть экспертов вне VRAM вычисляется на CPU. `--cpu-frac` фиксирует долю от 0 до 1. Вывод может незначительно отличаться. |
+| `--pin` | выкл | Привязывает потоки CPU-экспертов к физическим ядрам. Измерено только на одной машине. |
+| `--host-share N` | 0 (выкл) | Требует `--arena`, CUDA. В каждом замере оказывался медленнее. |
+| `--no-fused` | выкл | Использует двухпроходный путь вычисления CPU-экспертов. |
+| `--fixed-experts` | выкл | Никогда не перемещает экспертов — для воспроизводимых запусков. Или `STRATA_FIXED_EXPERTS=1`. |
+| `--llama-numerics` | выкл | Повторяет численную математику llama.cpp для тестов паритета. Медленнее. |
 
-- `--chunk`: without the flag, a GPU load that runs out of VRAM halves the chunk down to 512 and says so. With the flag
-  the load fails.
-- `--mtp` needs a GGUF with an MTP head, such as the Qwen3.6-35B-A3B MTP files. [MODELS.md](MODELS.md) says which models
-  have one and which need `--mtp-model`.
-- Drafts pay only when most experts are in VRAM. With CPU experts on most tokens, `--mtp 1` decodes slower than no
-  drafts.
-- Drafts keep the sampling distribution. Greedy output can differ at a near tie. A request with a grammar or a logit
-  bias runs without drafts.
-- `--draft-model` takes a DFlash or DFlash2 draft made for this target, or a smaller model with the same vocabulary. It
-  replaces the target's own MTP head. A DFlash file that does not fit the target is refused. `--mtp N` caps the drafts
-  per step (default 4, or the block size minus one for DFlash).
-- `PATH` is a `.gguf` file, a Hugging Face `.safetensors` file with its `config.json` next to it, or a directory holding
-  either. A safetensors DFlash checkpoint is converted once, to `model-dflash-q4_0.gguf` next to the source.
-- `--spec-type` takes a comma-separated list of `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
-  and `ngram-cache`. It pays on output that repeats the prompt: code edits, quoting, structured data.
-- Inkling 2 drafts with `--draft-model` (a DSpark file) and `--spec-type`, on the GPU only. It ignores `--mtp` and
-  `--mtp-model` with a warning.
+- `--chunk`: без этого флага загрузка на GPU при нехватке VRAM уменьшает чанк вдвое вплоть до 512 и сообщает об этом.
+  С флагом загрузка завершается ошибкой.
+- `--mtp` требует GGUF с MTP-головой, например файлы Qwen3.6-35B-A3B MTP. В [MODELS.md](MODELS.md) указано, какие модели
+  имеют её внутри, а каким нужен `--mtp-model`.
+- Черновые токены (drafting) ускоряют работу только когда большинство экспертов в VRAM. Если на большинстве токенов задействованы CPU-эксперты,
+  `--mtp 1` декодирует медленнее, чем без черновиков.
+- Черновики сохраняют распределение вероятностей сэмплирования. Жадная генерация может отличаться в спорных точках. Запрос с грамматикой
+  или `logit_bias` выполняется без черновиков.
+- `--draft-model` принимает черновую модель DFlash или DFlash2, созданную для данной целевой модели, либо меньшую модель с тем же словарём.
+  Она заменяет собственную MTP-голову целевой модели. Неподходящий файл DFlash отклоняется. `--mtp N` ограничивает число черновиков
+  за шаг (по умолчанию 4 или размер блока минус один для DFlash).
+- `PATH` — это файл `.gguf`, файл Hugging Face `.safetensors` с `config.json` рядом или каталог с одним из них.
+  Чекпоинт DFlash в формате safetensors однократно конвертируется в `model-dflash-q4_0.gguf` рядом с исходником.
+- `--spec-type` принимает список через запятую из `suffix`, `ngram-simple`, `ngram-map-k`, `ngram-map-k4v`, `ngram-mod`
+  и `ngram-cache`. Это выгодно на ответах, повторяющих промпт: правки кода, цитирование, структурированные данные.
+- Inkling 2 генерирует черновики с `--draft-model` (файл DSpark) и `--spec-type`, только на GPU. `--mtp` и
+  `--mtp-model` игнорируются с предупреждением.
 
-### Server
+### Сервер
 
-| Flag | Default | What it does |
+| Флаг | По умолчанию | Назначение |
 |---|---|---|
-| `--model PATH` | none | The model to load. Without it the client or the chat page picks one. |
-| `--addr ADDR` | `127.0.0.1:8080` | Address to listen on. |
-| `--models-dir DIR` | the models folder | Folder of `.gguf` models the chat page offers. |
-| `--api-key KEY` | none | The admin key: `Authorization: Bearer KEY` on every request. |
-| `--parallel N` | 1 | Requests answered at once (GPU). See [Parallel requests](#parallel-requests). |
-| `--max-tokens N` | what the context leaves | Most reply tokens a request may ask for, and the default. |
-| `--max-body MIB` | 8 | Largest HTTP request body in MiB (saved chats and sandbox files keep at least 256 / 48 MiB). |
-| `--auto-unload SECONDS` | never | Frees the model after this time without a chat request. |
-| `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
-| `--no-webui` | off | Serves only the API. `/` answers `404`. |
-| `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
-| `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
-| `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
-| `--slot-save-path DIR`, `--prompt-cache FILE` | none | See [Prompt caching](#prompt-caching). |
-| `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
+| `--model PATH` | нет | Загружаемая модель. Без неё модель выбирает клиент или страница чата. |
+| `--addr ADDR` | `127.0.0.1:8080` | Адрес прослушивания. |
+| `--models-dir DIR` | каталог моделей | Каталог с моделями `.gguf`, предлагаемыми на странице чата. |
+| `--api-key KEY` | нет | Ключ администратора: `Authorization: Bearer KEY` в каждом запросе. |
+| `--parallel N` | 1 | Число одновременно обслуживаемых запросов (GPU). См. [Параллельные запросы](#параллельные-запросы). |
+| `--max-tokens N` | сколько остаётся в контексте | Максимальное число токенов ответа, которое может запросить клиент, и значение по умолчанию. |
+| `--max-body MIB` | 8 | Максимальный размер тела HTTP-запроса в МиБ (сохранённые чаты и файлы песочницы допускают минимум 256 / 48 МиБ). |
+| `--auto-unload SECONDS` | никогда | Выгружает модель после указанного времени простоя без чат-запросов. |
+| `--alias NAME` | имя файла | Имя модели в `/v1/models` и в ответах. |
+| `--no-webui` | выкл | Обслуживает только API. `/` отвечает `404`. |
+| `--cors-origin LIST` | нет | Источники (origins), со страниц которых браузер может обращаться к серверу, или `*`. |
+| `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Разрешает обращение по локальному имени в сети, например `ai-server.lan`, при привязке к `0.0.0.0`. |
+| `--mcp FILE` | `STRATA_MCP` | См. [Инструменты (MCP)](#инструменты-mcp). |
+| `--slot-save-path DIR`, `--prompt-cache FILE` | нет | См. [Кэширование промптов](#кэширование-промптов). |
+| `--api-keys FILE`, `--usage-log FILE` | нет | Клиентские ключи и журнал запросов. См. [HOSTING.md](HOSTING.md). |
 
-- `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
-  again and prefills its whole prompt. Meanwhile the model stays in `/v1/models`, and `/health` answers `200 {"status":
-  "ok", "unloaded": true}`.
-- `--cors-origin http://127.0.0.1:9999` answers a preflight `OPTIONS` with `204` before the key check. Set `--api-key`
-  with it: without a key any page the browser opens may use the server.
+- `--auto-unload 600` освобождает VRAM и память процесса через 600 секунд. Следующий чат-запрос снова загрузит модель
+  и выполнит prefill всего промпта. При этом модель остаётся в `/v1/models`, а `/health` отвечает `200 {"status": "ok", "unloaded": true}`.
+- `--cors-origin http://127.0.0.1:9999` отвечает на preflight-запрос `OPTIONS` кодом `204` до проверки ключа. Обязательно задавайте `--api-key`:
+  без ключа любая открытая в браузере страница сможет использовать сервер.
 
-### Presets
+### Пресеты
 
-`--preset FILE` goes after the command. The file has one `name = value` line per flag, named with `-` or `_`.
+`--preset FILE` указывается после команды. Файл содержит по одной строке `name = value` на флаг, с дефисом `-` или подчёркиванием `_`.
 
 ```toml
 # qwen-32k.toml
@@ -367,272 +366,270 @@ device = [0, 1]
 ```
 
 ```bash
-rustingstrata serve --preset qwen-32k.toml --ctx 8192   # a flag on the command line wins
-rustingstrata calibrate --preset qwen-32k.toml          # writes the tuned chunk, mtp and short into the file
+rustingstrata serve --preset qwen-32k.toml --ctx 8192   # флаг в командной строке имеет приоритет
+rustingstrata calibrate --preset qwen-32k.toml          # записывает подобранные chunk, mtp и short в файл
 ```
 
-- A key that only another command takes is skipped, so one file serves `serve`, `chat` and `calibrate`.
-- A key that is no flag at all is an error. A flag can be set to `true` but not turned off from the file.
-- `calibrate --preset` replaces the lines the file had and keeps the comments.
+- Ключ, применимый только к другой команде, пропускается, поэтому один файл подходит для `serve`, `chat` и `calibrate`.
+- Неизвестный ключ вызывает ошибку. Булев флаг можно включить (`true`), но нельзя выключить через файл.
+- `calibrate --preset` обновляет соответствующие строки в файле, сохраняя комментарии.
 
-### Calibration
+### Калибровка
 
 ```bash
 rustingstrata calibrate --model model.gguf
-rustingstrata calibrate --model ~/models     # every model in the folder and its subfolders
+rustingstrata calibrate --model ~/models     # все модели в каталоге и подкаталогах
 ```
 
-`calibrate` measures the best chunk, draft count and short-prompt threshold. Later runs read them unless flags override.
-The options and the file names are in [CALIBRATION.md](CALIBRATION.md).
+`calibrate` замеряет оптимальный размер чанка, число черновых токенов и порог короткого промпта. Последующие запуски читают эти значения,
+если они не переопределены флагами. Параметры и имена файлов описаны в [CALIBRATION.md](CALIBRATION.md).
 
-The result goes to `~/.cache/rusting_strata`, to `$XDG_CACHE_HOME/rusting_strata` when that is set, or to
-`%LOCALAPPDATA%\rusting_strata` on Windows. In a container, set `XDG_CACHE_HOME` to a mounted path: `docker run --rm`
-otherwise discards the file on exit.
+Результат сохраняется в `~/.cache/rusting_strata`, в `$XDG_CACHE_HOME/rusting_strata`, если переменная задана, или в
+`%LOCALAPPDATA%\rusting_strata` на Windows. В контейнере задайте `XDG_CACHE_HOME` на примонтированный том: иначе `docker run --rm`
+удалит файл при выходе.
 
-## Server API
+## API сервера
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
   -H "Authorization: Bearer secret" -d '{"messages": [{"role": "user", "content": "Hello"}], "stream": true}'
 
-# Claude Code. OpenCode and other agents use the OpenAI address.
+# Claude Code. OpenCode и другие агенты используют адрес формата OpenAI.
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODEL=local \
   ANTHROPIC_SMALL_FAST_MODEL=local claude
 ```
 
-| Route | What it does |
+| Маршрут | Назначение |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
-| `GET /v1/models` | The loaded model first, then every other model the chat page offers. |
-| `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
-| `POST /v1/messages/count_tokens` | Token count of a Messages request. |
-| `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
-| `POST /tokenize`, `POST /detokenize` | As llama-server. |
-| `POST /slots/0?action=save` | Also `restore` and `erase`. See [Slot save and restore](#slot-save-and-restore). |
-| `POST /v1/vram` | See [Lend VRAM](#lend-vram). |
-| `POST /api/load` | See [Chat page](#chat-page). |
-| `POST /api/unload` | Frees the model, as `--auto-unload` does. Also `/models/unload` as llama-server. See below. |
-| `GET /health` | See [HOSTING.md](HOSTING.md). |
+| `POST /v1/chat/completions` | OpenAI chat completions, потоковый или обычный. |
+| `GET /v1/models` | Сначала загруженная модель, затем все остальные модели, доступные на странице чата. |
+| `POST /v1/messages` | Anthropic Messages API: текст, блоки `tool_use` и `tool_result`, ключ в `x-api-key`. |
+| `POST /v1/messages/count_tokens` | Подсчёт токенов запроса Messages. |
+| `GET /props` | Как в llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |
+| `POST /tokenize`, `POST /detokenize` | Как в llama-server. |
+| `POST /slots/0?action=save` | Также `restore` и `erase`. См. [Сохранение и восстановление слотов](#сохранение-и-восстановление-слотов). |
+| `POST /v1/vram` | См. [Временное освобождение VRAM](#временное-освобождение-vram). |
+| `POST /api/load` | См. [Страница чата](#страница-чата). |
+| `POST /api/unload` | Выгружает модель, как `--auto-unload`. Также доступен `/models/unload` (как в llama-server). См. ниже. |
+| `GET /health` | См. [HOSTING.md](HOSTING.md). |
 
-`POST /api/unload` needs the admin key. The body is empty, `{}`, or llama-server's `{"model": "name"}` (the name
-is not checked: one model is loaded at a time). A server with a key also takes a form post. A server without keys
-takes only JSON, so another web page cannot send it from the browser. Requests already running finish first. The
-reply comes after the model is freed: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, with
-`"model":null` when no model was loaded. The next chat request loads the model again, also without `--auto-unload`.
+`POST /api/unload` требует ключ администратора. Тело запроса — пустое, `{}` или `{"model": "name"}` в стиле llama-server (имя
+не проверяется: одновременно загружена только одна модель). Сервер с ключом принимает также form POST. Сервер без ключей
+принимает только JSON, чтобы сторонние веб-страницы не могли отправить запрос из браузера. Уже выполняющиеся запросы завершаются первыми.
+Ответ приходит после освобождения модели: `{"status":"ok","success":true,"unloaded":true,"model":"<name>"}`, либо
+`"model":null`, если модель не была загружена. Следующий чат-запрос снова загрузит модель, даже без `--auto-unload`.
 
-### Request fields
+### Поля запроса
 
-| Field | What it does |
+| Поле | Назначение |
 |---|---|
-| `model` | A name from `/v1/models`: the file name without `.gguf`. Another name than the loaded one switches the model. |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. Greedy when left out. |
-| `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | As the flags in [Sampling](#sampling). |
-| `dry_multiplier`, `dry_base`, `dry_allowed_length` | The DRY sampler. |
-| `max_tokens`, `max_completion_tokens` | Reply limit. Without it and `--max-tokens`, a reply runs until the model stops or the context is full. |
-| `stop`, `n` | `stop` takes up to 16 strings. `n` must be 1. |
-| `logit_bias` | -100 to 100, added to the logits. -100 and `false` ban the token. |
-| `grammar` | llama.cpp's GBNF as a string, such as `root ::= "yes" \| "no"` or `grammars/json.gbnf`. |
-| `response_format` | Makes the reply JSON. |
-| `tools`, `tool_choice` | As in the OpenAI API. `tool_choice: "required"` does not force a call. |
-| `chat_template_kwargs.enable_thinking` | Thinking on or off. Anthropic: `thinking: {"type": "enabled"}` or `{"type": "disabled"}`. |
-| `reasoning_effort` | `"none"` turns thinking off on every model. It has priority over `enable_thinking`. |
-| `thinking_budget`, `chat_template_kwargs.thinking_budget` | Overrides `--thinking-budget`. Anthropic: `thinking.budget_tokens`. |
-| `chat_template_kwargs.preserve_thinking` | Overrides `--preserve-thinking`. |
+| `model` | Имя из `/v1/models`: имя файла без `.gguf`. Имя, отличное от загруженной модели, переключает модель. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Сэмплирование. Без них — жадная генерация (greedy). |
+| `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `penalty_last_n` | Как соответствующие флаги в разделе [Сэмплирование](#сэмплирование). |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length` | Сэмплер DRY. |
+| `max_tokens`, `max_completion_tokens` | Лимит длины ответа. Без него и без `--max-tokens` генерация идёт до остановки модели или заполнения контекста. |
+| `stop`, `n` | `stop` принимает до 16 строк. `n` должно быть равно 1. |
+| `logit_bias` | От -100 до 100, добавляется к логитам. `-100` и `false` запрещают токен. |
+| `grammar` | GBNF-грамматика в формате llama.cpp строкой, например `root ::= "yes" \| "no"` или `grammars/json.gbnf`. |
+| `response_format` | Принудительный вывод ответа в формате JSON. |
+| `tools`, `tool_choice` | Как в OpenAI API. `tool_choice: "required"` не гарантирует вызов инструмента. |
+| `chat_template_kwargs.enable_thinking` | Включение/выключение рассуждений. Для Anthropic: `thinking: {"type": "enabled"}` или `{"type": "disabled"}`. |
+| `reasoning_effort` | `"none"` отключает рассуждения на любой модели. Имеет приоритет над `enable_thinking`. |
+| `thinking_budget`, `chat_template_kwargs.thinking_budget` | Переопределяет `--thinking-budget`. Для Anthropic: `thinking.budget_tokens`. |
+| `chat_template_kwargs.preserve_thinking` | Переопределяет `--preserve-thinking`. |
 
-- `model`: replies in progress end first, and the request is answered after the load. An unknown name is answered by
-  the loaded model. A failed load gets `503` with the reason, and the next chat request loads the model that was there
-  before. With API keys only the admin key sees the other models and switches.
-- `logit_bias` takes the OpenAI object `{"15339": -100}` and llama.cpp's list
-  `[[15339, -100], ["hello", 5], ["hello", false]]`. A text applies to each of its tokens. An unknown token id is a
-  `400`.
-- `grammar`: the reply ends only once the grammar is complete. Thinking is off unless `enable_thinking` turns it on.
-  Then the grammar holds from `</think>` on. A grammar that does not parse is a `400` with the reason.
-- `response_format`: `{"type": "json_object"}` takes any JSON object. `{"type": "json_schema", "json_schema":
-  {"schema": {...}}}` or llama.cpp's `{"type": "json_object", "schema": {...}}` takes JSON that fits the schema.
-  `{"type": "text"}` is the default. With `grammar` in the same request it is a `400`.
-- A schema may use `type` (one or a list), `properties`, `required`, `items`, `enum`, `const`, `anyOf`/`oneOf`,
-  `allOf` of one schema and local `$ref`s (`#/$defs/...`). Lengths, counts, `pattern`, `format` and number bounds are
-  not checked.
-- `/v1/messages` takes neither `grammar` nor `logit_bias`.
-- A request whose last message has role `assistant` and no tool calls continues that message. The reply holds only the
-  new text.
-- A prompt longer than the context gets `400` with `prompt is too long: N tokens, the limit is M (the request exceeds
-  the available context size; raise --ctx)`. Agents such as Pi start their compaction on it.
-- The prompt follows the model's own chat template, rendered like llama.cpp's `--jinja`.
-- Inkling 2 with thinking off makes the reply start with the answer, except in a request that declares tools.
-  Per-model thinking levels are in [MODELS.md](MODELS.md).
-- `POST /tokenize` takes `{"content": "text", "add_special": false, "with_pieces": false}` and gives
-  `{"tokens": [...]}`. With pieces each entry is `{"id", "piece"}`. `POST /detokenize` takes `{"tokens": [...]}` and
-  gives `{"content": "text"}`.
+- `model`: текущие ответы завершаются первыми, затем выполняется запрос после загрузки новой модели. Неизвестное имя обрабатывается
+  уже загруженной моделью. При ошибке загрузки возвращается `503` с причиной, а следующий чат-запрос снова загружает прежнюю модель.
+  При использовании API-ключей видеть другие модели и переключать их может только ключ администратора.
+- `logit_bias` принимает как объект OpenAI `{"15339": -100}`, так и список llama.cpp
+  `[[15339, -100], ["hello", 5], ["hello", false]]`. Строка применяется к каждому из своих токенов. Неизвестный id токена возвращает `400`.
+- `grammar`: генерация завершается только после полного соответствия грамматике. Рассуждения отключены, если не включены через `enable_thinking`.
+  Тогда грамматика действует начиная с `</think>`. Ошибка разбора грамматики возвращает `400` с причиной.
+- `response_format`: `{"type": "json_object"}` принимает любой JSON-объект. `{"type": "json_schema", "json_schema":
+  {"schema": {...}}}` или формат llama.cpp `{"type": "json_object", "schema": {...}}` требует JSON, соответствующий схеме.
+  `{"type": "text"}` используется по умолчанию. Указание одновременно с `grammar` в одном запросе возвращает `400`.
+- Схема поддерживает `type` (один тип или список), `properties`, `required`, `items`, `enum`, `const`, `anyOf`/`oneOf`,
+  `allOf` из одной схемы и локальные `$ref` (`#/$defs/...`). Длины, количества элементов, `pattern`, `format` и числовые границы не проверяются.
+- `/v1/messages` не принимает ни `grammar`, ни `logit_bias`.
+- Запрос, последнее сообщение которого имеет роль `assistant` и не содержит вызовов инструментов, продолжает это сообщение. В ответе приходит только
+  новый текст.
+- Промпт длиннее контекста получает `400` с сообщением `prompt is too long: N tokens, the limit is M (the request exceeds
+  the available context size; raise --ctx)`. Агенты вроде Pi запускают по нему сжатие контекста (compaction).
+- Промпт форматируется по собственному шаблону чата модели аналогично `--jinja` в llama.cpp.
+- Inkling 2 при выключенных рассуждениях начинает ответ сразу с результата, за исключением запросов, объявляющих `tools`.
+  Уровни рассуждений по моделям приведены в [MODELS.md](MODELS.md).
+- `POST /tokenize` принимает `{"content": "text", "add_special": false, "with_pieces": false}` и возвращает
+  `{"tokens": [...]}`. С `with_pieces` каждый элемент имеет вид `{"id", "piece"}`. `POST /detokenize` принимает `{"tokens": [...]}` и
+  возвращает `{"content": "text"}`.
 
-### Replies
+### Ответы
 
-- The reasoning is `reasoning_content` on `/v1/chat/completions`, and a `thinking` block before the `text` block on
-  `/v1/messages`. Streamed, its pieces are `thinking_delta`s, and it stops after an empty `signature_delta`.
-- Tool calls come back as `tool_calls` with `finish_reason: "tool_calls"`. A streamed chat sends each call's name as
-  soon as the model writes it. Models with `<function=..>` calls (Qwen3.5, Qwen3.6, Qwen3 Coder) also stream a string
-  argument as it is written. Other formats and the Messages API send the arguments when the call is complete.
-- Each reply carries `usage` and llama-server's `timings` block: `prompt_n`, `prompt_ms`, `prompt_per_second`,
-  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap shows the speeds from it.
-- A streamed reply sends its response head before the prompt runs. While the prompt runs, and while a tool call is
-  held back, it sends the SSE comment `: keep-alive` every 15 s.
+- Рассуждения возвращаются в поле `reasoning_content` на `/v1/chat/completions` и в блоке `thinking` перед блоком `text` на
+  `/v1/messages`. В потоковом режиме фрагменты идут как `thinking_delta`, завершаясь пустым `signature_delta`.
+- Вызовы инструментов возвращаются в `tool_calls` с `finish_reason: "tool_calls"`. Потоковый чат отправляет имя каждого вызова
+  сразу после того, как модель его напишет. Модели с вызовами `<function=..>` (Qwen3.5, Qwen3.6, Qwen3 Coder) также передают строковые
+  аргументы потоком по мере генерации. Остальные форматы и Messages API отправляют аргументы после завершения вызова.
+- Каждый ответ содержит `usage` и блок `timings` в стиле llama-server: `prompt_n`, `prompt_ms`, `prompt_per_second`,
+  `predicted_n`, `predicted_ms`, `predicted_per_second`, `cache_n`. llama-swap отображает скорость по этим полям.
+- Потоковый ответ отправляет заголовки до начала обработки промпта. Во время prefill и во время удержания вызова инструмента
+  каждые 15 с отправляется SSE-комментарий `: keep-alive`.
 
-### Parallel requests
+### Параллельные запросы
 
-The server answers one request at a time. `serve --parallel N` (GPU) decodes up to N together. Measured speeds are in
-[HOSTING.md](HOSTING.md).
+По умолчанию сервер отвечает на один запрос за раз. `serve --parallel N` (GPU) декодирует до N запросов одновременно.
+Замеры скорости приведены в [HOSTING.md](HOSTING.md).
 
-- MTP drafts are off with `--parallel`. `--parallel` is lowered to the slots that fit in VRAM.
-- For a model without experts each slot's KV cache starts at 512 tokens and doubles when needed, up to `--ctx`. A
-  request whose cache cannot grow for lack of VRAM fails alone, or with `STRATA_KV_WINDOW=1` keeps a sliding window
-  (see [K/V cache](#kv-cache)).
-- From 4 requests decoding at once (16 for a model with experts), one batched forward runs them. Greedy output under
-  load can then differ at near-ties from the same request run alone.
-- An image request (`--mmproj`) takes a slot too. See [VISION.md](VISION.md).
+- С `--parallel` черновики MTP отключены. `--parallel` снижается до числа слотов, помещающихся в VRAM.
+- Для моделей без экспертов KV-кэш каждого слота начинается с 512 токенов и удваивается по мере надобности вплоть до `--ctx`.
+  Запрос, чей кэш не может вырасти из-за нехватки VRAM, завершается ошибкой индивидуально, либо с `STRATA_KV_WINDOW=1` использует скользящее окно
+  (см. [Кэш K/V](#кэш-kv)).
+- Начиная с 4 одновременно декодируемых запросов (16 для моделей с экспертами) они объединяются в один пакетный проход (batched forward).
+  Жадный вывод под нагрузкой при этом может отличаться в спорных точках от одиночного запуска того же запроса.
+- Запрос с изображением (`--mmproj`) также занимает слот. См. [VISION.md](VISION.md).
 
-### Models outside the main engine
+### Модели вне основного движка
 
-Inkling 2, Hy4, GLM, DeepSeek, Kolibri and Gemma 4 run on their own code path, with these limits. Per-model detail is
-in [MODELS.md](MODELS.md).
+Inkling 2, Hy4, GLM, DeepSeek, Kolibri и Gemma 4 выполняются на отдельном пути кода со следующими ограничениями. Подробности по моделям
+в [MODELS.md](MODELS.md).
 
-- One request at a time. A streamed chat that waits gets its response head after 10 s in the queue, then
-  `: keep-alive` every 15 s. A refusal after that head is one `data: {"error": ...}` line.
-- Greedy. `logit_bias` and `grammar` work. Inkling 2 also samples (`temperature`, `top_k`, `top_p`, `min_p`, `seed`).
-  A seed repeats its text only with `STRATA_FIXED_EXPERTS=1`.
-- `/v1/chat/completions` only, no `/v1/messages`. Tool calls are sent at the end.
-- The slot endpoints and `/v1/vram` answer 501. `calibrate` measures their prefill chunk only.
+- Только один запрос за раз. Потоковый чат, ожидающий очереди, получает заголовки ответа через 10 с ожидания, затем
+  `: keep-alive` каждые 15 с. Отказ после отправки заголовков приходит одной строкой `data: {"error": ...}`.
+- Жадная генерация. Работают `logit_bias` и `grammar`. Inkling 2 также поддерживает сэмплирование (`temperature`, `top_k`, `top_p`, `min_p`, `seed`).
+  Повторение текста по `seed` гарантируется только с `STRATA_FIXED_EXPERTS=1`.
+- Только `/v1/chat/completions`, без `/v1/messages`. Вызовы инструментов отправляются целиком в конце.
+- Эндпоинты слотов и `/v1/vram` возвращают 501. `calibrate` замеряет для них только размер чанка prefill.
 
-## Prompt caching
+## Кэширование промптов
 
-When a request repeats the previous request's messages and adds new ones, only the new part is prefilled. The reply
-reports it as `usage.prompt_tokens_details.cached_tokens`.
+Если новый запрос повторяет сообщения предыдущего запроса и добавляет новые, prefill выполняется только для новой части.
+В ответе это отражается в `usage.prompt_tokens_details.cached_tokens`.
 
-- Qwen3.6's template drops the think block of earlier replies, which forces a full prefill on each new user message.
-  RustingStrata keeps those blocks by default. `--preserve-thinking false` follows the template.
-- A request with another history, such as an agent's side request for a title, parks the conversation in host memory
-  (`--cache-ram`). The next request that continues it takes it back.
-- `--prompt-cache FILE` keeps the last conversation and the newest 4 parked ones over a restart. The file is only read
-  by the same model, `--kv` and device split, so give each model its own file. With `--cache-ram 0` it parks up to
-  2048 MB.
-- With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
+- Шаблон Qwen3.6 удаляет блок `think` из прошлых ответов, что заставляет заново прогонять prefill при каждом новом сообщении пользователя.
+  RustingStrata по умолчанию сохраняет эти блоки. `--preserve-thinking false` следует поведению шаблона.
+- Запрос с другой историей (например, побочный запрос агента на генерацию заголовка) откладывает (паркует) текущий диалог в память хоста
+  (`--cache-ram`). Следующий запрос, продолжающий его, забирает его обратно.
+- `--prompt-cache FILE` сохраняет последний диалог и 4 новейших отложенных диалога между перезапусками. Файл читается только
+  той же моделью с теми же `--kv` и распределением по устройствам, поэтому задавайте каждой модели свой файл. При `--cache-ram 0`
+  он паркует до 2048 МБ.
+- При использовании клиентских ключей каждый ключ переиспользует только собственные кэшированные диалоги. См. [HOSTING.md](HOSTING.md).
 
-### Slot save and restore
+### Сохранение и восстановление слотов
 
-`serve --slot-save-path DIR` turns on llama-server's slot endpoints. They need the admin key and the main engine on
-the GPU. Without the flag they answer 501.
+`serve --slot-save-path DIR` включает эндпоинты слотов в стиле llama-server. Они требуют ключ администратора и основной движок на GPU.
+Без флага возвращают 501.
 
-| Request | Result |
+| Запрос | Результат |
 |---|---|
-| `POST /slots/0?action=save` with `{"filename": "a.bin"}` | Writes slot 0's cached prompt to `DIR/a.bin`. Answers `n_saved`, `n_written`, `timings.save_ms`. |
-| `?action=restore` with the same body | Reads it back. Answers `n_restored`, `n_read`, `timings.restore_ms`. |
-| `?action=erase` | Drops it. Answers `n_erased`. |
+| `POST /slots/0?action=save` с `{"filename": "a.bin"}` | Записывает кэшированный промпт слота 0 в `DIR/a.bin`. Возвращает `n_saved`, `n_written`, `timings.save_ms`. |
+| `?action=restore` с тем же телом | Считывает его обратно. Возвращает `n_restored`, `n_read`, `timings.restore_ms`. |
+| `?action=erase` | Удаляет файл. Возвращает `n_erased`. |
 
-The next request whose prompt starts with the restored tokens prefills only the rest, even after a restart. A file is
-only read by the same model, `--kv` and device split. A file name is letters, digits, `-`, `_` and `.`, with no
-folder. Under `--parallel` the slot ids are 0 to N-1, and a slot that is answering a request is refused.
+Следующий запрос, промпт которого начинается с восстановленных токенов, прогоняет prefill только для остатка, даже после перезапуска сервера.
+Файл читается только той же моделью с теми же `--kv` и разбиением по устройствам. Имя файла может содержать только буквы, цифры, `-`, `_` и `.`,
+без указания каталога. При `--parallel` id слотов — от 0 до N-1; слот, выполняющий запрос в данный момент, отклоняется.
 
-### Lend VRAM
+### Временное освобождение VRAM
 
-`POST /v1/vram` with `{"reserve_mib": N}` shrinks or grows the expert cache until N MiB of the card are free, counting
-what every program holds. It needs the admin key and the main engine. `null` or `{}` goes back to the `--vram-margin`
-the model loaded with.
+`POST /v1/vram` с `{"reserve_mib": N}` сжимает или расширяет кэш экспертов так, чтобы на карте оставалось свободно N МиБ памяти,
+с учётом памяти, занятой всеми программами. Требуется ключ администратора и основной движок. `null` или `{}` возвращает `--vram-margin`,
+с которым модель загружалась.
 
-- Experts that lose their slot run on the CPU, so answers go on, slower.
-- The answer has `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
-  `expert_cache_full_mib`, `vram_free_mib` and a `devices` list, or 400 with the reason.
-- `mapped: true` (`STRATA_MAP_EXPERTS`, see [HIP.md](HIP.md#integrated-gpus)) means the experts are read in place
-  and there are no slots to resize: the call is a no-op and only reports the memory still free.
-- The cache never goes below its floor, so check `vram_free_mib` against the reserve.
-- An error after the old slots are freed leaves the cache unusable. Load the model again.
-- The request follows PolyStrata's `POST /v1/vram`.
+- Эксперты, лишившиеся слота, выполняются на CPU, поэтому сервер продолжает отвечать, но медленнее.
+- Ответ содержит `status`, `reserve_mib`, `mapped`, `expert_slots`, `expert_slots_full`, `expert_cache_mib`,
+  `expert_cache_full_mib`, `vram_free_mib` и список `devices`, либо 400 с причиной ошибки.
+- `mapped: true` (`STRATA_MAP_EXPERTS`, см. [HIP.md](HIP.md#интегрированные-gpu)) означает, что эксперты читаются на месте (in place),
+  слотов для изменения размера нет: вызов ничего не меняет и просто сообщает объём свободной памяти.
+- Кэш никогда не опускается ниже минимального порога, поэтому сверяйте `vram_free_mib` с запрошенным резервом.
+- Ошибка после освобождения старых слотов делает кэш непригодным. Перезагрузите модель.
+- Запрос соответствует формату `POST /v1/vram` из PolyStrata.
 
-## Several GPUs
+## Несколько GPU
 
 ```bash
 rustingstrata serve --model model.gguf --gpu --device 0,1 --split 30,70
 ```
 
-`--device 0,1` splits the layers over the cards in proportion to their free VRAM, so more experts stay in VRAM. The
-cards run one after the other: one request gets more memory, not twice the speed of one card.
+`--device 0,1` делит слои между картами пропорционально их свободной VRAM, чтобы в VRAM поместилось больше экспертов.
+Карты работают последовательно одна за другой: один запрос получает больше памяти, но не удвоенную скорость одной карты.
 
-- `--split 30,70` (or `STRATA_SPLIT`) sets the share of the layers per card by hand, in `--device` order. Use it when
-  one card is slower or sits on a slow PCIe link. The load prints each card's layers and its host-to-VRAM copy rate.
-- An index is the same card on both backends. NVIDIA cards come first, as CUDA counts them: by default the fastest
-  first, which is not the order of `nvidia-smi`. Then the other Vulkan devices, dedicated before integrated. The load
-  prints the card of every index (`cuda device 1: ...` or `vulkan device 1: ...`).
-- The MTP head runs on the last device. EAGLE3 heads decode without drafts on a split.
-- `--backend hip` runs one device and refuses `--device 0,1`.
-- `calibrate` ignores `--split` with a note. Each device order has its own file (`strata-<model>-dev0-1.json`,
-  `-dev1-0.json`), so calibrate `--device 1,0` too to compare orders.
-- AMD cards clock down while the other card works. The fix is in [AMD.md](AMD.md). It took a two-card split from 44 to
-  57 tok/s in one report.
+- `--split 30,70` (или `STRATA_SPLIT`) вручную задаёт долю слоёв на карту в порядке `--device`. Используйте его, если одна карта
+  медленнее или подключена по медленному слоту PCIe. При загрузке выводятся слои каждой карты и скорость копирования из хоста в VRAM.
+- Индексы карт совпадают в обоих бэкендах. Первыми идут карты NVIDIA (как их нумерует CUDA: по умолчанию самая быстрая первая,
+  что не совпадает с порядком `nvidia-smi`). Далее идут остальные устройства Vulkan, дискретные перед встроенными. При загрузке
+  выводится модель карты для каждого индекса (`cuda device 1: ...` или `vulkan device 1: ...`).
+- MTP-голова работает на последнем устройстве. Головы EAGLE3 при разделении по картам декодируют без черновиков.
+- `--backend hip` работает только на одном устройстве и отклоняет `--device 0,1`.
+- `calibrate` игнорирует `--split` с уведомлением. У каждого порядка устройств свой файл (`strata-<model>-dev0-1.json`,
+  `-dev1-0.json`), поэтому откалибруйте также `--device 1,0`, чтобы сравнить порядок.
+- Карты AMD сбрасывают частоты, пока работает другая карта. Решение описано в [AMD.md](AMD.md). В одном отчёте это ускорило
+  конфигурацию с двумя картами с 44 до 57 tok/s.
 
-### Inkling 2 on several GPUs
+### Inkling 2 на нескольких GPU
 
-`--device 0,1` is opt-in for Inkling 2: the default is one card, even on a machine with two. With two cards the 24
-expert layers are placed as whole slabs, and the load line says how many and where. The attention and the tail stay on
-GPU 0. The kernel switches are in the [variable table](#test-and-tuning-variables).
+`--device 0,1` для Inkling 2 включается явно: по умолчанию используется одна карта даже на машине с двумя. На двух картах 24 слоя экспертов
+размещаются целыми блоками (slabs), а при загрузке выводится, сколько их и на какой карте. Внимание и хвост остаются на GPU 0.
+Переключатели кернелов приведены в [таблице переменных](#переменные-для-тестирования-и-настройки).
 
-## Page cache
+## Кэш страниц
 
-Experts that do not fit in VRAM are read from the GGUF through the page cache.
+Эксперты, не поместившиеся в VRAM, читаются из GGUF через кэш страниц ОС.
 
-| Case | What to do |
+| Случай | Что делать |
 |---|---|
-| ZFS with `primarycache=metadata` | Every run reads the experts from disk again. Use a file system that caches data, or a tmpfs copy. |
-| btrfs with `compress` (the CachyOS default) | A model larger than RAM had about double the CPU expert time per token against XFS. The load prints a note. Copy the model into a folder marked `chattr +m` or `chattr +C` first, or onto another file system. |
-| Network file system (SMB, NFS, a FUSE mount) | The file is not read ahead. `STRATA_PRELOAD=1` reads it ahead all the same. |
-| Docker inside an LXC container | The memory limit is not visible. Give the Docker container its own `--memory`, or set `STRATA_PRELOAD=0` and, on ZFS, `STRATA_DIRECT_ROWS=1`. |
+| ZFS с `primarycache=metadata` | Каждый запуск читает экспертов с диска заново. Используйте файловую систему с кэшированием данных или копию в tmpfs. |
+| btrfs с `compress` (по умолчанию в CachyOS) | На модели больше RAM время CPU-экспертов на токен было примерно вдвое выше, чем на XFS. При загрузке выводится уведомление. Сначала скопируйте модель в каталог с атрибутом `chattr +m` или `chattr +C` либо на другую ФС. |
+| Сетевая файловая система (SMB, NFS, FUSE) | Файл заранее не считывается. `STRATA_PRELOAD=1` принудительно включает предварительное чтение. |
+| Docker внутри LXC-контейнера | Лимит памяти не виден. Задайте Docker-контейнеру собственный `--memory`, либо установите `STRATA_PRELOAD=0` и, на ZFS, `STRATA_DIRECT_ROWS=1`. |
 
-- Model files that fit in RAM with 4 GiB to spare are read into the page cache in the background from the start. On
-  Linux the RAM is the cgroup's memory limit when that is lower: a container, or a systemd unit with `MemoryMax`.
-- A file that holds only the Qwen3.8 Flash-Next n-gram table (27 GB) does not count toward the size. On ZFS, when the
-  model does not fit in RAM, the rows of that table are read with `O_DIRECT`.
-- A model that does not fit is not read ahead, so `serve` runs one untimed 512-token prefill at load for every model
-  with routed experts. The log says `warm-up: ... s`.
-- `STRATA_HUGEPAGE=1` made decode slower on a model larger than RAM (about 69-78 against 115 tok/s). Leave it off there.
+- Файлы моделей, помещающиеся в RAM с запасом 4 ГиБ, считываются в кэш страниц в фоне сразу при запуске. В Linux
+  под RAM понимается лимит памяти cgroup, если он ниже: контейнер или systemd-юнит с `MemoryMax`.
+- Файл, содержащий только n-граммную таблицу Qwen3.8 Flash-Next (27 ГБ), в этот размер не засчитывается. На ZFS, когда
+  модель не помещается в RAM, строки этой таблицы читаются с `O_DIRECT`.
+- Модель, которая не помещается в память, не предзагружается, поэтому `serve` при загрузке выполняет один незамеряемый prefill
+  на 512 токенов для каждой модели с маршрутизируемыми экспертами. В логе появляется `warm-up: ... s`.
+- `STRATA_HUGEPAGE=1` замедлял декодирование на модели больше RAM (около 69–78 против 115 tok/s). В этом случае оставляйте его выключенным.
 
-## Test and tuning variables
+## Переменные для тестирования и настройки
 
-| Variable | What it does |
+| Переменная | Назначение |
 |---|---|
-| `STRATA_ATT_GQA_MIN=N` | GPU decode attention switches to its long-context kernel at position N (default 2048; 0 = always). A test for drivers that print garbage from about 2048 tokens on. On AMD cards with the AMD driver (not RADV) decode never switches to the long-context kernel; setting this variable turns that off. |
-| `STRATA_CPU_PREFILL_CHUNK` | Tokens per `--fast-cpu` prefill chunk (default 32). |
-| `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: the shared integer path also for the Q and IQ types with their own kernels. |
-| `STRATA_PTQ1_REPACK=0` | Keeps the file's PTQ1_0 layout: no RAM copy, slower. |
-| `STRATA_AVX512=1` | AVX-512 kernels for CPU experts, in a build for a CPU with AVX-512 VNNI and VBMI. Not in the release binaries. Greedy output can change at a near tie. |
-| `STRATA_TQ_F32=1` | f32 kernel for the CPU experts of trellis files (Gyro TQ2_T, TQK6, TQK7). Slower, and greedy output differs. |
-| `STRATA_DFLASH_Q8=1` | Writes and reads `model-dflash-q8_0.gguf` for a converted DFlash draft. |
-| `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Converts the DFlash checkpoint again. Fixes the DFlash block size. |
-| `STRATA_BATCH_MIN` | Requests decoding at once from which `--parallel` uses the batched forward. |
-| `STRATA_VISION_CPU=1` | Keeps the image encoder on the CPU with `--gpu`. See [VISION.md](VISION.md). |
-| `STRATA_VERBOSE=1` | Prints the developer lines: what the driver offers, memory details, worker counters. Add them to a bug report. |
-| `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
-| `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
-| `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
-| `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
-| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA only. See [KV cache in host RAM](#kv-cache-in-host-ram). |
-| `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
-| `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
-| `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |
-| `STRATA_HA_PROF=1` | Prints the CPU attention's time per call every 320 calls. |
-| `STRATA_COLD_KEEP=1` | Marks bytes copied to VRAM reclaimable instead of dropping them from the page cache. |
-| `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
-| `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
-| `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |
-| `STRATA_INKLING2_MODEL` | Path to the GGUF for `tests/inkling2_forward.rs` only. |
+| `STRATA_ATT_GQA_MIN=N` | Декодирование внимания на GPU переключается на кернел длинного контекста на позиции N (по умолчанию 2048; 0 = всегда). Тест для драйверов, выводящих мусор примерно после 2048 токенов. На картах AMD с драйвером AMD (не RADV) декодирование никогда не переключается на кернел длинного контекста; установка этой переменной отключает такое поведение. |
+| `STRATA_CPU_PREFILL_CHUNK` | Токенов в одном чанке prefill для `--fast-cpu` (по умолчанию 32). |
+| `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: общий целочисленный путь также для типов Q и IQ, имеющих собственные кернелы. |
+| `STRATA_PTQ1_REPACK=0` | Сохраняет раскладку PTQ1_0 из файла: без копии в RAM, медленнее. |
+| `STRATA_AVX512=1` | Кернелы AVX-512 для CPU-экспертов в сборке под CPU с AVX-512 VNNI и VBMI. Отсутствуют в релизных бинарниках. Жадная генерация может меняться в спорных точках. |
+| `STRATA_TQ_F32=1` | Кернел f32 для CPU-экспертов trellis-файлов (Gyro TQ2_T, TQK6, TQK7). Медленнее, и жадный вывод отличается. |
+| `STRATA_DFLASH_Q8=1` | Записывает и читает `model-dflash-q8_0.gguf` для сконвертированной черновой модели DFlash. |
+| `STRATA_DFLASH_RECONVERT=1`, `STRATA_DFLASH_BLOCK=N` | Повторно конвертирует чекпоинт DFlash. Фиксирует размер блока DFlash. |
+| `STRATA_BATCH_MIN` | Число одновременно декодируемых запросов, начиная с которого `--parallel` переходит на пакетный проход. |
+| `STRATA_VISION_CPU=1` | Оставляет кодировщик изображений на CPU при использовании `--gpu`. См. [VISION.md](VISION.md). |
+| `STRATA_VERBOSE=1` | Выводит отладочные строки для разработчиков: возможности драйвера, детали памяти, счётчики воркеров. Прикладывайте их к баг-репортам. |
+| `STRATA_WARMUP=0` | Пропускает разогревочный prefill в `serve`. |
+| `STRATA_PRELOAD` | `1` принудительно включает фоновое чтение файлов модели, `0` — отключает. |
+| `STRATA_DIRECT_ROWS` | `1` читает строки n-граммной таблицы с `O_DIRECT` на любой ФС, `0` — никогда. |
+| `STRATA_HUGEPAGE=1` | Запрашивает огромные страницы (huge pages) при отображении модели в память. |
+| `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | KV-кэш в RAM хоста: все слои внимания или начиная с блока N (отсчёт с 0). Только CUDA. См. [KV-кэш в оперативной памяти хоста](#kv-кэш-в-оперативной-памяти-хоста). |
+| `STRATA_HA_THREADS=N` | Потоки CPU для декодирования внимания по KV-кэшу в RAM хоста. По умолчанию: все логические ядра. |
+| `STRATA_HA_NO_STAGE=1` | Prefill читает KV-кэш из RAM хоста по PCIe вместо копирования в VRAM. |
+| `STRATA_HA_MAILBOX=1` | Внимание на CPU ожидает в spin-потоке вместо host-функции потока CUDA (по замерам скорость та же). |
+| `STRATA_HA_PROF=1` | Печатает время вызова внимания на CPU каждые 320 вызовов. |
+| `STRATA_COLD_KEEP=1` | Помечает байты, скопированные в VRAM, как пригодные для освобождения, вместо их немедленного сброса из кэша страниц. |
+| `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | Настройки адаптивного размещения экспертов в `serve` по ходу ответа. По умолчанию: 16 перестановок каждые 16 токенов. |
+| `STRATA_PREFILL_PROTECT=0` | Разрешает промпту свободно переставлять экспертов. По умолчанию промпт в `serve` может переместить не более 10% слотов экспертов. |
+| `STRATA_RESET_COUNTS=1` | Включает это поведение `serve` для остальных команд. |
+| `STRATA_INKLING2_MODEL` | Путь к GGUF-файлу только для теста `tests/inkling2_forward.rs`. |
 
 Inkling 2:
 
-| Variable | Default | What it does |
+| Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `STRATA_DS_FAST_KERNELS` | `auto` | `auto`: fast kernels only with more than one device. `1` forces them on one card, `0` off on two. |
-| `STRATA_DS_PLAIN_FIRST` | unset; `chat`/`serve`/`bench` set `1` | Keeps the plain weights on GPU 0. |
-| `STRATA_DS_PF_TOKENS` | 2048 one card, 512 two | Tokens of one prompt chunk (at most 2048). |
-| `STRATA_DS_KV_TOKENS` | `--ctx` | KV rows GPU 0 must still be able to take before it gives up a slab. |
-| `STRATA_DS_PROF` | unset | Prints `inkling2: preloaded N/24 ...` and the per-chunk profile. |
-| `STRATA_DS_NO_AFFINITY` | unset | Picks the GPU per expert instead of per stacked tensor. |
-| `STRATA_DS_NO_SEG_GRAPH` | unset | Does not capture the segmented decode graph. |
-| `STRATA_CTRL_TILE` | follows `FAST_KERNELS` | `0` forces the per-token controllers. |
-| `STRATA_DS_ATTN_OLD`, `STRATA_DS_ATTN_KP4` | off | `1` selects the old, or the four-query, attention kernels. `OLD` wins over the Q8 switches. |
-| `STRATA_DS_ATTN_Q8_SHARED`, `STRATA_DS_ATTN_Q8_HD128` | on | CUDA Q8 attention kernels for head dimension 128, prefill and decode. `0` turns one off. |
+| `STRATA_DS_FAST_KERNELS` | `auto` | `auto`: быстрые кернелы только при наличии более одного устройства. `1` включает их принудительно на одной карте, `0` отключает на двух. |
+| `STRATA_DS_PLAIN_FIRST` | не задана; `chat`/`serve`/`bench` ставят `1` | Держит обычные веса на GPU 0. |
+| `STRATA_DS_PF_TOKENS` | 2048 на одной карте, 512 на двух | Токенов в одном чанке промпта (не более 2048). |
+| `STRATA_DS_KV_TOKENS` | `--ctx` | Строк KV, которые GPU 0 ещё должен вмещать, прежде чем отдать блок (slab). |
+| `STRATA_DS_PROF` | не задана | Печатает `inkling2: preloaded N/24 ...` и профиль по чанкам. |
+| `STRATA_DS_NO_AFFINITY` | не задана | Выбирает GPU для каждого эксперта отдельно, а не для всего составного тензора. |
+| `STRATA_DS_NO_SEG_GRAPH` | не задана | Отключает захват сегментированного графа декодирования. |
+| `STRATA_CTRL_TILE` | следует за `FAST_KERNELS` | `0` принудительно включает по-токенные контроллеры. |
+| `STRATA_DS_ATTN_OLD`, `STRATA_DS_ATTN_KP4` | выкл | `1` выбирает старые кернелы внимания или кернелы на четыре запроса. `OLD` имеет приоритет над переключателями Q8. |
+| `STRATA_DS_ATTN_Q8_SHARED`, `STRATA_DS_ATTN_Q8_HD128` | вкл | Кернелы внимания CUDA Q8 для размерности головы 128, prefill и decode. `0` отключает соответствующий кернел. |

@@ -2,98 +2,90 @@
 
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 
-RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
-that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
-step and no ggml, and it has a chat page and an OpenAI-compatible server.
+RustingStrata — это движок инференса GGUF-моделей на чистом Rust, созданный для MoE-моделей, которые не помещаются в VRAM. Эксперты, не поместившиеся в видеопамять, выполняются на CPU одновременно с работой GPU. Работает на CUDA и Vulkan без этапа сборки C++ и без ggml, включает встроенный веб-чат и OpenAI/Anthropic-совместимый сервер.
 
-Supported models: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Recursive Flint, Gemma 4,
-DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 and Ternary Bonsai 2. The GGUF
-types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
+Форк [`st0rer/RustingStrata`](https://github.com/st0rer/RustingStrata) дополнительно оптимизирован под NVIDIA CMP 50HX 20 ГБ (Turing `sm_75`, `turing_i8` INT8 Tensor Cores + `lop3.b32` + Marlin `f16x2` KV + разблокированный PCIe Gen2 x16), Intel Xeon E5-2696 v3 (18C/36T Haswell AVX2/FMA, 4-канальная DDR3-1866 4Rx4, `dot2_*`, `FTZ/DAZ`) и CachyOS Linux (`MADV_POPULATE_READ`, 2 МБ THP, изоляция Core 0), а также модели **Qwen 4**, **Qwen Flash Next** и **Inkling 2**.
 
-Version 1.7.0.
+Поддерживаемые модели: Qwen3, Qwen3-Next, Qwen3.5/3.6, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Recursive Flint, Gemma 4, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-flash, Inkling 2 Mini, Kolibri 1.1, GigaChat 4 и Ternary Bonsai 2. Поддерживаемые типы GGUF и заметки по каждой модели описаны в [docs/MODELS.md](docs/MODELS.md).
 
-## Numbers
+Версия 1.7.0.
 
-Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same
-file. Neither file fits in VRAM.
+## Результаты производительности
+
+Qwen3.6-35B-A3B на RTX 3060 12 ГБ (Ryzen 5 7600X, 32 ГБ RAM), CUDA, greedy, в сравнении с `llama.cpp`, настроенным под тот же файл. Ни один из файлов целиком не помещается в VRAM.
 
 | | RustingStrata | llama.cpp |
 |---|---|---|
-| UD-Q5_K_M (25.2 GiB), decode after a 4K prompt | **80.5 tok/s** | 64.4 |
-| UD-Q5_K_M, prefill of a 4K prompt | **1530 tok/s** | 1118-1122 |
-| UD-Q2_K_XL (11.7 GiB), decode after a 4K prompt | **113.4 tok/s** | 66.5 |
-| UD-Q2_K_XL, prefill of a 4K prompt | 2216 tok/s | ~2236 |
+| UD-Q5_K_M (25.2 GiB), генерация (decode) после 4K-промпта | **80.5 tok/s** | 64.4 |
+| UD-Q5_K_M, обработка (prefill) 4K-промпта | **1530 tok/s** | 1118-1122 |
+| UD-Q2_K_XL (11.7 GiB), генерация (decode) после 4K-промпта | **113.4 tok/s** | 66.5 |
+| UD-Q2_K_XL, обработка (prefill) 4K-промпта | 2216 tok/s | ~2236 |
 
-### Many users at once
+### Многопользовательский режим
 
-`serve --parallel N` decodes the requests together in one batched forward (CUDA). The table is total decode tok/s on
-the same machine. The load script is `tools/loadtest.py`: N streamed chats at once, 128 reply tokens each, greedy.
+`serve --parallel N` декодирует запросы одновременно в одном батчевом проходе (CUDA). В таблице показана суммарная скорость генерации (`tok/s`) на той же машине. Нагрузочный скрипт — `tools/loadtest.py`: N потоковых чатов одновременно, по 128 токенов ответа, greedy.
 
-| Clients | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
+| Клиенты | Qwen3-4B, RustingStrata (Q4_K_M) | Qwen3-4B, vLLM 0.33 (bf16) | Qwen3.6-35B-A3B UD-Q5_K_M, RustingStrata |
 |---:|---:|---:|---:|
 | 1 | 91.3 | 36.7 | 49.0 |
 | 4 | 228.1 | 139.9 | 88.9 |
 | 16 | 799.0 | 520.1 | 100.7 |
 | 64 | 1698 | 1688-1765 | 129.3 |
 
-- vLLM runs bf16 weights and RustingStrata runs Q4_K_M, so the Qwen3-4B columns are not like for like.
-- The 27 GB MoE file does not fit on the 12 GB card, so vLLM was not run on it.
-- The MoE column moves by about 30% between runs on this machine.
+- vLLM использует веса `bf16`, а RustingStrata — `Q4_K_M`, поэтому столбцы для Qwen3-4B не являются прямым сравнением при равной квантизации.
+- MoE-файл размером 27 ГБ не помещается на карту с 12 ГБ памяти, поэтому vLLM на нём не запускался.
+- Показатели в столбце MoE колеблются примерно на 30% между запусками на этой машине.
 
-The method, Vulkan, the other models and the quality checks are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Методика тестирования, результаты Vulkan, остальные модели и проверки качества приведены в [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-## Install
+## Установка
 
 ```powershell
-# Windows: installs to %LOCALAPPDATA%\Programs\RustingStrata, adds it to PATH, makes a Start menu entry
+# Windows: устанавливает в %LOCALAPPDATA%\Programs\RustingStrata, добавляет в PATH и создаёт ярлык в меню «Пуск»
 irm https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.ps1 | iex
 ```
 
 ```bash
-# Linux x86_64: installs to ~/.local/bin
+# Linux x86_64: устанавливает в ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/RustingStudio/RustingStrata/main/install.sh | sh
 
-# Arch Linux (AUR)
+# Arch Linux / CachyOS (AUR)
 yay -S rustingstrata-bin
 
-# From source (Rust 2024 edition; on Windows install the Visual Studio C++ Build Tools first)
-cargo build --release    # the binary is target/release/rustingstrata
+# Сборка из исходников (Rust 2024 edition; на Windows сначала установите Visual Studio C++ Build Tools)
+cargo build --release    # бинарник: target/release/rustingstrata
 ```
 
-Binaries are also on the [releases page](https://github.com/RustingStudio/RustingStrata/releases).
+Готовые бинарные файлы также доступны на [странице релизов](https://github.com/RustingStudio/RustingStrata/releases).
 
-`rustingstrata update` replaces the binary with the newest release. `rustingstrata update --check` only says whether
-one is out, and `serve` prints a line at start when one is. A binary from a package manager (the AUR package) is
-updated with that package manager.
+`rustingstrata update` заменяет бинарник на новейший релиз. `rustingstrata update --check` только проверяет наличие обновления, а `serve` при старте выводит уведомление, если вышла новая версия. Бинарник из пакетного менеджера (пакет AUR) обновляется через тот же пакетный менеджер.
 
-### GPU requirements
+### Требования к GPU
 
-`--gpu` picks CUDA when it loads, else Vulkan. `--backend cuda`, `--backend vulkan` or `--backend hip` chooses one.
+Флаг `--gpu` выбирает CUDA, если она загружается, иначе Vulkan. Флаги `--backend cuda`, `--backend vulkan` и `--backend hip` задают бэкенд явно.
 
-| Backend | Needs |
+| Бэкенд | Требования |
 |---|---|
-| CUDA | An NVIDIA driver with the CUDA NVRTC library. Volta (sm_70), Turing (sm_75) and Ampere or newer (sm_80+). |
-| Vulkan | A Vulkan 1.3 driver with shaderFloat64, int8/16/64 and subgroup size 32 or a fixed 64. |
-| HIP | A ROCm runtime with hiprtc (`libamdhip64.so`, `libhiprtc.so`). Experimental: see [docs/HIP.md](docs/HIP.md). |
+| CUDA | Драйвер NVIDIA с библиотекой CUDA NVRTC. Volta (`sm_70`), Turing (`sm_75`), Ampere и новее (`sm_80+`). |
+| Vulkan | Драйвер Vulkan 1.3 с `shaderFloat64`, `int8`/`16`/`64` и размером подгруппы 32 или фиксированным 64. |
+| HIP | Среда ROCm с `hiprtc` (`libamdhip64.so`, `libhiprtc.so`). Экспериментально: см. [docs/HIP.md](docs/HIP.md). |
 
-- The first CUDA run compiles the kernels (~15 s) and caches them. HIP compiles for the card's `gfx` target on first
-  use.
-- CUDA 13 dropped Volta, so a V100 needs the 12.x toolkit. Pascal and older cards use Vulkan.
-- NVRTC is found by name: `libnvrtc.so`, or `nvrtc64_130_0.dll` or `nvrtc64_120_0.dll` on Windows (on `PATH` or
-  under `%CUDA_PATH%\bin`). `STRATA_NVRTC` names another file. Without NVRTC the run falls back to Vulkan.
-- A Vulkan driver without one of the features is refused at start, with the list of what it lacks.
-- A user runs Inkling 2 Mini on an Intel Arc B580 with Vulkan.
+- Первый запуск CUDA компилирует ядра (~15 с) и кэширует их. HIP при первом запуске компилирует под целевую архитектуру `gfx` видеокарты.
+- CUDA 13 прекратила поддержку Volta, поэтому для V100 нужен тулкит 12.x. Карты Pascal и старше работают через Vulkan.
+- NVRTC ищется по имени: `libnvrtc.so`, либо `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` на Windows (в `PATH` или в `%CUDA_PATH%\bin`). `STRATA_NVRTC` задаёт путь к другому файлу. Без NVRTC движок переключается на Vulkan.
+- Драйвер Vulkan без одной из требуемых возможностей отклоняется при запуске с перечнем недостающих расширений.
+- Пользователи также запускают Inkling 2 Mini на Intel Arc B580 через Vulkan.
 
-Every GPU tried so far is in [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
+Полный список протестированных видеокарт находится в [docs/SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md).
 
-### Uninstall
+### Удаление
 
-Delete the binary and the data folders. The models folder can be large: keep it if other tools use the files.
+Удалите бинарник и каталоги данных. Каталог моделей может занимать много места — оставьте его, если файлы используют другие программы.
 
 ```bash
 rm ~/.local/bin/rustingstrata           # AUR: yay -R rustingstrata-bin
-rm -r ~/.cache/rusting_strata           # kernels, calibration, expert profiles
-rm -r ~/.local/share/rusting_strata     # downloaded models, usage stats
+rm -r ~/.cache/rusting_strata           # ядра, калибровка, профили экспертов
+rm -r ~/.local/share/rusting_strata     # загруженные модели, статистика использования
 ```
 
 Windows (PowerShell):
@@ -105,66 +97,57 @@ $d = "$env:LOCALAPPDATA\Programs\RustingStrata"
 [Environment]::SetEnvironmentVariable('Path', ((([Environment]::GetEnvironmentVariable('Path','User')) -split ';') -ne $d) -join ';', 'User')
 ```
 
-`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `--models-dir` move these folders: delete them where you pointed them. Models
-that the chat page found in the Hugging Face or llama.cpp cache stay there.
+`XDG_CACHE_HOME`, `XDG_DATA_HOME` и `--models-dir` меняют расположение этих папок: удаляйте их по указанным путям. Модели, найденные веб-чатом в кэше Hugging Face или `llama.cpp`, остаются там же.
 
-## Quick start
+## Быстрый старт
 
-Run `rustingstrata` with no arguments, or double-click `rustingstrata.exe` on Windows. It starts a server on
-http://127.0.0.1:8080 and opens the chat page. The chat page downloads models from Hugging Face and switches between
-the models in your models folder.
+Запустите `rustingstrata` без аргументов или откройте `rustingstrata.exe` на Windows. Движок поднимет сервер на `http://127.0.0.1:8080` и откроет страницу чата. Веб-чат умеет скачивать модели с Hugging Face и переключаться между моделями в вашем каталоге.
 
-Any app that takes an OpenAI-compatible address can use `http://127.0.0.1:8080/v1` (Open WebUI, Jan, SillyTavern,
-code editors).
+Любое приложение с поддержкой OpenAI-совместимого API может подключаться к `http://127.0.0.1:8080/v1` (Open WebUI, Jan, SillyTavern, редакторы кода).
 
-`rustingstrata interface` asks a few questions in the terminal, prints the command they make and runs it.
+`rustingstrata interface` задаёт несколько вопросов в терминале, выводит собранную команду и запускает её.
 
-With flags:
+Запуск с флагами:
 
 ```bash
 M=path/to/model.gguf
 
-rustingstrata serve --gpu --open               # the chat page; it downloads models
-rustingstrata calibrate --model $M --dry-run   # preview what calibrate will measure
-rustingstrata calibrate --model $M             # once per model and machine: finds the fastest settings
-rustingstrata chat --model $M --gpu            # --think false turns thinking off, --temp 0.7 samples
+rustingstrata serve --gpu --open               # страница чата; умеет загружать модели
+rustingstrata calibrate --model $M --dry-run   # предпросмотр того, что будет замерять calibrate
+rustingstrata calibrate --model $M             # один раз для модели и машины: подбор быстрейших настроек
+rustingstrata chat --model $M --gpu            # --think false отключает размышления, --temp 0.7 задаёт сэмплирование
 rustingstrata generate --model $M --gpu --prompt "Write a haiku about rivers." -n 128
 rustingstrata serve --model $M --gpu --addr 127.0.0.1:8080
-rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # live metrics and speed graphs
+rustingstrata serve --model $M --gpu --pretty --graph --status-interval 250ms   # живые метрики и графики скорости
 rustingstrata bench --model $M --gpu --pp 512,4096 --tg 128
 ```
 
-Without `--gpu` the model runs on the CPU reference, which is slow and meant for checking. On a machine without a
-usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by themselves.
+Без `--gpu` модель работает на эталонном CPU-пути, который медленный и предназначен для проверки корректности. На машине без подходящего GPU используйте `--fast-cpu`. Модели DeepSeek, GLM, Hy4 и Inkling 2 открывают GPU автоматически.
 
-## Docs
+## Документация
 
-- [USAGE.md](docs/USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](docs/MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](docs/HOSTING.md): running a server for other people.
-- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): every model against llama.cpp. Older runs are in the
-  [benchmark history](docs/README.md#benchmark-history).
-- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
-  AMD notes, the HIP backend.
-- [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
-- [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
+- [XEON_CMP50_QWEN_TUNING.md](docs/XEON_CMP50_QWEN_TUNING.md): подробный гайд по настройке под **Xeon E5-2696 v3 + 128 ГБ DDR3-1866 4Rx4 + CMP 50HX 20 ГБ (unlock + PCIe Gen2 x16)** и **CachyOS Linux** для Qwen 4 / Qwen Flash Next.
+- [USAGE.md](docs/USAGE.md): все команды и флаги, страница чата, API сервера, кэширование промптов, несколько GPU.
+- [MODELS.md](docs/MODELS.md): поддерживаемые модели, типы GGUF и заметки по каждой архитектуре.
+- [HOSTING.md](docs/HOSTING.md): запуск сервера для нескольких пользователей (ключи, TLS, systemd, журнал использования).
+- [CALIBRATION.md](docs/CALIBRATION.md): `rustingstrata calibrate` и формат файла калибровки.
+- [BENCHMARKS.md](docs/BENCHMARKS.md): сравнение каждой модели с `llama.cpp`. Старые замеры — в [истории бенчмарков](docs/README.md#история-бенчмарков).
+- [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): проверенные GPU, заметки по AMD и бэкенд HIP.
+- [VISION.md](docs/VISION.md): обработка изображений. [LORA.md](docs/LORA.md): адаптеры LoRA.
+- [ROADMAP.md](ROADMAP.md): планы развития. Идеи от пользователей приветствуются.
 
-## Development
+## Разработка
 
 ```bash
 cargo build --release
-cargo test --release      # GPU tests need the model: STRATA_MODEL=path/to/model.gguf
-python -I tools/parity.py $M --extra "--gpu" --tag gpu   # agreement with llama.cpp (needs llama-server once)
+cargo test --release      # GPU-тестам нужна модель: STRATA_MODEL=path/to/model.gguf
+python -I tools/parity.py $M --extra "--gpu" --tag gpu   # сверка с llama.cpp (нужен llama-server)
 ```
 
-CI only builds, so run the tests before a pull request.
+CI выполняет только сборку, поэтому запускайте тесты перед отправкой pull request.
 
-The command line is in `src/main.rs`, the HTTP server in `src/serve.rs`, the CPU reference forward in `src/model.rs`
-and the GPU forward in `src/gpu_model.rs`. The GPU backends are `src/cuda/`, `src/vulkan/` and `src/hip/`.
+CLI описан в `src/main.rs`, HTTP-сервер — в `src/serve.rs`, эталонный проход на CPU — в `src/model.rs`, а проход на GPU — в `src/gpu_model.rs`. GPU-бэкенды находятся в `src/cuda/`, `src/vulkan/` и `src/hip/`.
 
-## License
+## Лицензия
 
-RustingStrata is released under the [RustingStrata License 1.0](LICENSE.md). You may use, modify and distribute it,
-including for commercial services, as long as you keep the license and credit Vasyl Trefilov as the original author.
-You may not sell RustingStrata itself.
+RustingStrata распространяется под лицензией [RustingStrata License 1.0](LICENSE.md). Вы можете использовать, модифицировать и распространять движок, в том числе в коммерческих сервисах, при условии сохранения лицензии и указания Василия Трефилова (Vasyl Trefilov) как оригинального автора. Продавать сам RustingStrata запрещено.

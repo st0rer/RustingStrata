@@ -1,108 +1,71 @@
-# Thanks
+# Благодарности (Thanks)
 
-RustingStrata runs on many machines it was never developed on. That is only possible because people tried it on their
-own hardware, told us what broke, came back to test the fix, and often wrote the fix themselves. Thank you all.
+RustingStrata работает на множестве конфигураций железа, на которых изначально не разрабатывался. Это стало возможным только благодаря людям, которые пробовали движок на своих машинах, сообщали о поломках, возвращались для проверки исправлений и часто сами писали фиксы. Спасибо всем!
 
-If you helped and your name is missing here, that is our mistake. Open an issue and we will add you.
+Если вы помогали проекту, но вашего имени здесь нет — это наше упущение. Откройте issue, и мы добавим вас в список.
 
-## Testing and reports
+## Тестирование и отчёты
 
-- [runningman84](https://github.com/runningman84): tested multi-GPU on two AMD cards (issue #1) and found that AMD
-  cards clock down in the gaps of a layer split.
-- [charmoky](https://github.com/charmoky): RX 9070 XT on Vulkan/RADV, where decode first ran at 0.8 tok/s
-  (issue #3). Came back with a rerun for build after build, all the way to v1.2.4.
-- [ksergk](https://github.com/ksergk): pushed prefill to prompts of 128K to 256K tokens and wrote three very careful
-  reports: garbage routing ids above 128K (issue #25), the tiled attention path failing around 50K (issue #42), and a
-  server that kept taking requests after the GPU was lost (issue #43).
-- [fujcam](https://github.com/fujcam): `CUDA_ERROR_ILLEGAL_ADDRESS` on the RTX 5090 (issue #34). Sent three runs and
-  a `compute-sanitizer` pass, and confirmed the fix the same day.
-- [gitmylo](https://github.com/gitmylo): hit the same error on Windows with another model (issue #34), which told us
-  it was not one odd machine, and confirmed the fix on an RTX 5070 Ti.
-- [Saul5662](https://github.com/Saul5662): slow decode on the Orca IQ3_XXS file (issue #44). Stayed with it through
-  many test rounds, then found the cause and fixed it (see Code).
-- [BrightCandle](https://github.com/BrightCandle): a 9070 XT on Windows that reported the wrong shared memory size
-  and could not load a model (issue #20), tested on a 9070 XT plus 3080 pair.
-- [dezzezer](https://github.com/dezzezer): CUDA never started on Windows because we looked for NVRTC under its Linux
-  name (issue #35). Confirmed the fix with RTX 3060 numbers.
-- [xDragon249](https://github.com/xDragon249): the Windows build that failed to link (issue #22), reported with
-  everything we needed to fix it in one go.
-- [pberenyi](https://github.com/pberenyi): the calibration failure with Swift-1.5-Qwen3.8-27B (issue #11).
-- [hermeticvm](https://github.com/hermeticvm): RX 6700 XT / RADV report on slow 30K Qwen3.6 prefill (issue #10).
-- [SugiKi1996](https://github.com/SugiKi1996): found that Turing (sm_75) was rejected on NVRTC 13.x, with the fix and
-  RTX 2080 Ti numbers (issue #17).
-- [frederikhors](https://github.com/frederikhors): RTX 3090 numbers next to llama.cpp on Windows (issue #33) and
-  questions about 3090 and 5090 support (issue #21).
-- [PericoPa](https://github.com/PericoPa): requests with a chunked body were answered with a 400 (issue #48).
-- [ShaggyDragon](https://github.com/ShaggyDragon): noticed that a container silently loses its calibration on exit
-  and runs slower the next time (issue #52).
-- [amaranus](https://github.com/amaranus): with `--mmproj` no expert is loaded on the GPU (issue #39).
-- [Fort-fog](https://github.com/Fort-fog): a full write-up of Flint Q8_0 with a DFlash2 draft model on an RX 7800 XT
-  at a context of 122880 (issue #55).
-- [luckydevil13](https://github.com/luckydevil13): AMD benchmarks and a lot of talk about which models to support.
-- [ike287](https://github.com/ike287): feedback and feature requests.
+- [runningman84](https://github.com/runningman84): протестировал multi-GPU на двух видеокартах AMD (issue #1) и обнаружил, что карты AMD сбрасывают частоты в паузах между слоями при разделении модели.
+- [charmoky](https://github.com/charmoky): RX 9070 XT на Vulkan/RADV, где decode поначалу шёл на 0.8 tok/s (issue #3). Возвращался с повторными замерами от сборки к сборке вплоть до v1.2.4.
+- [ksergk](https://github.com/ksergk): довёл prefill на промптах до 128K–256K токенов и прислал три очень подробных отчёта: мусорные ID роутинга свыше 128K (issue #25), падение тайлового attention в районе 50K (issue #42) и сервер, продолжавший принимать запросы после отвала GPU (issue #43).
+- [fujcam](https://github.com/fujcam): `CUDA_ERROR_ILLEGAL_ADDRESS` на RTX 5090 (issue #34). Прислал три прогона и отчёт `compute-sanitizer`, а в тот же день подтвердил исправление.
+- [gitmylo](https://github.com/gitmylo): столкнулся с той же ошибкой на Windows на другой модели (issue #34), что показало воспроизводимость не только на одной машине, и подтвердил фикс на RTX 5070 Ti.
+- [Saul5662](https://github.com/Saul5662): медленный decode на файле Orca IQ3_XXS (issue #44). Прошёл через серию тестов, затем нашёл причину и исправил её (см. раздел «Код»).
+- [BrightCandle](https://github.com/BrightCandle): 9070 XT на Windows сообщала неверный размер shared memory и не могла загрузить модель (issue #20); протестировано на связке 9070 XT + 3080.
+- [dezzezer](https://github.com/dezzezer): CUDA не запускалась на Windows из-за поиска NVRTC под Linux-именем (issue #35). Подтвердил фикс замерами на RTX 3060.
+- [xDragon249](https://github.com/xDragon249): ошибка линковки при сборке под Windows (issue #22), предоставил все детали для исправления за один подход.
+- [pberenyi](https://github.com/pberenyi): сбой калибровки на Swift-1.5-Qwen3.8-27B (issue #11).
+- [hermeticvm](https://github.com/hermeticvm): отчёт по RX 6700 XT / RADV о медленном prefill на 30K Qwen3.6 (issue #10).
+- [SugiKi1996](https://github.com/SugiKi1996): обнаружил отказ NVRTC 13.x на Turing (`sm_75`), предложил фикс и замеры RTX 2080 Ti (issue #17).
+- [frederikhors](https://github.com/frederikhors): сравнение RTX 3090 с `llama.cpp` на Windows (issue #33) и вопросы по поддержке 3090 и 5090 (issue #21).
+- [PericoPa](https://github.com/PericoPa): запросы с `Transfer-Encoding: chunked` получали ответ 400 (issue #48).
+- [ShaggyDragon](https://github.com/ShaggyDragon): заметил, что контейнер молча теряет калибровку при выходе и в следующий раз работает медленнее (issue #52).
+- [amaranus](https://github.com/amaranus): с `--mmproj` на GPU не загружался ни один эксперт (issue #39).
+- [Fort-fog](https://github.com/Fort-fog): полный отчёт по Flint Q8_0 с draft-моделью DFlash2 на RX 7800 XT при контексте 122880 (issue #55).
+- [luckydevil13](https://github.com/luckydevil13): бенчмарки на AMD и активное обсуждение поддержки новых моделей.
+- [ike287](https://github.com/ike287): обратная связь и запросы новых функций.
 
-## Code
+## Код (сторонняя база)
 
-- [Niko1221](https://github.com/Niko1221/Strata): the HIP backend's device-side compatibility layer (`src/hip/compat.h`)
-  follows the structure and several implementations of Strata's `include/strata/hip_compat/intrinsics.hpp` (MIT).
+- [Niko1221](https://github.com/Niko1221/Strata): слой совместимости на стороне устройства для HIP-бэкенда (`src/hip/compat.h`) повторяет структуру и ряд реализаций из `include/strata/hip_compat/intrinsics.hpp` (MIT).
 
-## Ideas
+## Идеи
 
-- [FredWalter](https://github.com/FredWalter): asked for multi-GPU and Qwen3.8-Flash-Next (issue #1), and later
-  whether the split should follow the speed of each card and its PCIe link (issues #40, #41). `calibrate` now
-  measures the split because of that.
-- [Darksecond](https://github.com/Darksecond): four requests from a two-GPU machine, all of them in now: `calibrate`
-  with several devices (issue #23), timing data that llama-swap can read (issue #31), a `--vram-margin` per device
-  (issue #32) and MTP on a split model (issue #38).
-- [luckydevil13](https://github.com/luckydevil13): DeepSeek support (issue #12).
-- [beyondzvincent](https://github.com/beyondzvincent): Gemma 4 26B A4B (issue #19), and
-  [Anc813](https://github.com/Anc813) for the tip about its QAT file.
-- [david-boles](https://github.com/david-boles): image input (issue #29).
-- [JackieJK](https://github.com/JackieJK): TQ1_0 and TQ2_0 files (issue #30).
-- [Gornist](https://github.com/Gornist): a thinking budget and sampling penalties, from running coding agents on
-  `serve` (issue #45).
-- [OneOfOne](https://github.com/OneOfOne): reading the model into RAM at start (issue #49), with the numbers that
-  showed how much a cold start cost us.
-- [ShaggyDragon](https://github.com/ShaggyDragon): keeping the most used experts on a single GPU, with measured hit
-  rates (issue #53).
-- [rocktboy1982](https://github.com/rocktboy1982): shared a collection of research notes on single-card speed
-  (issue #51).
-- [Ocean572](https://github.com/Ocean572): configurable allowed-host setting for LAN access (issue #13).
-- [Bush-cat](https://github.com/Bush-cat): a Docker image (issue #58).
-- [micahlt](https://github.com/micahlt): unloading the model when the server is idle (issue #59).
-- [KotPrezesOfficial](https://github.com/KotPrezesOfficial): MCP support and GUI options (issue #18).
-- [outbackdingo](https://github.com/outbackdingo): cuda-oxide kernels (issue #4).
+- [FredWalter](https://github.com/FredWalter): предложил multi-GPU и Qwen3.8-Flash-Next (issue #1), а позже — балансировку разделения модели по скорости каждой карты и ширине PCIe-линка (issues #40, #41). Теперь `calibrate` измеряет это разделение.
+- [Darksecond](https://github.com/Darksecond): четыре запроса с двухкарточной машины, все реализованы: `calibrate` с несколькими устройствами (issue #23), тайминги для чтения из `llama-swap` (issue #31), раздельный `--vram-margin` для каждого устройства (issue #32) и MTP на разделённой модели (issue #38).
+- [luckydevil13](https://github.com/luckydevil13): поддержка DeepSeek (issue #12).
+- [beyondzvincent](https://github.com/beyondzvincent): Gemma 4 26B A4B (issue #19), и [Anc813](https://github.com/Anc813) за подсказку по QAT-файлу модели.
+- [david-boles](https://github.com/david-boles): поддержка ввода изображений (issue #29).
+- [JackieJK](https://github.com/JackieJK): поддержка файлов TQ1_0 и TQ2_0 (issue #30).
+- [Gornist](https://github.com/Gornist): бюджет на размышления и штрафы сэмплирования при запуске coding-агентов через `serve` (issue #45).
+- [OneOfOne](https://github.com/OneOfOne): предзагрузка модели в RAM при старте (issue #49), с замерами стоимости холодного старта.
+- [ShaggyDragon](https://github.com/ShaggyDragon): удержание самых часто используемых экспертов на одной GPU с измеренным hit rate (issue #53).
+- [rocktboy1982](https://github.com/rocktboy1982): подборка заметок об ускорении на одной видеокарте (issue #51).
+- [Ocean572](https://github.com/Ocean572): настраиваемый список разрешённых хостов для доступа по локальной сети (issue #13).
+- [Bush-cat](https://github.com/Bush-cat): Docker-образ (issue #58).
+- [micahlt](https://github.com/micahlt): выгрузка модели при простое сервера (issue #59).
+- [KotPrezesOfficial](https://github.com/KotPrezesOfficial): поддержка MCP и опции GUI (issue #18).
+- [outbackdingo](https://github.com/outbackdingo): ядра `cuda-oxide` (issue #4).
 
-## Code
+## Код
 
-- [TheBrutalX](https://github.com/TheBrutalX): the whole Tesla V100 port, more than ninety commits: CUDA on Volta
-  (sm_70), the Vulkan shared-memory check, and the first `SUPPORTED_GPUS.md`.
-- [ybenyedder](https://github.com/ybenyedder): EAGLE3 speculative decoding and the N-gram cascade (PR #36), a
-  rounding fix for AMD wave32 cards (PR #37), and DFlash, FlashCascade, SenseNova-Loop, external draft models and
-  the q4/q2 KV cache (PR #50, merged as #56).
-- [yugt](https://github.com/yugt): ran RustingStrata on a cluster of data-center cards and wrote down every result:
-  A100, A30, L40S and H100 (PR #24, #26), eight more cards (PR #27), and a clear error for cards older than Volta
-  (PR #28).
-- [bettercallcaleb](https://github.com/bettercallcaleb): GGUF loader rejects malformed metadata instead of panicking
-  (PR #2), hiding incomplete GGUF shard sets from the model list (PR #8) and prequantizing the DeltaNet gate before
-  batched GEMM (PR #9).
-- [jazir555](https://github.com/jazir555): runtime LoRA abliteration without modifying base weights (PR #15) and the
-  host RAM cap (PR #16).
-- [Saul5662](https://github.com/Saul5662): integer IQ4_NL dot product for the CPU experts (PR #47), which fixed the
-  slow decode they had reported.
-- [dinukasal](https://github.com/dinukasal): presence and frequency penalties and DRY, so replies stop looping
-  (PR #54).
-- [x-Pepsy](https://github.com/x-Pepsy): the Turing (sm_75) CUDA path (PR #6).
-- [masanork](https://github.com/masanork): Vulkan wave64 for the Radeon VII (PR #5).
-- [pberenyi](https://github.com/pberenyi): server improvements for `strata serve` (PR #14).
-- [FFAX-max](https://github.com/FFAX-max): documented how to keep the calibration in a container (PR #57).
+- [TheBrutalX](https://github.com/TheBrutalX): весь порт под Tesla V100, более 90 коммитов: CUDA на Volta (`sm_70`), проверка shared memory на Vulkan и первая версия `SUPPORTED_GPUS.md`.
+- [ybenyedder](https://github.com/ybenyedder): спекулятивное декодирование EAGLE3 и каскад N-gram (PR #36), фикс округления для AMD wave32-карт (PR #37), а также DFlash, FlashCascade, SenseNova-Loop, внешние draft-модели и q4/q2 KV-кэш (PR #50, слит как #56).
+- [yugt](https://github.com/yugt): прогнал RustingStrata на кластере серверных карт и зафиксировал все результаты: A100, A30, L40S и H100 (PR #24, #26), ещё восемь карт (PR #27) и понятное сообщение об ошибке для карт старше Volta (PR #28).
+- [bettercallcaleb](https://github.com/bettercallcaleb): загрузчик GGUF отклоняет повреждённые метаданные вместо паники (PR #2), скрывает неполные наборы GGUF-шардов из списка моделей (PR #8) и предварительно квантует гейт DeltaNet перед батчевым GEMM (PR #9).
+- [jazir555](https://github.com/jazir555): runtime LoRA-аблитерация без модификации базовых весов (PR #15) и ограничение объёма host RAM (PR #16).
+- [Saul5662](https://github.com/Saul5662): целочисленное скалярное произведение IQ4_NL для CPU-экспертов (PR #47), устранившее медленный decode.
+- [dinukasal](https://github.com/dinukasal): `presence_penalty`, `frequency_penalty` и DRY, чтобы ответы не зацикливались (PR #54).
+- [x-Pepsy](https://github.com/x-Pepsy): CUDA-путь для Turing (`sm_75`) (PR #6).
+- [masanork](https://github.com/masanork): Vulkan wave64 для Radeon VII (PR #5).
+- [pberenyi](https://github.com/pberenyi): улучшения сервера для `strata serve` (PR #14).
+- [FFAX-max](https://github.com/FFAX-max): описал в документации, как сохранять результаты калибровки в контейнере (PR #57).
 
-## Packaging
+## Упаковка
 
-- [Crandel](https://github.com/Crandel): made and maintains the AUR package
-  [rustingstrata-bin](https://aur.archlinux.org/packages/rustingstrata-bin) (issue #46).
+- [Crandel](https://github.com/Crandel): создал и сопровождает AUR-пакет [rustingstrata-bin](https://aur.archlinux.org/packages/rustingstrata-bin) (issue #46).
 
 ## Reddit
 
-- [gcavalcante8808](https://github.com/gcavalcante8808): the first helper ever. Ran many benchmarks and wrote reports
-  on AMD GPUs, a very big contribution!
+- [gcavalcante8808](https://github.com/gcavalcante8808): самый первый помощник проекта. Провёл множество бенчмарков и написал отчёты по видеокартам AMD — огромный вклад!

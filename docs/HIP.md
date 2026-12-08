@@ -1,369 +1,369 @@
-# HIP (ROCm) backend
+# Бэкенд HIP (ROCm)
 
-`--backend hip` runs RustingStrata on an AMD card through ROCm. Status: experimental. It was brought up on one card,
-an RX 9070 XT (gfx1201) with ROCm 7.2.3. Every number in this file was measured on that card.
+`--backend hip` запускает RustingStrata на видеокарте AMD через ROCm. Статус: экспериментальный. Бэкенд отлажен на одной карте —
+RX 9070 XT (gfx1201) с ROCm 7.2.3. Все числа в этом файле измерены на ней.
 
-The Vulkan backend on AMD cards is in [AMD.md](AMD.md). The tested cards are in [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
+Бэкенд Vulkan для карт AMD описан в [AMD.md](AMD.md). Протестированные карты перечислены в [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md).
 
-## Requirements
+## Требования
 
-- A ROCm runtime with hiprtc: `libamdhip64.so` and `libhiprtc.so`.
-- An RDNA card (wave32, gfx10+).
-- For the matrix cores: a gfx11 or gfx12 target. Other targets run the slower CUDA-core paths.
+- Среда выполнения ROCm с hiprtc: `libamdhip64.so` и `libhiprtc.so`.
+- Карта RDNA (wave32, gfx10+).
+- Для матричных ядер: архитектура gfx11 или gfx12. Другие архитектуры используют более медленные пути на CUDA-ядрах.
 
-You do not need `hipcc`, ROCm headers or a C++ build step. `cargo build --release` is the whole build. hiprtc compiles
-the kernels at run time. The result is cached in `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
+`hipcc`, заголовочные файлы ROCm и шаг сборки C++ не требуются. `cargo build --release` — это вся сборка. hiprtc компилирует
+ядра во время выполнения. Результат кэшируется в `$XDG_CACHE_HOME/rusting_strata/<hash>.amdgcn`.
 
-RustingStrata looks for the two libraries on the loader path, then in `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
-and `/usr/local/lib`. It also tries the names that end in `.so.7` and `.so.6`.
+RustingStrata ищет обе библиотеки в путях загрузчика, затем в `/opt/rocm/lib`, `/usr/lib/x86_64-linux-gnu`
+и `/usr/local/lib`. Также проверяются имена с окончаниями `.so.7` и `.so.6`.
 
-| Variable | What it does |
+| Переменная | Что делает |
 |---|---|
-| `STRATA_HIP` | Path or name of `libamdhip64.so`. Replaces the search. |
-| `STRATA_HIPRTC` | Path or name of `libhiprtc.so`. Replaces the search. |
-| `STRATA_HIP_ARCH` | The card's `gfx` target, for example `gfx1201`. Default: read from the driver. |
+| `STRATA_HIP` | Путь или имя `libamdhip64.so`. Заменяет поиск. |
+| `STRATA_HIPRTC` | Путь или имя `libhiprtc.so`. Заменяет поиск. |
+| `STRATA_HIP_ARCH` | Цель `gfx` карты, например `gfx1201`. По умолчанию: считывается из драйвера. |
 
-## Run
+## Запуск
 
 ```bash
 rustingstrata serve --model model.gguf --gpu --backend hip
 rustingstrata bench --model model.gguf --gpu --backend hip --pp 4096 --tg 48
-# measure chunk, MTP drafts and the short-prompt threshold once; later runs read strata-<model>-hip.json
+# Замерить размер чанка, черновые токены MTP и порог короткого промпта один раз; последующие запуски читают strata-<model>-hip.json
 rustingstrata calibrate --model model.gguf --backend hip
 ```
 
-HIP is never picked on its own. Without `--backend hip`, CUDA opens when it loads, else Vulkan. The first line of
-output names the card: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)`. Every other flag is in
+HIP никогда не выбирается автоматически. Без `--backend hip` при наличии загружается CUDA, иначе Vulkan. Первая строка
+вывода называет карту: `hip: <card> (<gfx>, wave32, <N> B shared memory a block)`. Все остальные флаги описаны в
 [USAGE.md](USAGE.md).
 
-## What works and what does not
+## Что работает, а что нет
 
-HIP runs everything the Vulkan backend runs.
+HIP запускает всё то же, что и бэкенд Vulkan.
 
-- Models tried: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (dense), Qwen3.8-27B (dense), Qwen4-35B-A3B,
-  GigaChat 4 37B-A4B and Inkling 2 Mini.
-- `serve`, checked on Qwen3.5-9B: `GET /v1/models`, chat completions with and without `stream: true`, and the prompt
-  cache across turns (`prompt_tokens_details.cached_tokens` on a follow-up request).
+- Проверенные модели: Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B, Qwen3.5-9B (плотная), Qwen3.8-27B (плотная), Qwen4-35B-A3B,
+  GigaChat 4 37B-A4B и Inkling 2 Mini.
+- `serve`, проверено на Qwen3.5-9B: `GET /v1/models`, chat completions с `stream: true` и без него, а также
+  кэш промпта между репликами (`prompt_tokens_details.cached_tokens` при повторном запросе).
 
-Not supported:
+Не поддерживается:
 
-- A model split over two cards. `--device 0,1` is refused. Use CUDA or Vulkan for a split.
-- A card that reports a 64-wide wave. It is refused. Use `--backend vulkan`.
-- GigaChat 4 with the default expert budget on a 16 GB card. See
-  [Run GigaChat 4 on a 16 GB card](#run-gigachat-4-on-a-16-gb-card).
+- Разделение модели между двумя картами. `--device 0,1` отклоняется. Для разделения используйте CUDA или Vulkan.
+- Карты, сообщающие ширину wave 64. Они отклоняются. Используйте `--backend vulkan`.
+- GigaChat 4 с бюджетом экспертов по умолчанию на карте с 16 GB. См.
+  [Запуск GigaChat 4 на карте с 16 ГБ](#запуск-gigachat-4-на-карте-с-16-гб).
 
-## Output compared with Vulkan
+## Сравнение вывода с Vulkan
 
-For a repeatable run use `--fixed-experts --mtp 0`. With these two flags:
+Для воспроизводимого прогона используйте `--fixed-experts --mtp 0`. С этими двумя флагами:
 
-- Decode: greedy output is bit-identical to Vulkan on the first four models above.
-- Batched prefill: output can differ at a near-tie. Of long prose prompts (64-79 tokens), 4 of 5 agree token for
-  token on the 35B, 2 of 2 on the dense 9B and 1 of 2 on the dense 27B.
+- Decode: жадный вывод побитово совпадает с Vulkan на первых четырёх моделях выше.
+- Батчевый prefill: вывод может отличаться при близких логитах. На длинных текстовых промптах (64-79 токенов) посимвольно совпадают 4 из 5
+  на модели 35B, 2 из 2 на плотной 9B и 1 из 2 на плотной 27B.
 
-With the calibrated MTP drafts on, the two backends verify different batch shapes, and 1 of 7 such probes flips too.
+При включённых откалиброванных черновиках MTP оба бэкенда верифицируют разные формы батчей, и 1 из 7 таких тестов также расходится.
 
-Inkling 2 output under `--fixed-experts` must stay bit-identical to Vulkan. For that reason the flag keeps the older
-kernels and the expert slabs. Without it, greedy text can differ at a near tie. See [Inkling 2](#inkling-2).
+Вывод Inkling 2 с `--fixed-experts` должен оставаться побитово идентичным Vulkan. По этой причине флаг сохраняет старые
+ядра и slab-блоки экспертов. Без него жадный текст может расходиться в пограничных случаях. См. [Inkling 2](#inkling-2).
 
-## Speed
+## Скорость
 
-One process each. Other backends and cards are in [BENCHMARKS.md](BENCHMARKS.md).
+По одному процессу. Другие бэкенды и карты приведены в [BENCHMARKS.md](BENCHMARKS.md).
 
-Short prompts: Qwen3.6-35B-A3B UD-Q4_K_XL (first two rows) and Qwen3.8-27B UD-IQ3_S, `--ctx 4096 --vram-margin 256`.
-`calibrate` was run for each backend (chunk 4096; HIP picks `--mtp 3`, Vulkan `--mtp 1`).
+Короткие промпты: Qwen3.6-35B-A3B UD-Q4_K_XL (первые две строки) и Qwen3.8-27B UD-IQ3_S, `--ctx 4096 --vram-margin 256`.
+Для каждого бэкенда выполнялась команда `calibrate` (chunk 4096; HIP выбирает `--mtp 3`, Vulkan — `--mtp 1`).
 
-| | HIP | Vulkan (same machine, same model) |
+| | HIP | Vulkan (та же машина, та же модель) |
 |---|---|---|
-| Prefill, pp 1024 / 4096, calibrated | 1104 / 2993 tok/s | 1097 / 2325 tok/s |
-| Decode, tg 48, calibrated | 209 / 219 tok/s | 199 / 163 tok/s |
-| Qwen3.8-27B dense, pp 1024, prefill / decode | 784 / 39.1 tok/s | 508 / 35.3 tok/s |
+| Prefill, pp 1024 / 4096, откалибровано | 1104 / 2993 tok/s | 1097 / 2325 tok/s |
+| Decode, tg 48, откалибровано | 209 / 219 tok/s | 199 / 163 tok/s |
+| Qwen3.8-27B плотная, pp 1024, prefill / decode | 784 / 39.1 tok/s | 508 / 35.3 tok/s |
 
-The decode row is the decode that follows each prompt. The pp 1024 run is the first in the process, before expert
-placement settles, so it understates both backends. HIP measured 1577-2072 tok/s there when it was not the first run.
+Строка decode соответствует декодированию после каждого промпта. Прогон pp 1024 является первым в процессе, до того как устаканится
+размещение экспертов, поэтому он занижает показатели обоих бэкендов. Когда этот прогон не был первым, HIP показывал 1577-2072 tok/s.
 
-Long prompts: Qwen3.6-35B-A3B UD-Q4_K_XL, `--mtp 0 --reps 1 --vram-margin 256`, KV `f16`, `--fixed-experts`. A range
-is two runs.
+Длинные промпты: Qwen3.6-35B-A3B UD-Q4_K_XL, `--mtp 0 --reps 1 --vram-margin 256`, KV `f16`, `--fixed-experts`. Диапазон —
+два прогона.
 
-| pp | HIP | Vulkan | HIP, everything on the CUDA cores (`STRATA_HIP_WMMA=0`) |
+| pp | HIP | Vulkan | HIP, всё на CUDA-ядрах (`STRATA_HIP_WMMA=0`) |
 |---|---|---|---|
 | 8192 | 2647-2666 tok/s | 2148-2152 tok/s | 1303-1308 tok/s |
 | 32768 | 2026-2029 tok/s | 1661 tok/s | 776-794 tok/s |
-| 131072 | 872 tok/s | 731 tok/s | (not run) |
-| decode at 8k / 32k / 128k | 68-73 / 64 / 48 tok/s | 71-72 / 68 / 44 tok/s | 74 / 64-65 / - |
+| 131072 | 872 tok/s | 731 tok/s | (не запускалось) |
+| decode на 8k / 32k / 128k | 68-73 / 64 / 48 tok/s | 71-72 / 68 / 44 tok/s | 74 / 64-65 / - |
 
-A 128k prompt costs more VRAM in the KV cache than a 16 GB card has left for experts, so most experts stream from
-host memory. A shorter `--ctx` or `--kv q8` gives expert slots back. Token-by-token prefill (`--chunk 0`) does not
-help.
+Промпт 128k занимает в KV-кэше больше VRAM, чем остаётся под экспертов на карте с 16 GB, поэтому большинство экспертов подгружаются из
+памяти хоста. Более короткий `--ctx` или `--kv q8` возвращают слоты под экспертов. Потокенный prefill (`--chunk 0`) не
+помогает.
 
-Prefill GEMM on the int8 matrix cores: a dense integer-weight GEMM with a multiple of 128 columns quantizes the
-activations to int8 (`quant_q8`) and runs the 8-bit WMMA, two 16-column steps per 32-column weight scale, folded once.
-It beats the f16 GEMM on every card this is checked on. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
+Prefill GEMM на матричных ядрах int8: плотное целочисленное GEMM с числом столбцов, кратным 128, квантует
+активации в int8 (`quant_q8`) и запускает 8-битный WMMA — два шага по 16 столбцов на одну 32-столбцовую шкалу весов, свёрнутую один раз.
+Он опережает f16 GEMM на каждой проверенной карте. Ternary Bonsai 2 9B Q2_0, prefill 512 / 4096, `--mtp 0`:
 
 | | pp 512 | pp 4096 |
 |---|---|---|
 | int8 WMMA | 3295 tok/s | 3196 tok/s |
 | f16 GEMM (`STRATA_MMQ=`) | 2589 tok/s | 2338 tok/s |
 
-Qwen4-35B-A3B UD-Q4_K_XL on the same card: 1959 / 1873 tok/s (pp 4096 / 16384) against 1839 / 1767. Decode is
-unchanged (it runs the int8 GEMV-N, not this GEMM), and so are MTP and DFlash.
+Qwen4-35B-A3B UD-Q4_K_XL на той же карте: 1959 / 1873 tok/s (pp 4096 / 16384) против 1839 / 1767. Decode
+не меняется (он использует int8 GEMV-N, а не этот GEMM), как и MTP и DFlash.
 
-`STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
-int8 path needs a gfx11/gfx12 card with `STRATA_HIP_WMMA` on, and a multiple of 128 columns.
+`STRATA_MMQ=` (пустое значение) принудительно включает f16 GEMM для всех типов; `STRATA_MMQ=q4_k,q6_k` перечисляет типы, которые его сохраняют. Для
+пути int8 требуется карта gfx11/gfx12 с включённым `STRATA_HIP_WMMA` и количество столбцов, кратное 128.
 
-## Qwen4-35B-A3B on a 16 GB card
+## Qwen4-35B-A3B на карте с 16 ГБ
 
-`Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB in two files) does not fit in VRAM; most experts run on the CPU. On the RX 9070 XT,
-`--ctx 8192 --mtp 0`, against `origin/main` of 2026-12-07 (prefill 4096, decode 64, two runs a row):
+`Qwen4-35B-A3B-UD-Q4_K_XL` (36 GB в двух файлах) не помещается в VRAM; большинство экспертов выполняются на CPU. На RX 9070 XT,
+`--ctx 8192 --mtp 0`, относительно `origin/main` от 2026-12-07 (prefill 4096, decode 64, по два прогона на строку):
 
-| | main | this branch |
+| | main | эта ветка |
 |---|---|---|
-| weights and state | 4348 MB | 3841 MB |
-| experts resident | 4800 | 5051 |
+| веса и состояние | 4348 MB | 3841 MB |
+| резидентных экспертов | 4800 | 5051 |
 | prefill, pp 4096 | 2427 tok/s | 2494 tok/s |
 | decode, tg 64 | 76.2 tok/s | 91.8 tok/s |
 
-Four changes carry the difference:
+Разницу обеспечивают четыре изменения:
 
-- The dense weights come from 64 MiB chunks instead of one `hipMalloc` each. `hipMalloc` rounds to 2 MiB, and Qwen4
-  has 487 dense tensors under 2 MiB, so the one-each plan spent 4281 MB where Vulkan's spent 3715. The arena takes
-  the tensors' own bytes; `STRATA_WEIGHT_ARENA=0` turns it off.
-- The dense GEMV sizes its rows a warp by the card's CU count, about two blocks a CU, instead of fixed row thresholds.
-  The old rule missed the small shapes: `hc_attn_up` 8192x256 Q8_0 runs 12.9/25.5/22.5/6.7/9.2 us at rows a warp
-  1/2/4/8/16. The MoE GEMV follows the same rule, and its down projection keeps 2.
-- The expert pools leave 16 MiB above `--vram-margin` for what is allocated after them (the cache's tables, the
-  worker's mailbox, HIP's 2 MiB rounding of each buffer). Without it the after-load check failed by a few MB.
-- `STRATA_KV_HOST=all` works on HIP as on CUDA ([USAGE.md](USAGE.md#kv-cache-in-host-ram)), which frees the cache's
-  VRAM for experts.
+- Плотные веса размещаются в чанках по 64 MiB вместо отдельного `hipMalloc` для каждого тензора. `hipMalloc` округляет размер до 2 MiB, а в Qwen4
+  487 плотных тензоров меньше 2 MiB, поэтому схема «по одному на тензор» тратила 4281 MB там, где у Vulkan уходило 3715. Арена занимает
+  ровно объём самих тензоров; `STRATA_WEIGHT_ARENA=0` отключает её.
+- Плотный GEMV подбирает число строк на warp исходя из количества CU карты (около двух блоков на CU) вместо фиксированных порогов по строкам.
+  Старое правило промахивалось на малых формах: `hc_attn_up` 8192x256 Q8_0 работает за 12.9/25.5/22.5/6.7/9.2 us при числе строк на warp
+  1/2/4/8/16. MoE GEMV следует тому же правилу, а его down-проекция сохраняет значение 2.
+- Пулы экспертов оставляют 16 MiB сверх `--vram-margin` для аллокаций после них (таблиц кэша,
+  почтового ящика воркера, округления каждого буфера HIP до 2 MiB). Без этого проверка после загрузки падала из-за нехватки нескольких MB.
+- `STRATA_KV_HOST=all` работает на HIP так же, как и на CUDA ([USAGE.md](USAGE.md#kv-кэш-в-оперативной-памяти-хоста)), освобождая
+  VRAM кэша под экспертов.
 
-## Run GigaChat 4 on a 16 GB card
+## Запуск GigaChat 4 на карте с 16 ГБ
 
 ```bash
 STRATA_DS_GPU_EXPERTS=4 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --backend hip --mtp 0
 ```
 
-GigaChat 4 37B-A4B Q4_K_M (23 GB) does not fit in VRAM. The plain weights and part of the experts sit on the card.
-The rest of the experts are streamed to it or run on the CPU. The model is described in [MODELS.md](MODELS.md).
+GigaChat 4 37B-A4B Q4_K_M (23 GB) не помещается в VRAM. Обычные веса и часть экспертов находятся на карте.
+Остальные эксперты подгружаются на карту потоково или выполняются на CPU. Модель описана в [MODELS.md](MODELS.md).
 
-On HIP, cap the expert cache by hand with `STRATA_DS_GPU_EXPERTS`. The default budget (95% of free VRAM) fills the
-card: the cache takes about 1.6x the bytes it counts, and about 1.6 GiB of scratch and state is outside the budget.
+На HIP ограничьте кэш экспертов вручную через `STRATA_DS_GPU_EXPERTS`. Бюджет по умолчанию (95% свободной VRAM) переполняет
+карту: кэш занимает около 1.6x от учитываемого объёма, а около 1.6 GiB буферов scratch и состояния находятся вне бюджета.
 
-| `STRATA_DS_GPU_EXPERTS` | Result |
+| `STRATA_DS_GPU_EXPERTS` | Результат |
 |---|---|
-| unset | A 512-token prompt ran at 29.6 tok/s and decode at 15.5 (with the host-side fallback of the next table). |
-| `8` | Reached 14.5 GiB of the 16 GiB within the first prompt chunk. |
-| `4` | Peaks at 7.9 GiB including 1.1 GiB held by the desktop. |
+| не задано | Промпт в 512 токенов шёл на 29.6 tok/s, а decode на 15.5 (с резервным хостовым путём из следующей таблицы). |
+| `8` | Занято 14.5 GiB из 16 GiB уже на первом чанке промпта. |
+| `4` | Пиковое потребление 7.9 GiB, включая 1.1 GiB, занятые рабочим столом. |
 
-`bench --backend hip --ctx 8192 --mtp 0 --pp 4096 --tg 4 --reps 1`, `STRATA_DS_GPU_EXPERTS=4` unless noted, one run
-each. The last row is the default. `STRATA_MLA_SIMT=1` selects the one-wave-a-head kernel, with the same greedy output.
+`bench --backend hip --ctx 8192 --mtp 0 --pp 4096 --tg 4 --reps 1`, `STRATA_DS_GPU_EXPERTS=4`, если не указано иное, по одному прогону.
+Последняя строка — режим по умолчанию. `STRATA_MLA_SIMT=1` выбирает ядро «одна волна на голову» с тем же жадным выводом.
 
-| | pp 4096 (tok/s) | decode after it (tok/s) |
+| | pp 4096 (tok/s) | decode после него (tok/s) |
 |---|---|---|
-| MLA through the host-side fallback (`mla_heads`) | 137.2 | 18.3 |
-| fused MLA, one-wave-a-head kernel (`mla_qpack`) | 198.4, 200.5 | 18.9 |
-| fused MLA on the matrix cores (`mla_attn_wmma`) | 338.7 | 19.9 |
+| MLA через хостовый fallback (`mla_heads`) | 137.2 | 18.3 |
+| fused MLA, ядро one-wave-a-head (`mla_qpack`) | 198.4, 200.5 | 18.9 |
+| fused MLA на матричных ядрах (`mla_attn_wmma`) | 338.7 | 19.9 |
 
-Long prompts, same settings with `--ctx` set to fit. The rows "indexer grid fixed" and "`idx_score_dec`" are the
-default.
+Длинные промпты, те же настройки с `--ctx`, подогнанным под объём. Строки «исправленная сетка индексатора» и «`idx_score_dec`» —
+поведение по умолчанию.
 
 | | pp 32768 | pp 65536 |
 |---|---|---|
-| prefill, one-wave-a-head kernel | 162.3 tok/s | - |
+| prefill, ядро one-wave-a-head | 162.3 tok/s | - |
 | prefill, `mla_attn_wmma` | 272.8 tok/s | 203.0 tok/s |
-| decode after the prompt, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
-| prefill, indexer grid fixed | 319.4 tok/s | 274.8 tok/s |
+| decode после промпта, `mla_attn_wmma` | 11.9 tok/s | 9.2 tok/s |
+| prefill, исправленная сетка индексатора | 319.4 tok/s | 274.8 tok/s |
 | decode, `idx_score_dec` | 17.4 tok/s | 16.1 tok/s |
 | prefill, `STRATA_IDX_WMMA=1` | 372.1 tok/s | - |
-| peak VRAM, including 1.1 GiB of desktop | 8.4 GiB | 9.2 GiB |
+| пик VRAM, включая 1.1 GiB рабочего стола | 8.4 GiB | 9.2 GiB |
 
-`STRATA_IDX_WMMA=1` computes the indexer scores of a prompt on the matrix cores, with f16 products. Where scores are
-close, it changes which keys a query selects. On a 3k-token prompt, 24% of the top-2048 key sets are identical to the
-default f32 kernel's. The mean overlap is 99.7% and the lowest 77%. Greedy output flips at the first near-tie, so the
-switch is off by default.
+`STRATA_IDX_WMMA=1` вычисляет оценки индексатора промпта на матричных ядрах с произведениями f16. Там, где оценки
+близки, меняется набор ключей, выбираемых запросом. На промпте в 3k токенов 24% наборов из топ-2048 ключей полностью совпадают с
+ядром f32 по умолчанию. Среднее пересечение — 99.7%, минимальное — 77%. Жадный вывод расходится на первом же близком логите, поэтому
+переключатель по умолчанию выключен.
 
-Fix `STRATA_DS_CPU_SHARE` for a repeatable run. By default the CPU's share of the missed experts adapts to timing,
-and the CPU computes them at a different precision. Two default runs can differ after a near-tie.
+Зафиксируйте `STRATA_DS_CPU_SHARE` для воспроизводимых запусков. По умолчанию доля промахов, вычисляемая на CPU, адаптируется по таймингам,
+а CPU считает их с другой точностью. Два запуска по умолчанию могут разойтись после близкого логита.
 
-### Faster prefill
+### Более быстрый prefill
 
-- `STRATA_DS_PIN=1` page-locks the experts in the mapped model file at load (93 tensors, 21.2 GB, 2.0 s). The pages
-  stay locked in RAM for the life of the process, so it is off by default. Greedy output does not change.
-- `STRATA_DS_CHUNK` sets the prompt chunk in tokens (default 1024). With `STRATA_DS_PIN=1` and budget 4, more than
-  1536 does not help: 447.2 tok/s at 2048, 448.1 at 3072 and 411.8 at 4096.
+- `STRATA_DS_PIN=1` закрепляет страницы (page-lock) экспертов в отображённом файле модели при загрузке (93 тензора, 21.2 GB, 2.0 s). Страницы
+  остаются заблокированными в RAM на всё время жизни процесса, поэтому опция по умолчанию выключена. Жадный вывод не меняется.
+- `STRATA_DS_CHUNK` задаёт размер чанка промпта в токенах (по умолчанию 1024). При `STRATA_DS_PIN=1` и бюджете 4 увеличение сверх
+  1536 не помогает: 447.2 tok/s при 2048, 448.1 при 3072 и 411.8 при 4096.
 
-At pp 4096, `--ctx 5120`, one run each:
+При pp 4096, `--ctx 5120`, по одному прогону:
 
-| | prefill (tok/s) | decode (tok/s) | peak VRAM |
+| | prefill (tok/s) | decode (tok/s) | пик VRAM |
 |---|---|---|---|
 | `STRATA_DS_GPU_EXPERTS=4`, chunk 1024 | 335.9 | 19.3 | 7.9 GiB |
-| budget 4, `STRATA_DS_CHUNK=1536` | 365.8, 368.9 | 19.6, 19.4 | 8.1 GiB |
-| budget 6, chunk 1024 | 338.0 | 20.7 | 11.3 GiB |
-| budget 6, chunk 1536 | 383.5 | 20.8 | 11.5 GiB |
-| budget 4, chunk 1536, `STRATA_DS_PIN=1` | 452.0 | 24.7 | 8.1 GiB |
+| бюджет 4, `STRATA_DS_CHUNK=1536` | 365.8, 368.9 | 19.6, 19.4 | 8.1 GiB |
+| бюджет 6, chunk 1024 | 338.0 | 20.7 | 11.3 GiB |
+| бюджет 6, chunk 1536 | 383.5 | 20.8 | 11.5 GiB |
+| бюджет 4, chunk 1536, `STRATA_DS_PIN=1` | 452.0 | 24.7 | 8.1 GiB |
 
 ## Inkling 2
 
-Inkling 2 Mini UD-Q4_K_XL, 9070 XT, X470 (PCIe 3.0) with dual-channel DDR4 (36 GB/s read). The model and its command
-are in [MODELS.md](MODELS.md).
+Inkling 2 Mini UD-Q4_K_XL, 9070 XT, X470 (PCIe 3.0) с двухканальной DDR4 (36 GB/s чтение). Модель и команда запуска
+приведены в [MODELS.md](MODELS.md).
 
-### Expert pool
+### Пул экспертов
 
-By default every layer keeps its most used experts in VRAM, and the CPU computes the rest. The routing counts are
-saved as `~/.cache/rusting_strata/inkling2-profile-*.f32` when the model unloads. They place the experts of the next
-load, so the first run of a model is slower.
+По умолчанию каждый слой держит в VRAM наиболее часто используемых экспертов, а остальных считает CPU. Счётчики маршрутизации
+сохраняются в `~/.cache/rusting_strata/inkling2-profile-*.f32` при выгрузке модели. Они определяют размещение экспертов при следующей
+загрузке, поэтому первый запуск модели медленнее.
 
-| 12 GB weight budget, desktop holds 3 GB | pp 512 | pp 4096 | decode |
+| Бюджет весов 12 GB, рабочий стол занимает 3 GB | pp 512 | pp 4096 | decode |
 |---|---|---|---|
-| slabs and hybrid layers | 443 tok/s | 438 tok/s | 39.8 / 38.9 tok/s |
-| pool, no profile yet | 329 | 378 | 49.7 / 55.7 |
-| pool, profile of one earlier run | 436 | 426 | 60.5 / 58.9 |
+| slab-блоки и гибридные слои | 443 tok/s | 438 tok/s | 39.8 / 38.9 tok/s |
+| пул, без профиля | 329 | 378 | 49.7 / 55.7 |
+| пул, с профилем предыдущего запуска | 436 | 426 | 60.5 / 58.9 |
 
-Decode is the decode after the prompt of each column. With the pool, greedy text is not bit-identical to Vulkan.
-`--fixed-experts` keeps the slabs, and its text is. `STRATA_INK_SLABS=1` keeps the slabs and pools only the layers
-they leave out.
+Decode — это декодирование после промпта соответствующего столбца. С пулом жадный текст не является побитово идентичным Vulkan.
+`--fixed-experts` сохраняет slab-блоки, и его текст совпадает с Vulkan. `STRATA_INK_SLABS=1` сохраняет slab-блоки и помещает в пул только те слои,
+которые не вошли в slab-блоки.
 
-A slab is a layer with all 128 experts in VRAM. The first row above is this older layout. Its decode, with
-`bench --pp 512 --tg 64`, before and after changes to the expert split and the VRAM cache:
+Slab-блок — это слой, у которого все 128 экспертов находятся в VRAM. Первая строка выше соответствует этому старому размещению. Его decode с
+`bench --pp 512 --tg 64` до и после изменений в разделении экспертов и кэше VRAM:
 
-| | 18 slabs (desktop holds 3.3 GB) | 22 slabs (desktop idle) |
+| | 18 slab-блоков (рабочий стол занимает 3.3 GB) | 22 slab-блока (рабочий стол в простое) |
 |---|---|---|
-| before | 34.5 tok/s | 48.2 tok/s |
-| after | 39.5 tok/s | 51.8 tok/s |
+| до | 34.5 tok/s | 48.2 tok/s |
+| после | 39.5 tok/s | 51.8 tok/s |
 
-### Prompt chunk size
+### Размер чанка промпта
 
-`STRATA_DS_PF_TOKENS` sets the rows of a prompt chunk (default 2048 on one card). The scratch costs about 0.55 GB of
-VRAM per 1024 rows. The chunk halves when it does not fit.
+`STRATA_DS_PF_TOKENS` задаёт число строк чанка промпта (по умолчанию 2048 на одной карте). Scratch-буфер требует около 0.55 GB
+VRAM на каждые 1024 строки. Если чанк не помещается, его размер уменьшается вдвое.
 
-9.5 GB weight budget, desktop at 2.2 GB, `bench --pp 512,4096 --tg 32`:
+Бюджет весов 9.5 GB, рабочий стол на 2.2 GB, `bench --pp 512,4096 --tg 32`:
 
-| rows | pp 512 | pp 4096 | decode | peak VRAM, card |
+| строк | pp 512 | pp 4096 | decode | пик VRAM, карта |
 |---|---|---|---|---|
 | 256 | 265 tok/s | 278 tok/s | 49.5 tok/s | 13.47 GB |
 | 2048 | 387 | 767 | 48.9 | 14.61 GB |
 | 4096 | 393 | 891 | 48.8 | 15.48 GB |
 
-The code clamps `STRATA_DS_PF_TOKENS` to 2048, so this build cannot repeat the 4096 row.
+Код ограничивает `STRATA_DS_PF_TOKENS` значением 2048, поэтому в этой сборке нельзя повторить строку с 4096.
 
-`STRATA_INK_PIN=1` page-locks the pooled experts in the mapped file (15.8 GB in 1.8 s): pp 4096 855 tok/s, decode
-51-53. That much RAM stays locked while the model is loaded, so it is off by default.
+`STRATA_INK_PIN=1` закрепляет (page-lock) экспертов пула в отображённом файле (15.8 GB за 1.8 s): pp 4096 855 tok/s, decode
+51-53. Столько RAM остаётся заблокировано, пока модель загружена, поэтому опция по умолчанию выключена.
 
-### Faster kernels
+### Более быстрые ядра
 
-By default HIP runs Inkling 2 on the faster attention and controller kernels. They sum in another order, so greedy
-text can differ from the older kernels and from Vulkan at a near tie. `--fixed-experts` keeps the older kernels.
-`STRATA_DS_FAST_KERNELS=0` selects the older kernels, and `1` the faster ones under `--fixed-experts` too.
+По умолчанию HIP запускает Inkling 2 на более быстрых ядрах внимания и контроллера. Они суммируют в другом порядке, поэтому жадный
+текст может отличаться от старых ядер и от Vulkan при близких логитах. `--fixed-experts` сохраняет старые ядра.
+`STRATA_DS_FAST_KERNELS=0` выбирает старые ядра, а `1` — более быстрые, в том числе с `--fixed-experts`.
 
-`bench --pp 512,4096 --tg 64`, alternating runs with a browser open on the desktop:
+`bench --pp 512,4096 --tg 64`, чередующиеся прогоны с открытым браузером на рабочем столе:
 
 | | pp 4096 | decode |
 |---|---|---|
-| older kernels | 701, 908, 1001 tok/s | 51-62 tok/s |
-| faster kernels | 1531, 1648, 1686 tok/s | 52-66 tok/s |
+| старые ядра | 701, 908, 1001 tok/s | 51-62 tok/s |
+| более быстрые ядра | 1531, 1648, 1686 tok/s | 52-66 tok/s |
 
-## Integrated GPUs
+## Интегрированные GPU
 
-An integrated GPU (Strix Halo, gfx1151) has no VRAM of its own: device memory is system RAM from the GTT pool.
+У интегрированного GPU (Strix Halo, gfx1151) нет собственной VRAM: память устройства — это системная RAM из пула GTT.
 
-- Free memory is read from the GTT pool, capped by the host's available RAM. amdgpu's VRAM figure is only the BIOS
-  carve-out (512 MB by default). `MemAvailable` still counts the pages of the model file this process reads, so a
-  pool sized from it can over-allocate by the model's size and reclaim those pages back; leave a margin for them.
-- `STRATA_MAP_EXPERTS=1` registers the expert tensors' pages of the mapped model file with the device, and the
-  kernels read every expert there. The experts take no device memory and are not copied at load. The CPU and the GPU
-  share the page cache. The registered pages do not count against the GTT pool.
-- The model must fit in RAM (`STRATA_PRELOAD=1` overrides the check); a larger model makes the switch fall back to
-  the expert pool with a message. A registration that fails does the same, and releases the ranges it had registered
-  already.
-- Registration does not pin the pages: amdgpu tracks them as a userptr through HMM, and `VmPin` stays at 0 with
-  20.9 GB registered. The kernel may still reclaim or migrate them; the GPU would then wait while the driver
-  restores the mapping (expected from how HMM works, not measured). On an idle 64 GB machine nothing moves during load or decode (no swap, reclaim scans or
-  migrations). `STRATA_MLOCK_EXPERTS=1` locks them (raise `ulimit -l` first); it measured no faster there,
-  36.5-37.2 against 36.3-37.1 tok/s.
-- Not measured: decode while the host runs short of memory with the pages registered and not locked.
+- Свободная память считывается из пула GTT с ограничением по доступной RAM хоста. Показатель VRAM от amdgpu — это лишь BIOS
+  carve-out (по умолчанию 512 MB). `MemAvailable` по-прежнему учитывает страницы файла модели, которые читает этот процесс, поэтому пул,
+  рассчитанный по нему, может перераспределить память на размер модели и вытеснить эти страницы обратно; оставляйте для них запас.
+- `STRATA_MAP_EXPERTS=1` регистрирует страницы тензоров экспертов из отображённого файла модели на устройстве, и
+  ядра читают каждого эксперта напрямую оттуда. Эксперты не занимают память устройства и не копируются при загрузке. CPU и GPU
+  разделяют кэш страниц. Зарегистрированные страницы не засчитываются в пул GTT.
+- Модель должна помещаться в RAM (`STRATA_PRELOAD=1` отключает эту проверку); при более крупной модели переключатель откатывается на
+  пул экспертов с соответствующим сообщением. Неудачная регистрация делает то же самое и освобождает уже зарегистрированные
+  диапазоны.
+- Регистрация не закрепляет страницы в памяти: amdgpu отслеживает их как userptr через HMM, и `VmPin` остаётся равным 0 при
+  20.9 GB зарегистрированной памяти. Ядро ОС всё ещё может вытеснить или мигрировать их; в этом случае GPU будет ждать, пока драйвер
+  восстановит отображение (ожидается исходя из устройства HMM, не измерялось). На незагруженной машине с 64 GB при загрузке и decode ничего не перемещается (нет подкачки, сканирования reclaim или
+  миграций). `STRATA_MLOCK_EXPERTS=1` блокирует их (сначала поднимите `ulimit -l`); в замерах это не дало ускорения:
+  36.5-37.2 против 36.3-37.1 tok/s.
+- Не измерялось: decode в условиях нехватки памяти на хосте при зарегистрированных, но незаблокированных страницах.
 
-Use `STRATA_MAP_EXPERTS=1` on a machine with a strong integrated GPU, such as Strix Halo. It is not the default:
-set it for every command, `calibrate` included. `STRATA_EXPERT_MB` wins over it: that variable asks for the expert
-pool, and the log line says the switch is ignored.
+Используйте `STRATA_MAP_EXPERTS=1` на машине с мощным интегрированным GPU, например Strix Halo. Это не настройка по умолчанию:
+задавайте её для каждой команды, включая `calibrate`. `STRATA_EXPERT_MB` имеет приоритет над ней: эта переменная запрашивает
+пул экспертов, и в логе выводится сообщение о том, что переключатель проигнорирован.
 
 ```bash
 STRATA_MAP_EXPERTS=1 rustingstrata serve --model model.gguf --gpu --backend hip
 ```
 
-Qwen4-35B-A3B UD-Q4_K_XL on a Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP runtime 7.17, not calibrated,
+Qwen4-35B-A3B UD-Q4_K_XL на Radeon 8060S (Ryzen AI Max+ PRO 395, 64 GB), HIP runtime 7.17, без калибровки,
 `bench --pp 4096 --tg 32 --mtp 0 --ctx 8192 --reps 3`:
 
-| | prefill (tok/s) | decode (tok/s) | device memory |
+| | prefill (tok/s) | decode (tok/s) | память устройства |
 |---|---|---|---|
-| 12 GB weight budget (`--vram-margin 8192`), 3851 of 10240 experts in the pool | 1014 | 34.6 | 12.0 GB |
-| `STRATA_MAP_EXPERTS=1`, every expert in place | 1031 | 34.9 | 4.3 GB |
-| the same, with the launch-count fusions of this release | | 39 | |
-| Vulkan backend, same machine and model | 20% below HIP | 44 | |
+| бюджет весов 12 GB (`--vram-margin 8192`), 3851 из 10240 экспертов в пуле | 1014 | 34.6 | 12.0 GB |
+| `STRATA_MAP_EXPERTS=1`, все эксперты на месте | 1031 | 34.9 | 4.3 GB |
+| то же самое с объединениями запусков (fusions) этого релиза | | 39 | |
+| бэкенд Vulkan, та же машина и модель | на 20% ниже HIP | 44 | |
 
-Decode on this machine is bound by the gaps between launches, not by the kernels. The fused launches cut the launch
-count of a Qwen4 decode token (159 hyper-connection, 80 hc_silu, 30 DeltaNet gate and 40 SwiGLU launches fewer), and
-decode went from 34.9 to 39 tok/s, still behind Vulkan's 44 tok/s. HIP keeps the better prefill (Vulkan's is 20% lower),
-so on Strix Halo use Vulkan where decode speed matters most and HIP for long prompts. Vulkan locks the experts in RAM;
-HIP does not, so the kernel can reclaim their pages under memory pressure and HIP is the friendlier of the two on a
-desktop. Locking the pages alone does not close the gap: `STRATA_MLOCK_EXPERTS=1` on HIP measured no faster.
+Скорость decode на этой машине ограничена паузами между запусками ядер, а не самими ядрами. Объединённые запуски сократили количество
+запусков на один декодированный токен Qwen4 (на 159 запусков hyper-connection, 80 hc_silu, 30 DeltaNet gate и 40 SwiGLU меньше), и
+decode вырос с 34.9 до 39 tok/s, всё ещё уступая 44 tok/s на Vulkan. За HIP остаётся более быстрый prefill (у Vulkan он на 20% ниже),
+поэтому на Strix Halo используйте Vulkan там, где важнее скорость decode, и HIP — для длинных промптов. Vulkan блокирует экспертов в RAM;
+HIP этого не делает, поэтому ядро ОС может освобождать их страницы под давлением памяти, и на рабочем столе HIP ведёт себя дружелюбнее.
+Одна лишь блокировка страниц не закрывает разрыв: `STRATA_MLOCK_EXPERTS=1` на HIP в замерах быстрее не работал.
 
-Perplexity of 6 chunks of 256 tokens: 4.3020 mapped (the same on two runs), 4.3314 with the pool, 4.3236 with every
-expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 with the pool.
+Перплексия на 6 чанках по 256 токенов: 4.3020 в режиме mapped (одинакова в двух прогонах), 4.3314 с пулом, 4.3236 при всех
+экспертах на CPU. С `--mtp 2 --tg 64`: 993 / 51.4 tok/s в режиме mapped, 899 / 48.2 с пулом.
 
-## Errors
+## Ошибки
 
-| Message or symptom | Fix |
+| Сообщение или симптом | Исправление |
 |---|---|
-| `no HIP runtime: ...` | Install the ROCm runtime, or point `STRATA_HIP` at `libamdhip64.so`. |
-| `hiprtc is required to compile the kernels` | Install hiprtc, or point `STRATA_HIPRTC` at `libhiprtc.so`. |
-| `hipInit: ...` | Check that `rocminfo` lists the card and that your user can open `/dev/kfd`. |
-| `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Set `STRATA_HIP_ARCH`. |
-| `HIP backend needs wave32; <gfx> reports warp size 64` | Use `--backend vulkan`. |
-| `HIP device N: M device(s) present` | Pass a `--device` index that exists. |
-| `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Pass one index, or use CUDA or Vulkan. |
-| `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Drop one of the two flags. |
-| `hiprtc (<gfx>): ...` and a compiler log | Open an issue with the full output. |
-| A fault that names no kernel | Rerun with `STRATA_HIP_SYNC=1`, or `STRATA_HIP_TRACE=1` if the process dies. |
-| Output you suspect the matrix cores of | Compare with `STRATA_HIP_WMMA=0`. |
-| VRAM fills with GigaChat 4 | Set `STRATA_DS_GPU_EXPERTS=4`. |
+| `no HIP runtime: ...` | Установите среду выполнения ROCm или укажите путь к `libamdhip64.so` в `STRATA_HIP`. |
+| `hiprtc is required to compile the kernels` | Установите hiprtc или укажите путь к `libhiprtc.so` в `STRATA_HIPRTC`. |
+| `hipInit: ...` | Проверьте, что `rocminfo` видит карту, а у вашего пользователя есть доступ к `/dev/kfd`. |
+| `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Задайте `STRATA_HIP_ARCH`. |
+| `HIP backend needs wave32; <gfx> reports warp size 64` | Используйте `--backend vulkan`. |
+| `HIP device N: M device(s) present` | Передайте существующий индекс `--device`. |
+| `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Передайте один индекс или используйте CUDA либо Vulkan. |
+| `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Уберите один из этих двух флагов. |
+| `hiprtc (<gfx>): ...` и лог компилятора | Откройте issue с полным выводом. |
+| Сбой без указания ядра | Повторите запуск с `STRATA_HIP_SYNC=1` или с `STRATA_HIP_TRACE=1`, если процесс падает. |
+| Подозрение на искажение вывода матричными ядрами | Сравните с `STRATA_HIP_WMMA=0`. |
+| VRAM переполняется на GigaChat 4 | Задайте `STRATA_DS_GPU_EXPERTS=4`. |
 
-## Switches
+## Переключатели
 
-Environment variables for tests and tuning.
+Переменные окружения для тестирования и настройки.
 
-| Variable | What it does |
+| Переменная | Что делает |
 |---|---|
-| `STRATA_HIP_WMMA=0` | CUDA cores instead of matrix cores in prefill, and the f16 GEMM instead of the int8 WMMA. Prefill at pp 1024: 737 tok/s, against 1684. |
-| `STRATA_MMQ=types` | The weight types the dense int8 prefill GEMM keeps for. Empty is the f16 GEMM for all. |
-| `STRATA_HIP_GRAPH=0` | Runs the forward every time. By default it is captured (+5% decode). |
-| `STRATA_NO_GRAPH=1` | Turns capture off for both GPU backends. |
-| `STRATA_HIP_SYNC=1` | Waits after every launch, so a hardware exception names its kernel. |
-| `STRATA_HIP_TRACE=1` | Prints every launch before it goes out (grid, block, shared memory). |
-| `STRATA_HIP_BLOCKING=1` | The host sleeps while it waits for the GPU instead of spinning one core. CPU time of a bench 18.0 s to 4.3 s, decode 0.3-0.9 tok/s slower on Strix Halo. |
-| `STRATA_FIXED_EXPERTS` | Same as `--fixed-experts`. |
-| `STRATA_QSA_GATHER=N` | QSA prefill: from N prompt positions on, the selected cells go through the gather kernel instead of the tile sweep (default 8K, `0` off). 1.85x at 120K, 4-5% behind at 8K. Not with a turbo K/V cache. |
-| `STRATA_MAP_EXPERTS=1` | Integrated GPU: the kernels read every expert in place from the mapped model file. No expert copy in device memory. A model larger than RAM falls back to the pool. See [Integrated GPUs](#integrated-gpus). |
-| `STRATA_DS_GPU_EXPERTS=N` | Weight budget in GB (plain weights and expert cache). |
-| `STRATA_DS_CPU_SHARE=X` | Fixes the CPU's share of the experts that miss the cache. |
-| `STRATA_DS_PROF=1` | Prints timers of the forward (route, experts, attention). |
-| `STRATA_DS_CHUNK=N` | GigaChat 4: prompt chunk in tokens. |
-| `STRATA_DS_PIN=1` | GigaChat 4: page-locks the routed experts (about 21 GB of RAM). |
-| `STRATA_MLA_SIMT=1` | GigaChat 4: MLA prompt attention on the one-wave-a-head kernel. |
-| `STRATA_IDX_WMMA=1` | GigaChat 4: prompt indexer scores on the matrix cores. |
-| `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: MLA attention on the CPU. Output matches the GPU until the first near-tie. |
-| `STRATA_DS_FAST_KERNELS` | Inkling 2: `0` older kernels, `1` faster kernels. |
-| `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: per-kernel overrides. See [USAGE.md](USAGE.md). |
-| `STRATA_INK_SLABS=1` | Inkling 2: slabs, and a pool only for the layers they leave out. |
-| `STRATA_INK_PIN=1` | Inkling 2: page-locks the pooled experts. |
-| `STRATA_DS_PF_TOKENS=N` | Inkling 2: rows of a prompt chunk. |
-| `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | GEMV rows per warp: all, MoE or dense. |
-| `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Threads per block of the integer GEMV. |
-| `STRATA_GEMV_LOADW` | Load width of the GEMV kernels, `0` or `1`. |
+| `STRATA_HIP_WMMA=0` | CUDA-ядра вместо матричных ядер на prefill и f16 GEMM вместо int8 WMMA. Prefill при pp 1024: 737 tok/s против 1684. |
+| `STRATA_MMQ=types` | Типы весов, для которых сохраняется плотный int8 prefill GEMM. Пустое значение включает f16 GEMM для всех типов. |
+| `STRATA_HIP_GRAPH=0` | Выполняет прямой проход каждый раз заново. По умолчанию граф захватывается (+5% decode). |
+| `STRATA_NO_GRAPH=1` | Отключает захват графа для обоих GPU-бэкендов. |
+| `STRATA_HIP_SYNC=1` | Ожидает завершения после каждого запуска ядра, благодаря чему аппаратное исключение указывает на конкретное ядро. |
+| `STRATA_HIP_TRACE=1` | Печатает параметры каждого запуска перед отправкой (grid, block, shared memory). |
+| `STRATA_HIP_BLOCKING=1` | Хост засыпает в ожидании GPU вместо активного опроса одного ядра. Время CPU для бенчмарка снижается с 18.0 s до 4.3 s, decode медленнее на 0.3-0.9 tok/s на Strix Halo. |
+| `STRATA_FIXED_EXPERTS` | То же, что `--fixed-experts`. |
+| `STRATA_QSA_GATHER=N` | QSA prefill: начиная с N позиций промпта выбранные ячейки проходят через ядро gather вместо прохода по тайлам (по умолчанию 8K, `0` — отключено). 1.85x на 120K, на 4-5% медленнее на 8K. Не работает с turbo K/V cache. |
+| `STRATA_MAP_EXPERTS=1` | Интегрированный GPU: ядра читают каждого эксперта напрямую из отображённого файла модели. Эксперты не копируются в память устройства. Если модель больше RAM, выполняется откат на пул. См. [Интегрированные GPU](#интегрированные-gpu). |
+| `STRATA_DS_GPU_EXPERTS=N` | Бюджет весов в GB (обычные веса и кэш экспертов). |
+| `STRATA_DS_CPU_SHARE=X` | Фиксирует долю промахнувшихся мимо кэша экспертов, выполняемую на CPU. |
+| `STRATA_DS_PROF=1` | Печатает таймеры прямого прохода (route, experts, attention). |
+| `STRATA_DS_CHUNK=N` | GigaChat 4: размер чанка промпта в токенах. |
+| `STRATA_DS_PIN=1` | GigaChat 4: закрепляет (page-lock) маршрутизируемых экспертов в памяти (около 21 GB RAM). |
+| `STRATA_MLA_SIMT=1` | GigaChat 4: MLA prompt attention на ядре one-wave-a-head. |
+| `STRATA_IDX_WMMA=1` | GigaChat 4: оценки индексатора промпта на матричных ядрах. |
+| `STRATA_GIGA_CPU_ATTN=1` | GigaChat 4: внимание MLA на CPU. Вывод совпадает с GPU до первого близкого логита. |
+| `STRATA_DS_FAST_KERNELS` | Inkling 2: `0` — старые ядра, `1` — более быстрые ядра. |
+| `STRATA_CTRL_TILE=0`, `STRATA_DS_ATTN_OLD=1`, `STRATA_DS_ATTN_KP4=1` | Inkling 2: переопределения отдельных ядер. См. [USAGE.md](USAGE.md). |
+| `STRATA_INK_SLABS=1` | Inkling 2: slab-блоки, а пул используется только для слоёв, которые в них не вошли. |
+| `STRATA_INK_PIN=1` | Inkling 2: закрепляет (page-lock) экспертов в пуле. |
+| `STRATA_DS_PF_TOKENS=N` | Inkling 2: число строк чанка промпта. |
+| `STRATA_RPW`, `STRATA_RPW_MOE`, `STRATA_RPW_DENSE` | Число строк GEMV на warp: все, MoE или плотные слои. |
+| `STRATA_GEMV_BLOCK`, `STRATA_GEMV_BLOCK_MOE`, `STRATA_GEMV_BLOCK_DENSE` | Число потоков в блоке для целочисленного GEMV. |
+| `STRATA_GEMV_LOADW` | Ширина загрузки ядер GEMV: `0` или `1`. |
 
-## Credits
+## Благодарности
 
-The compatibility shim `src/hip/compat.h` follows the structure and several implementations of
-`include/strata/hip_compat/intrinsics.hpp` from the Strata project (MIT, (c) 2025 Niko1221,
-https://github.com/Niko1221/Strata). See [THANKS.md](../THANKS.md).
+Прослойка совместимости `src/hip/compat.h` следует структуре и ряду реализаций из
+`include/strata/hip_compat/intrinsics.hpp` проекта Strata (MIT, (c) 2025 Niko1221,
+https://github.com/Niko1221/Strata). См. [THANKS.md](../THANKS.md).
 
-Strata also has prompt attention on the matrix cores (`src/kernels/cuda/qsa_prompt_attn.cu`) and a chunked gated
-delta-rule scan (`gdn_chunk.cu`, `gdn_tc.cuh`, `gdn_wmma12.inc`). The matrix-core attention in this backend was
-written independently and matches that work in a different design. The chunked scan was measured and not ported.
+В Strata также есть внимание для промпта на матричных ядрах (`src/kernels/cuda/qsa_prompt_attn.cu`) и чанковое сканирование gated
+delta-rule (`gdn_chunk.cu`, `gdn_tc.cuh`, `gdn_wmma12.inc`). Внимание на матричных ядрах в данном бэкенде было
+написано независимо и соответствует той работе при иной архитектуре. Чанковое сканирование было измерено, но не портировалось.

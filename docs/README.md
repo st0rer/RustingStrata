@@ -1,31 +1,32 @@
-# Docs
+# Документация
 
-Install, quick start and the headline numbers are in the [README](../README.md).
+Установка, быстрый старт и ключевые результаты — в корневом [README](../README.md).
 
-## Guides
+## Руководства
 
-- [USAGE.md](USAGE.md): every command and flag, the chat page, the server API, prompt caching, several GPUs.
-- [MODELS.md](MODELS.md): supported models and GGUF types, and the notes for each model.
-- [HOSTING.md](HOSTING.md): running a server for other people (keys, TLS, systemd, usage log).
-- [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` and the file it writes.
-- [VISION.md](VISION.md): image input.
-- [LORA.md](LORA.md): LoRA and abliteration adapters.
-- [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
-- [AMD.md](AMD.md): known AMD issues and what to send in a report.
-- [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
-- [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
+- [XEON_CMP50_QWEN_TUNING.md](XEON_CMP50_QWEN_TUNING.md): глубокая настройка под Intel Xeon E5-2696 v3 + 128 ГБ DDR3L-1866 4Rx4 + CMP 50HX 20 ГБ (`cmp50 unlock` + PCIe Gen2 x16) и CachyOS Linux для Qwen 4 / Qwen Flash Next.
+- [INKLING2_DSPARK_TUNING.md](INKLING2_DSPARK_TUNING.md): настройка и тюнинг Inkling 2 / DSpark на GPU и CPU.
+- [USAGE.md](USAGE.md): все команды и флаги, веб-чат, API сервера, кэширование промптов, работа с несколькими GPU.
+- [MODELS.md](MODELS.md): поддерживаемые модели, типы GGUF и заметки по каждой модели.
+- [HOSTING.md](HOSTING.md): запуск сервера для других пользователей (ключи доступа, TLS, systemd, журнал использования).
+- [CALIBRATION.md](CALIBRATION.md): `rustingstrata calibrate` и формат файла калибровки.
+- [VISION.md](VISION.md): ввод изображений.
+- [LORA.md](LORA.md): адаптеры LoRA и аблитерации.
+- [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): все видеокарты, проверенные на данный момент.
+- [AMD.md](AMD.md): известные проблемы AMD и что прикладывать к баг-репорту.
+- [HIP.md](HIP.md): бэкенд HIP (ROCm) для карт AMD.
+- [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): настройки для DeepSeek-V4.1 на 2× L40S (на самой машине пока не измерялись).
 
-## Benchmark history
+## История бенчмарков
 
-- [BENCHMARKS.md](BENCHMARKS.md): every model against llama.cpp, and other engines where measured.
+- [BENCHMARKS.md](BENCHMARKS.md): сравнение каждой модели с `llama.cpp` и другими движками там, где замерялось.
 
-Raw results of single runs:
+Сырые результаты отдельных прогонов:
 
-- [baseline.md](baseline.md): llama.cpp baseline and `--n-cpu-moe` sweep on the RTX 3060.
-- [m2-results.md](m2-results.md): GPU forward and parity.
-- [m4-results.md](m4-results.md): chunked prefill.
-- [m6-results.md](m6-results.md): v1.0 gate run against llama.cpp.
-- [V100-results.md](V100-results.md): V100 parity and benchmarks, written by `tools/bench_v100.sh`.
-- [datacenter-nvidia-results.md](datacenter-nvidia-results.md): A100, A30, L40S and H100 test runs and benchmarks.
-- [qwen4-long-context-results.md](qwen4-long-context-results.md): community run, Qwen4-35B-A3B tool calls and code from
-  64K to 512K context on an RTX 4070 Ti 12 GB.
+- [baseline.md](baseline.md): базовый замер `llama.cpp` и перебор `--n-cpu-moe` на RTX 3060.
+- [m2-results.md](m2-results.md): прямой проход на GPU и паритет.
+- [m4-results.md](m4-results.md): чанковый prefill.
+- [m6-results.md](m6-results.md): контрольный прогон v1.0 против `llama.cpp`.
+- [V100-results.md](V100-results.md): паритет и бенчмарки на V100, сформированные скриптом `tools/bench_v100.sh`.
+- [datacenter-nvidia-results.md](datacenter-nvidia-results.md): тестовые прогоны и бенчмарки на A100, A30, L40S и H100.
+- [qwen4-long-context-results.md](qwen4-long-context-results.md): замер от сообщества — Qwen4-35B-A3B с tool calls и кодом от 64K до 512K контекста на RTX 4070 Ti 12 ГБ.
