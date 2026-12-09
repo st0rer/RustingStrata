@@ -491,7 +491,11 @@ impl GpuModel<'_> {
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
+            let copy = self.parked[i].sys.then(|| {
+                let mut c = self.parked[i].clone();
+                c.hits = c.hits.saturating_add(1);
+                c
+            });
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
@@ -582,6 +586,12 @@ impl GpuModel<'_> {
                     (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), owner);
                 }
             }
+        }
+        for &(sl, _, tokens, ..) in jobs {
+            self.use_slot(sl);
+            self.reset_shortlist();
+            self.note_short_tokens(tokens);
+            if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         }
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
@@ -698,7 +708,7 @@ impl GpuModel<'_> {
         } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
-        let fill = self.mtp_synced() && self.pf_mrope.is_none();
+        let fill = rows.is_none() && self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
@@ -1459,7 +1469,8 @@ impl GpuModel<'_> {
             // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).
             if !fill { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
         }
-        if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
+        if rows.is_none()
+            && let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat
         {
             let g = &self.gpu;
@@ -1485,7 +1496,7 @@ impl GpuModel<'_> {
                 )?;
             }
         }
-        if let Some(df) = self.dflash.as_mut() {
+        if rows.is_none() && let Some(df) = self.dflash.as_mut() {
             df.pos += t;
             df.pend_ctx = 0;
         }
@@ -1620,7 +1631,10 @@ impl GpuModel<'_> {
         };
         let mut q = Some(&mut *self);
         while let Some(p) = q {
-            for &(s, ..) in rows { *p.slot_pos(s) += 1; }
+            for &(s, tok, _) in rows {
+                *p.slot_pos(s) += 1;
+                p.note_batched_step_slot(s, tok);
+            }
             p.row_tokens += t;
             p.after_experts(t, p.row_tokens)?;
             q = p.next.as_deref_mut();

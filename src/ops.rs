@@ -263,6 +263,24 @@ impl Sampler {
         self.think_guard.as_ref().is_some_and(ThinkGuard::is_active)
     }
 
+    pub fn has_logit_bias(&self) -> bool {
+        self.limit.as_ref().is_some_and(|c| c.has_bias())
+    }
+
+    /// True when penalties or per-token `logit_bias` alter target logits relative to GPU raw argmax.
+    pub fn has_logit_modifiers(&self) -> bool {
+        self.repeat != 1.0
+            || self.presence != 0.0
+            || self.frequency != 0.0
+            || self.dry_mult > 0.0
+            || self.has_logit_bias()
+    }
+
+    /// Keep only the prefix of `drafts` accepted by an active grammar before running target verification.
+    pub fn prune_drafts(&self, drafts: &[u32]) -> usize {
+        self.limit.as_ref().map_or(drafts.len(), |c| c.prune_drafts(drafts))
+    }
+
     pub fn note_guard_tokens(&mut self, toks: &[u32]) {
         if let Some(g) = &mut self.think_guard {
             for &t in toks { g.observe(t); }

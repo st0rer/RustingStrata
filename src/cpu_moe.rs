@@ -1004,6 +1004,54 @@ mod avx2 {
         }
     }
 
+    /// Two-row `dot_iq4nl` sharing `q8` activation loads across rows `r0` and `r1` (bit-exact per row).
+    #[inline(always)]
+    pub fn dot2_iq4nl(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let (m4, ones) = (_mm_set1_epi8(0xF), _mm256_set1_epi16(1));
+            let (mut acc0_0, mut acc0_1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut acc1_0, mut acc1_1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let blk = |b: &[u8], yd: f32, q: __m256i| {
+                let bits = _mm_loadu_si128(b.as_ptr().add(2) as *const __m128i);
+                let w = _mm256_set_m128i(
+                    _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)),
+                    _mm_shuffle_epi8(values, _mm_and_si128(bits, m4)),
+                );
+                let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(q, w));
+                (_mm256_cvtepi32_ps(_mm256_madd_epi16(p16, ones)), ds(b, yd))
+            };
+            let n_pairs = r0.len().min(r1.len()) / 36;
+            for (i, (b0, b1)) in r0.chunks_exact(36).zip(r1.chunks_exact(36)).enumerate() {
+                if i + 2 < n_pairs {
+                    _mm_prefetch(r0.as_ptr().add((i + 2) * 36).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(r1.as_ptr().add((i + 2) * 36).cast::<i8>(), _MM_HINT_T0);
+                }
+                let (y, o) = (&xq[2 * i / 8], 2 * i % 8 * 32);
+                let (q0, q1) = (q8(y, o), q8(y, o + 32));
+                let (s00, d00) = blk(&b0[..18], y.d, q0);
+                let (s10, d10) = blk(&b1[..18], y.d, q0);
+                let (s01, d01) = blk(&b0[18..], y.d, q1);
+                let (s11, d11) = blk(&b1[18..], y.d, q1);
+                acc0_0 = _mm256_fmadd_ps(d00, s00, acc0_0);
+                acc1_0 = _mm256_fmadd_ps(d10, s10, acc1_0);
+                acc0_1 = _mm256_fmadd_ps(d01, s01, acc0_1);
+                acc1_1 = _mm256_fmadd_ps(d11, s11, acc1_1);
+            }
+            let n = r0.len() / 18;
+            if n % 2 == 1 {
+                let i = n - 1;
+                let (y, o) = (&xq[i / 8], i % 8 * 32);
+                let q = q8(y, o);
+                let (s0, d0) = blk(&r0[18 * i..18 * i + 18], y.d, q);
+                let (s1, d1) = blk(&r1[18 * i..18 * i + 18], y.d, q);
+                acc0_0 = _mm256_fmadd_ps(d0, s0, acc0_0);
+                acc1_0 = _mm256_fmadd_ps(d1, s1, acc1_0);
+            }
+            [hsum(_mm256_add_ps(acc0_0, acc0_1)), hsum(_mm256_add_ps(acc1_0, acc1_1))]
+        }
+    }
+
     /// `dot_iq4nl` of one row with four activations (see `super::int_dot4`).
     #[inline(always)]
     pub fn dot4_iq4nl(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq4nl(row, xq) }
@@ -1453,6 +1501,49 @@ mod avx2 {
         }
     }
 
+    /// Two-row `dot_q4` (Q4_0, Q4_1, Q5_0, Q5_1) sharing `q8` activation loads (bit-exact per row).
+    #[inline(always)]
+    pub fn dot2_q4<const T: u8>(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        let (bb, oh, oq) = super::q4_layout(T);
+        unsafe {
+            let (m4, ones) = (_mm_set1_epi8(0xF), _mm256_set1_epi16(1));
+            let sh_idx = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
+            let hi_pat = _mm256_set1_epi64x(0x7fbfdfeff7fbfdfe);
+            let neg1 = _mm256_set1_epi64x(-1);
+            let bit16 = _mm256_set1_epi8(16);
+            let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let (mut sumf0, mut sumf1) = (0f32, 0f32);
+            let decode = |b: &[u8]| {
+                let q = _mm_loadu_si128(b[oq..oq + 16].as_ptr() as *const __m128i);
+                let mut w = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q, 4), m4), _mm_and_si128(q, m4));
+                if oh > 0 {
+                    let qh = i32::from_le_bytes(b[oh..oh + 4].try_into().unwrap());
+                    let sh = _mm256_shuffle_epi8(_mm256_set1_epi32(qh), sh_idx);
+                    let set = _mm256_cmpeq_epi8(_mm256_or_si256(sh, hi_pat), neg1);
+                    w = _mm256_or_si256(w, _mm256_and_si256(set, bit16));
+                }
+                w
+            };
+            let n_blk = r0.len().min(r1.len()) / bb;
+            for (i, (b0, b1)) in r0.chunks_exact(bb).zip(r1.chunks_exact(bb)).enumerate() {
+                if i + 2 < n_blk {
+                    _mm_prefetch(r0.as_ptr().add((i + 2) * bb).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(r1.as_ptr().add((i + 2) * bb).cast::<i8>(), _MM_HINT_T0);
+                }
+                let (y, o) = (&xq[i / 8], i % 8 * 32);
+                let q_act = q8(y, o);
+                let bs_sum = (y.bs[o / 16] as i32 + y.bs[o / 16 + 1] as i32) as f32;
+                let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(decode(b0), q_act), ones);
+                let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(decode(b1), q_act), ones);
+                acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(s0), acc0);
+                acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(s1), acc1);
+                sumf0 += super::q4_min(T, b0) * y.d * bs_sum;
+                sumf1 += super::q4_min(T, b1) * y.d * bs_sum;
+            }
+            [hsum(acc0) + sumf0, hsum(acc1) + sumf1]
+        }
+    }
+
     /// Horizontal sum of eight i32.
     #[inline(always)]
     unsafe fn hsum_i32(v: __m256i) -> i32 { unsafe {
@@ -1823,21 +1914,29 @@ mod avx2 {
     }
 
     /// `super::rows_x8` for Q4_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`.
+    #[cfg(test)]
     #[inline(always)]
     pub fn rows_x8<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+        rows_x8_into::<V>(ty, w, rb, xq, sc, o, &mut Vec::new())
+    }
+
+    /// `super::rows_x8_into` for Q4_K, Q6_K, Q3_K, Q2_K and Q8_0 (false for another type); `V` as in `k16_x8`.
+    #[inline(always)]
+    pub fn rows_x8_into<const V: bool>(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>) -> bool {
         macro_rules! go { ($repack:path, $bb:expr, $tb:expr, $kern:ident $(, $g:expr)*) => {{
             let n = xq.len();
-            let mut tile = vec![0u8; rb / $bb * $tb];
+            let need = rb / $bb * $tb;
+            if tile.len() != need { tile.resize(need, 0); }
             for (g, o) in o.chunks_exact_mut(8 * n).enumerate() {
-                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, &mut tile);
+                $repack(&w[8 * g * rb..8 * (g + 1) * rb], rb, tile);
                 let mut put = |t: usize, v: [f32; 8]| for (r, v) in v.into_iter().enumerate() { o[r * n + t] = v * sc; };
                 let mut t = 0;
                 while t + 4 <= n {
-                    let v = $kern::<4, V $(, {$g})*>(&tile, [&xq[t][..], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
+                    let v = $kern::<4, V $(, {$g})*>(tile, [&xq[t][..], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
                     for (u, v) in v.into_iter().enumerate() { put(t + u, v); }
                     t += 4;
                 }
-                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(&tile, [&xq[t][..]])[0]); }
+                for t in t..n { put(t, $kern::<1, V $(, {$g})*>(tile, [&xq[t][..]])[0]); }
             }
             true
         }}; }
@@ -2311,10 +2410,16 @@ mod avx2 {
         vl4!(dot4_q8_0 dot4_iq4nl dot4_q5k dot4_q6k dot4_q4k dot4_q2k dot4_q3k dot4_iq2xxs dot4_iq2xs dot4_iq2s dot4_iq3xxs dot4_iq3s dot4_iq1s dot4_iq1m dot4_q2_0 dot4_iq4xs);
 
         /// The 8-row prefill tiles with VNNI `vpdpbusd`.
+        #[cfg(test)]
         pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+            rows_x8_into(ty, w, rb, xq, sc, o, &mut Vec::new())
+        }
+
+        /// The 8-row prefill tiles with VNNI `vpdpbusd`, reusing `tile` scratch across calls.
+        pub fn rows_x8_into(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>) -> bool {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-            unsafe fn k(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool { super::rows_x8::<true>(ty, w, rb, xq, sc, o) }
-            unsafe { k(ty, w, rb, xq, sc, o) }
+            unsafe fn k(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>) -> bool { super::rows_x8_into::<true>(ty, w, rb, xq, sc, o, tile) }
+            unsafe { k(ty, w, rb, xq, sc, o, tile) }
         }
     }
 
@@ -3214,6 +3319,11 @@ pub fn int_dot2(ty: GgmlType) -> Option<fn(&[u8], &[u8], &[Q8K]) -> [f32; 2]> {
     {
         return match ty {
             GgmlType::IQ4XS => Some(avx2::dot2_iq4xs),
+            GgmlType::IQ4NL => Some(avx2::dot2_iq4nl),
+            GgmlType::Q4_0 => Some(avx2::dot2_q4::<2>),
+            GgmlType::Q4_1 => Some(avx2::dot2_q4::<3>),
+            GgmlType::Q5_0 => Some(avx2::dot2_q4::<6>),
+            GgmlType::Q5_1 => Some(avx2::dot2_q4::<7>),
             GgmlType::Q4K => Some(avx2::dot2_q4k),
             GgmlType::Q5K => Some(avx2::dot2_q5k),
             GgmlType::Q6K => Some(avx2::dot2_q6k),
@@ -3286,12 +3396,79 @@ pub const Q8_X8_BLOCK: usize = 288;
 /// activation), which are also those of `int_dot` and `int_dot4`. VNNI `vpdpbusd` where the CPU has AVX-512VL/VNNI,
 /// also in a binary built for x86-64-v3. False when the binary has no AVX2 kernel, `ty` is another type, or
 /// STRATA_Q4K_X8=0 (off for all types): then the caller takes its usual path.
+#[repr(align(64))]
+struct WorkLane {
+    next: std::sync::atomic::AtomicUsize,
+    end: usize,
+}
+
+fn make_work_lanes(total_units: usize, n_threads: usize) -> Vec<WorkLane> {
+    if total_units == 0 { return Vec::new(); }
+    let n_lanes = n_threads.max(1).min(total_units);
+    let base = total_units / n_lanes;
+    let rem = total_units % n_lanes;
+    let mut off = 0usize;
+    (0..n_lanes)
+        .map(|i| {
+            let len = base + usize::from(i < rem);
+            let lane = WorkLane { next: std::sync::atomic::AtomicUsize::new(off), end: off + len };
+            off += len;
+            lane
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn run_work_lanes<S>(
+    lanes: &[WorkLane],
+    fallback: &std::sync::atomic::AtomicUsize,
+    mut state: S,
+    mut f: impl FnMut(&mut S, usize),
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n_lanes = lanes.len();
+    if n_lanes == 0 { return; }
+    let home = rayon::current_thread_index().unwrap_or_else(|| fallback.fetch_add(1, Relaxed)) % n_lanes;
+    for li in (home..n_lanes).chain(0..home) {
+        let lane = &lanes[li];
+        loop {
+            if lane.next.load(Relaxed) >= lane.end { break; }
+            let u = lane.next.fetch_add(1, Relaxed);
+            if u >= lane.end { break; }
+            f(&mut state, u);
+        }
+    }
+}
+
+/// Partition `0..total_units` across per-worker cache-line padded contiguous lanes with work stealing
+/// to avoid cross-ring atomic RFO contention and preserve Quad-Rank DDR3 page locality.
+fn dispatch_units<S: Send + Sync>(
+    total_units: usize,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize) + Sync,
+) {
+    if total_units == 0 { return; }
+    let n_threads = rayon::current_num_threads().max(1);
+    if n_threads == 1 || total_units == 1 {
+        let mut state = init();
+        for u in 0..total_units { f(&mut state, u); }
+        return;
+    }
+    let lanes = make_work_lanes(total_units, n_threads);
+    let fallback = std::sync::atomic::AtomicUsize::new(0);
+    on_pool(|| run_work_lanes(&lanes, &fallback, init(), |s, u| f(s, u)));
+}
+
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
+    rows_x8_into(ty, w, rb, xq, sc, o, &mut Vec::new())
+}
+
+fn rows_x8_into(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>) -> bool {
     #[cfg(target_feature = "avx2")]
     if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
-        return if avx2::has_avx512_vl() { avx2::vl::rows_x8(ty, w, rb, xq, sc, o) } else { avx2::rows_x8::<false>(ty, w, rb, xq, sc, o) };
+        return if avx2::has_avx512_vl() { avx2::vl::rows_x8_into(ty, w, rb, xq, sc, o, tile) } else { avx2::rows_x8_into::<false>(ty, w, rb, xq, sc, o, tile) };
     }
-    let _ = (ty, w, rb, xq, sc, o);
+    let _ = (ty, w, rb, xq, sc, o, tile);
     false
 }
 
@@ -3299,56 +3476,73 @@ pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &
 pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
     let rb = t.data.len() / t.rows;
     if let Some(dot) = float_dot(t.ty) {
-        return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
-            for (k, v) in ys.iter_mut().enumerate() { let r = c * 32 + k; *v = dot(&t.data[r * rb..(r + 1) * rb], x) * t.scale; }
+        let yp = SendPtr(y.as_mut_ptr());
+        let rows = t.rows;
+        dispatch_units(rows.div_ceil(32), || (), |_, c| {
+            let s = c * 32;
+            let e = (s + 32).min(rows);
+            for r in s..e { unsafe { *yp.ptr().add(r) = dot(&t.data[r * rb..(r + 1) * rb], x) * t.scale; } }
         });
+        return;
     }
     let Some(dot) = int_dot(t.ty) else { return t.matvec(x, y) };
     matvec_q8k(t, &quantize_q8k(x), y, dot);
 }
 
 /// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
+#[cfg(target_feature = "avx2")]
 fn ptq1r_tiles(ty: GgmlType) -> bool {
     cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
 }
 
 pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &[Q8K]) -> f32) {
     let rb = t.ty.row_bytes(t.cols as u64);
+    let yp = SendPtr(y.as_mut_ptr());
+    let rows = t.rows;
     #[cfg(target_feature = "avx2")]
     if ptq1r_tiles(t.ty) {
         // Eight rows a tile: the activation is read once for the eight.
-        return y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
-            let row = |k: usize| &t.data[(c * 32 + k) * rb..(c * 32 + k + 1) * rb];
+        dispatch_units(rows.div_ceil(32), || (), |_, c| {
+            let s = c * 32;
+            let e = (s + 32).min(rows);
+            let nr = e - s;
+            let row = |k: usize| &t.data[(s + k) * rb..(s + k + 1) * rb];
+            let ys = unsafe { std::slice::from_raw_parts_mut(yp.ptr().add(s), nr) };
             let mut k = 0;
-            while k + 8 <= ys.len() {
+            while k + 8 <= nr {
                 let v = avx2::ptq1r_tile::<8, 1>(std::array::from_fn(|j| row(k + j)), [xq]);
                 for j in 0..8 { ys[k + j] = v[j][0] * t.scale; }
                 k += 8;
             }
-            for k in k..ys.len() { ys[k] = dot(row(k), xq) * t.scale; }
+            for k in k..nr { ys[k] = dot(row(k), xq) * t.scale; }
         });
+        return;
     }
-    y.par_chunks_mut(32).enumerate().for_each(|(c, ys)| {
-        for (k, v) in ys.iter_mut().enumerate() {
-            let r = c * 32 + k;
-            *v = dot(&t.data[r * rb..(r + 1) * rb], xq) * t.scale;
-        }
+    let d2 = int_dot2(t.ty);
+    dispatch_units(rows.div_ceil(32), || (), |_, c| {
+        let s = c * 32;
+        let e = (s + 32).min(rows);
+        unsafe { dot_row_range(&t.data, rb, t.scale, s, e, xq, yp.ptr(), dot, d2); }
     });
 }
 
-/// `matvec_q8k` of each activation in `xq`: out[j] = t · x_j, with its bits. Each task reads its rows once for every
-/// four activations (`int_dot4` where the type has one), so a batch of tokens decodes each weight block a quarter as often.
+/// `matvec_q8k` of each activation in `xq`: out[j] = t · x_j, with its bits. Each task reads its rows once for
+/// eight rows × four activations (`rows_x8`) or four activations (`int_dot4`) where supported.
 pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> f32) -> Vec<Vec<f32>> {
     const ROWS: usize = 32;
     let (rb, n, dot4) = (t.ty.row_bytes(t.cols as u64), xq.len(), int_dot4(t.ty));
     let mut out = vec![0f32; t.rows * n]; // [row][activation]
+    let op = SendPtr(out.as_mut_ptr());
+    let rows = t.rows;
     #[cfg(target_feature = "avx2")]
     if ptq1r_tiles(t.ty) {
         // Tiles of 2 rows by 4 activations: each row block is unpacked once for four, each activation read once for two.
         // (Walking the columns in L1-sized slices, the sums carried between them, measured no faster on an i5-8365U.)
-        out.par_chunks_mut(ROWS * n).enumerate().for_each(|(c, ys)| {
-            let row = |r: usize| &t.data[(c * ROWS + r) * rb..(c * ROWS + r + 1) * rb];
-            let nr = ys.len() / n;
+        dispatch_units(rows.div_ceil(ROWS), || (), |_, c| {
+            let s = c * ROWS;
+            let nr = (s + ROWS).min(rows) - s;
+            let row = |r: usize| &t.data[(s + r) * rb..(s + r + 1) * rb];
+            let ys = unsafe { std::slice::from_raw_parts_mut(op.ptr().add(s * n), nr * n) };
             let mut j = 0;
             while j + 4 <= n {
                 let xs = [&xq[j][..], &xq[j + 1], &xq[j + 2], &xq[j + 3]];
@@ -3368,20 +3562,39 @@ pub(crate) fn matmul_q8k(t: &Tensor, xq: &[Vec<Q8K>], dot: fn(&[u8], &[Q8K]) -> 
         });
         return (0..n).map(|j| (0..t.rows).map(|r| out[r * n + j]).collect()).collect();
     }
-    out.par_chunks_mut(ROWS * n).enumerate().for_each(|(c, ys)| {
-        let row = |r: usize| &t.data[(c * ROWS + r) * rb..(c * ROWS + r + 1) * rb];
+    let x8_blk = match t.ty {
+        GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q3K | GgmlType::Q2K => 256usize,
+        GgmlType::Q8_0 => 32usize,
+        _ => 0usize,
+    };
+    let can_x8 = n >= 4 && x8_blk > 0 && t.cols % x8_blk == 0 && rb == t.ty.row_bytes(t.cols as u64);
+    dispatch_units(rows.div_ceil(ROWS), Vec::<u8>::new, |tile, c| {
+        let s = c * ROWS;
+        let nr = (s + ROWS).min(rows) - s;
+        let ys = unsafe { std::slice::from_raw_parts_mut(op.ptr().add(s * n), nr * n) };
+        let r8 = nr / 8 * 8;
+        let r_start = if can_x8
+            && r8 > 0
+            && rows_x8_into(t.ty, &t.data[s * rb..(s + r8) * rb], rb, xq, t.scale, &mut ys[..r8 * n], tile)
+        {
+            r8
+        } else {
+            0
+        };
+        if r_start >= nr { return; }
+        let row = |r: usize| &t.data[(s + r) * rb..(s + r + 1) * rb];
         let mut j = 0;
         while j < n {
             match dot4 {
                 Some(d4) if j + 4 <= n => {
-                    for r in 0..ys.len() / n {
+                    for r in r_start..nr {
                         let v = d4(row(r), [&xq[j], &xq[j + 1], &xq[j + 2], &xq[j + 3]]);
                         for k in 0..4 { ys[r * n + j + k] = v[k] * t.scale; }
                     }
                     j += 4;
                 }
                 _ => {
-                    for r in 0..ys.len() / n { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
+                    for r in r_start..nr { ys[r * n + j] = dot(row(r), &xq[j]) * t.scale; }
                     j += 1;
                 }
             }
@@ -3409,26 +3622,16 @@ fn batch_rows(mats: &[Tensor], xs: &[&[f32]], out: &mut [f32]) {
             _ => { t.row(r, buf); buf.iter().zip(xs[x]).map(|(a, b)| a * b).sum() }
         }
     };
-    // Every thread of the pool takes the next chunk from one counter: the same chunks as a parallel iterator, without
-    // its work stealing (crossbeam's epoch and deques took ~25% of the CPU expert time of Qwen3.8-Flash-Next decode).
-    if dot.is_some() {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let (n, op) = (out.len(), SendPtr(out.as_mut_ptr()));
-        let batch = batch * 4;
-        on_pool(|| {
-            let op = op;
-            let mut buf = Vec::new();
-            loop {
-                let c = next.fetch_add(batch, std::sync::atomic::Ordering::Relaxed);
-                if c >= n { break; }
-                for i in c..(c + batch).min(n) { unsafe { *op.0.add(i) = row(i, &mut buf); } }
-            }
-        });
-        return;
-    }
-    out.par_chunks_mut(batch).enumerate().for_each_init(|| if dot.is_none() { vec![0f32; mats[0].cols] } else { Vec::new() }, |buf, (c, ys)| {
-        for (k, v) in ys.iter_mut().enumerate() { *v = row(c * batch + k, buf); }
-    });
+    let (n, op) = (out.len(), SendPtr(out.as_mut_ptr()));
+    let batch = if dot.is_some() { batch * 4 } else { batch };
+    dispatch_units(
+        n.div_ceil(batch),
+        || if dot.is_none() { vec![0f32; mats[0].cols] } else { Vec::new() },
+        |buf, u| {
+            let c = u * batch;
+            for i in c..(c + batch).min(n) { unsafe { *op.ptr().add(i) = row(i, buf); } }
+        },
+    );
 }
 
 /// `batch_rows` for matrices that each read several inputs: matrix i takes inputs `xs[j]` for j in `mats[i].1`.
@@ -3483,7 +3686,7 @@ unsafe fn prefetch_row(ptr: *const u8, len: usize) {
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         let mut off = 0usize;
-        let lim = len.min(512);
+        let lim = len.min(2048);
         while off < lim {
             unsafe { _mm_prefetch(ptr.add(off).cast::<i8>(), _MM_HINT_T0); }
             off += 128;
@@ -3506,62 +3709,66 @@ fn group_rows(mats: &[(Tensor, &[usize])], xs: &[Vec<f32>], out: &mut [f32]) {
     let dot4 = int_dot4(ty);
     let dot8 = int_dot8(ty);
     let fdot = float_dot(ty);
-    let mut parts = Vec::with_capacity(mats.len());
-    let mut rest = out;
-    for (t, g) in mats {
-        let (a, b) = rest.split_at_mut(t.rows * g.len());
-        parts.push((t, *g, a));
-        rest = b;
+    let mut out_off = 0usize;
+    let mut tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (mi, (t, g)) in mats.iter().enumerate() {
+        let mut r = 0usize;
+        while r < t.rows {
+            let e = (r + 16).min(t.rows);
+            tasks.push((mi, out_off, r, e));
+            r = e;
+        }
+        out_off += t.rows * g.len();
     }
-    parts.into_par_iter().for_each(|(t, g, o)| {
-        let rb = t.row_bytes();
-        let Some(dot) = dot else {
-            // Keep the expert row in scratch while all its routed tokens consume it.
-            o.par_chunks_mut(16 * g.len()).enumerate().for_each_init(
-                || if fdot.is_none() { vec![0.0; t.cols] } else { Vec::new() },
-                |row, (c, outputs)| {
-                    for (r, ys) in outputs.chunks_exact_mut(g.len()).enumerate() {
-                        let r = c * 16 + r;
-                        if let Some(fdot) = fdot {
-                            let w = &t.data[r * rb..(r + 1) * rb];
-                            for (y, &i) in ys.iter_mut().zip(g) { *y = fdot(w, &xs[i]) * t.scale; }
-                        } else {
-                            t.row(r, row);
-                            for (y, &i) in ys.iter_mut().zip(g) { *y = row.iter().zip(&xs[i]).map(|(a, b)| a * b).sum(); }
+    let op = SendPtr(out.as_mut_ptr());
+    dispatch_units(
+        tasks.len(),
+        || if dot.is_none() && fdot.is_none() { vec![0.0f32; mats[0].0.cols] } else { Vec::new() },
+        |row_buf, ti| {
+            let (mi, off, rs, re) = tasks[ti];
+            let (t, g) = (&mats[mi].0, mats[mi].1);
+            let rb = t.row_bytes();
+            let gl = g.len();
+            if let Some(dot) = dot {
+                for r in rs..re {
+                    if r + 2 < re {
+                        unsafe { prefetch_row(t.data.as_ptr().add((r + 2) * rb), rb); }
+                    }
+                    let w = &t.data[r * rb..(r + 1) * rb];
+                    let o = unsafe { std::slice::from_raw_parts_mut(op.ptr().add(off + r * gl), gl) };
+                    let mut j = 0;
+                    if let Some(dot8) = dot8 {
+                        while j + 8 <= gl {
+                            let v = dot8(w, std::array::from_fn(|i| &xq[g[j + i]][..]));
+                            for i in 0..8 { o[j + i] = v[i] * t.scale; }
+                            j += 8;
                         }
                     }
-                },
-            );
-            return;
-        };
-        o.par_chunks_mut(16 * g.len()).enumerate().for_each(|(c, o)| {
-            let chunk_rows = o.len() / g.len();
-            for (k, o) in o.chunks_exact_mut(g.len()).enumerate() {
-                let r = c * 16 + k;
-                if k + 2 < chunk_rows {
-                    let nr = r + 2;
-                    unsafe { prefetch_row(t.data.as_ptr().add(nr * rb), rb); }
-                }
-                let w = &t.data[r * rb..(r + 1) * rb];
-                let mut j = 0;
-                if let Some(dot8) = dot8 {
-                    while j + 8 <= g.len() {
-                        let v = dot8(w, std::array::from_fn(|i| &xq[g[j + i]][..]));
-                        for i in 0..8 { o[j + i] = v[i] * t.scale; }
-                        j += 8;
+                    if let Some(dot4) = dot4 {
+                        while j + 4 <= gl {
+                            let v = dot4(w, [&xq[g[j]], &xq[g[j + 1]], &xq[g[j + 2]], &xq[g[j + 3]]]);
+                            for i in 0..4 { o[j + i] = v[i] * t.scale; }
+                            j += 4;
+                        }
                     }
+                    for j in j..gl { o[j] = dot(w, &xq[g[j]]) * t.scale; }
                 }
-                if let Some(dot4) = dot4 {
-                    while j + 4 <= g.len() {
-                        let v = dot4(w, [&xq[g[j]], &xq[g[j + 1]], &xq[g[j + 2]], &xq[g[j + 3]]]);
-                        for i in 0..4 { o[j + i] = v[i] * t.scale; }
-                        j += 4;
-                    }
+            } else if let Some(fdot) = fdot {
+                for r in rs..re {
+                    let w = &t.data[r * rb..(r + 1) * rb];
+                    let ys = unsafe { std::slice::from_raw_parts_mut(op.ptr().add(off + r * gl), gl) };
+                    for (y, &i) in ys.iter_mut().zip(g) { *y = fdot(w, &xs[i]) * t.scale; }
                 }
-                for j in j..g.len() { o[j] = dot(w, &xq[g[j]]) * t.scale; }
+            } else {
+                if row_buf.len() != t.cols { row_buf.resize(t.cols, 0.0); }
+                for r in rs..re {
+                    t.row(r, row_buf);
+                    let ys = unsafe { std::slice::from_raw_parts_mut(op.ptr().add(off + r * gl), gl) };
+                    for (y, &i) in ys.iter_mut().zip(g) { *y = row_buf.iter().zip(&xs[i]).map(|(a, b)| a * b).sum(); }
+                }
             }
-        });
-    });
+        },
+    );
 }
 
 /// Weighted sum of the given routed experts of layer `il` applied to `h` (no router, no shared expert).
@@ -3599,6 +3806,7 @@ pub fn experts(m: &Model, il: usize, h: &[f32], sel: &[(usize, f32)]) -> Vec<f32
 }
 
 struct SendPtr<T>(*mut T);
+impl<T> SendPtr<T> { #[inline(always)] fn ptr(&self) -> *mut T { self.0 } }
 impl<T> Copy for SendPtr<T> {}
 impl<T> Clone for SendPtr<T> { fn clone(&self) -> Self { *self } }
 unsafe impl<T: Send> Send for SendPtr<T> {}
@@ -3659,9 +3867,9 @@ fn claim_down<A: AsAtomic>(
         }
         if !pending { return None; }
         // The thread finishing that expert's gate/up may have lost its core (more pool threads than free cores):
-        // after a short spin, give the core back instead of holding it for a whole time slice.
+        // spin ~25us on Haswell (~3ns per pause) before yielding to avoid multi-ms OS preemptions when nearly ready.
         spins += 1;
-        if spins < 256 { std::hint::spin_loop() } else { std::thread::yield_now() }
+        if spins < 8192 { std::hint::spin_loop() } else { std::thread::yield_now() }
     }
 }
 
@@ -3717,7 +3925,14 @@ impl DecodeExpertScratch {
         self.input.clear();
         self.input.extend(h.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
-        let (gu_rows, down_rows) = if ff <= 1024 { (64usize, 64usize) } else { (128usize, 128usize) };
+        let n_threads = rayon::current_num_threads().max(1);
+        let (gu_rows, down_rows) = if k * (2 * ff) < n_threads * 512 {
+            (16usize, 16usize)
+        } else if ff <= 1024 || k * ff < n_threads * 1024 {
+            (32usize, 32usize)
+        } else {
+            (64usize, 64usize)
+        };
         let (ga, da) = ((2 * ff).div_ceil(gu_rows), ne.div_ceil(down_rows));
         let blocks = ff.div_ceil(256);
         self.gate_up.resize(self.gate_up.len().max(2 * k * ff), 0.0);
@@ -3729,13 +3944,12 @@ impl DecodeExpertScratch {
         for counter in left { counter.store(ga, Relaxed); }
         for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
         let (ap, op, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
-        let next_a = AtomicUsize::new(0);
+        let gu_lanes = make_work_lanes(k * ga, n_threads);
+        let gu_fallback = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
-            loop {
-                let i = next_a.fetch_add(1, Relaxed);
-                if i >= k * ga { break; }
+            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| {
                 let (j, ch) = (i / ga, i % ga);
                 let e = sel[j].0;
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
@@ -3763,7 +3977,7 @@ impl DecodeExpertScratch {
                     }
                     down_chunks[j].store(da, Release);
                 }
-            }
+            });
             let mut cursor = 0;
             while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
                 let de = down.expert(sel[j].0, n);
@@ -3947,8 +4161,9 @@ impl VerifyExpertScratch {
             Vec::new()
         };
         let (dd, dd2, dd4, dd8, dd16) = (int_dot(down.ty).unwrap(), int_dot2(down.ty), int_dot4(down.ty), int_dot8(down.ty), int_dot16(down.ty));
-        const CH: usize = 32;
-        let (ga, da) = ((2 * ff).div_ceil(CH), ne.div_ceil(CH));
+        let n_threads = rayon::current_num_threads().max(1);
+        let ch = if ng * 2 * ff < n_threads * 512 { 16usize } else { 32usize };
+        let (ga, da) = ((2 * ff).div_ceil(ch), ne.div_ceil(ch));
         self.tmp.resize(self.tmp.len().max(2 * k * ff), 0.0);
         self.dtmp.resize(self.dtmp.len().max(k * ne), 0.0);
         self.out.resize(self.out.len().max(k * ne), 0.0);
@@ -3962,7 +4177,8 @@ impl VerifyExpertScratch {
             SendPtr(self.dtmp.as_mut_ptr()),
             SendPtr(self.act_q.as_mut_ptr()),
         );
-        let next_a = AtomicUsize::new(0);
+        let gu_lanes = make_work_lanes(ng * ga, n_threads);
+        let gu_fallback = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         let (toks_all, starts, glens, eids) = (&self.toks[..], &self.starts[..], &self.glens[..], &self.eids[..]);
         let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
@@ -3970,15 +4186,13 @@ impl VerifyExpertScratch {
             let (tp, dp, aqp) = (tp, dp, aqp);
             let mut idx_buf: Vec<usize> = Vec::new();
             let mut xs_buf: Vec<&[Q8K]> = Vec::new();
-            loop {
-                let i = next_a.fetch_add(1, Relaxed);
-                if i >= ng * ga { break; }
-                let (gi, ch) = (i / ga, i % ga);
+            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| {
+                let (gi, c_idx) = (i / ga, i % ga);
                 let (e, gl, at) = (eids[gi], glens[gi], starts[gi]);
                 let gtoks = &toks_all[at..at + gl];
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
-                let s_gu = ch * CH;
-                let e_gu = ((ch + 1) * CH).min(2 * ff);
+                let s_gu = c_idx * ch;
+                let e_gu = ((c_idx + 1) * ch).min(2 * ff);
                 if gl == 1 {
                     let x1 = xq_refs[gtoks[0]];
                     if s_gu < ff {
@@ -4014,13 +4228,13 @@ impl VerifyExpertScratch {
                     }
                     down_chunks[gi].store(da, Release);
                 }
-            }
+            });
             let mut cursor = 0;
-            while let Some((gi, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((gi, c_idx)) = claim_down(down_chunks, &mut cursor, da) {
                 let (e, gl, at) = (eids[gi], glens[gi], starts[gi]);
                 let de = down.expert(e, n);
-                let s_d = ch * CH;
-                let e_d = ((ch + 1) * CH).min(ne);
+                let s_d = c_idx * ch;
+                let e_d = ((c_idx + 1) * ch).min(ne);
                 if gl == 1 {
                     let x1 = unsafe { std::slice::from_raw_parts(aqp.0.add(at * act_blocks), act_blocks) };
                     unsafe { dot_row_range(&de.data, rbd, de.scale, s_d, e_d, x1, dp.0.add(ne * at), dd, dd2); }
@@ -4041,8 +4255,13 @@ impl VerifyExpertScratch {
             }
         });
         let dtmp = &self.dtmp[..k * ne];
-        self.out[..k * ne].par_chunks_mut(ne).zip(&self.loc[..k]).for_each(|(o, &(at, gl, j))| {
-            for (r, v) in o.iter_mut().enumerate() { *v = dtmp[ne * at + r * gl + j]; }
+        let out_p = SendPtr(self.out.as_mut_ptr());
+        let loc = &self.loc[..k];
+        dispatch_units(k, || (), |_, idx| {
+            let (at, gl, j) = loc[idx];
+            let src_base = ne * at + j;
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.ptr().add(idx * ne), ne) };
+            for (r, v) in dst.iter_mut().enumerate() { *v = dtmp[src_base + r * gl]; }
         });
         if !m.loras.is_empty() {
             let name = format!("blk.{il}.ffn_down_exps.weight");
@@ -4769,6 +4988,12 @@ mod tests {
         for (ty, n) in [
             (GgmlType::Q4K, 512usize),
             (GgmlType::IQ4XS, 512),
+            (GgmlType::IQ4NL, 512),
+            (GgmlType::IQ4NL, 288),
+            (GgmlType::Q4_0, 512),
+            (GgmlType::Q4_1, 512),
+            (GgmlType::Q5_0, 512),
+            (GgmlType::Q5_1, 512),
             (GgmlType::Q5K, 512),
             (GgmlType::Q6K, 512),
             (GgmlType::Q8_0, 512),
@@ -4782,9 +5007,9 @@ mod tests {
             for (i, b) in r0.iter_mut().enumerate() { *b = ((i * 29 + 7) % 251) as u8; }
             for (i, b) in r1.iter_mut().enumerate() { *b = ((i * 53 + 19) % 251) as u8; }
             let fs: &[usize] = match ty {
-                GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
                 GgmlType::Q6K => &[208],
-                GgmlType::Q8_0 => &[0],
+                GgmlType::Q8_0 | GgmlType::IQ4NL | GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::IQ4XS => &[0],
                 _ => &[0],
             };
             let bb = ty.block_bytes();
@@ -4795,6 +5020,11 @@ mod tests {
             }
             let (ref0, ref1, got) = match ty {
                 GgmlType::IQ4XS => (avx2::dot_iq4xs(&r0, &xq), avx2::dot_iq4xs(&r1, &xq), avx2::dot2_iq4xs(&r0, &r1, &xq)),
+                GgmlType::IQ4NL => (avx2::dot_iq4nl(&r0, &xq), avx2::dot_iq4nl(&r1, &xq), avx2::dot2_iq4nl(&r0, &r1, &xq)),
+                GgmlType::Q4_0 => (avx2::dot_q4::<2>(&r0, &xq), avx2::dot_q4::<2>(&r1, &xq), avx2::dot2_q4::<2>(&r0, &r1, &xq)),
+                GgmlType::Q4_1 => (avx2::dot_q4::<3>(&r0, &xq), avx2::dot_q4::<3>(&r1, &xq), avx2::dot2_q4::<3>(&r0, &r1, &xq)),
+                GgmlType::Q5_0 => (avx2::dot_q4::<6>(&r0, &xq), avx2::dot_q4::<6>(&r1, &xq), avx2::dot2_q4::<6>(&r0, &r1, &xq)),
+                GgmlType::Q5_1 => (avx2::dot_q4::<7>(&r0, &xq), avx2::dot_q4::<7>(&r1, &xq), avx2::dot2_q4::<7>(&r0, &r1, &xq)),
                 GgmlType::Q4K => (avx2::dot_q4k(&r0, &xq), avx2::dot_q4k(&r1, &xq), avx2::dot2_q4k(&r0, &r1, &xq)),
                 GgmlType::Q5K => (avx2::dot_q5k(&r0, &xq), avx2::dot_q5k(&r1, &xq), avx2::dot2_q5k(&r0, &r1, &xq)),
                 GgmlType::Q6K => (avx2::dot_q6k(&r0, &xq), avx2::dot_q6k(&r1, &xq), avx2::dot2_q6k(&r0, &r1, &xq)),

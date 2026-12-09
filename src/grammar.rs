@@ -654,6 +654,25 @@ impl Constraint {
     /// Whether the grammar still waits for the end of the think block.
     pub fn waiting(&self) -> bool { self.wait.is_some() }
 
+    /// Whether this constraint carries any per-token `logit_bias` entries.
+    pub fn has_bias(&self) -> bool { !self.bias.is_empty() }
+
+    /// Whether this constraint carries a grammar matcher.
+    pub fn has_grammar(&self) -> bool { self.gram.is_some() }
+
+    /// Prefix length of `drafts` permitted sequentially by the active grammar (`drafts.len()` if unwaiting/none).
+    pub fn prune_drafts(&self, drafts: &[u32]) -> usize {
+        if self.gram.is_none() || self.wait.is_some() { return drafts.len(); }
+        let mut g = self.clone();
+        let mut kept = 0;
+        for &d in drafts {
+            if !g.allows(d) { break; }
+            g.accept(d);
+            kept += 1;
+        }
+        kept
+    }
+
     pub fn add_bias(&self, l: &mut [f32]) {
         for &(t, b) in &self.bias { if let Some(x) = l.get_mut(t as usize) { *x += b; } }
     }
@@ -737,6 +756,16 @@ mod tests {
         c.accept(0);
         c.accept(1);
         assert!(c.allows(4));
+    }
+
+    #[test]
+    fn grammar_prune_drafts_stops_at_first_forbidden_token() {
+        let g = Arc::new(Grammar::parse(JSON_GBNF).unwrap());
+        let bytes = Arc::new(vec![b"{".to_vec(), b"\"a\"".to_vec(), b":1}".to_vec(), b"bad".to_vec()]);
+        let c = Constraint { bias: vec![], gram: Some(Matcher { stacks: g.start(), g, part: vec![], bytes }), eos: vec![], wait: None };
+        assert_eq!(c.prune_drafts(&[0, 1, 3, 2]), 2);
+        assert_eq!(c.prune_drafts(&[0, 1, 2]), 3);
+        assert_eq!(c.prune_drafts(&[3, 0]), 0);
     }
 
     /// Whether the grammar takes `s` whole.

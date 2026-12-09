@@ -190,6 +190,10 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
+    /// Eviction policy for `--cache-ram` parked states (`value`: fewest prefill tokens per MiB leave first, protecting
+    /// long agent sessions and pinned system prompts against short subagents; `lru`: oldest non-system state first).
+    #[arg(long, default_value = "value", value_parser = ["value", "lru"])]
+    cache_ram_eviction: String,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -733,8 +737,7 @@ impl Engine {
         // 0 is the server's own; `serve` puts `--threads` back for it.
         if let Some(n) = num("threads", 0, 1024)? { e.threads = (n > 0).then_some(n); }
         if let Some(n) = num("parallel", 1, 255)? {
-            // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
-            if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
+            if e.parallel > 1 && n == 1 && v["mtp"].is_null() && e.mtp == Some(0) { e.mtp = None; }
             e.parallel = n;
         }
         if !v["device"].is_null() {
@@ -882,7 +885,7 @@ impl Engine {
         }
         for b in &bk { b.preflight(&types, false)?; }
         let margins = vram_margins(&self.vram_margin, &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
-        if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
+        if ngram_cfg.is_enabled() || ((m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1) {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
         } else {
             unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
@@ -892,7 +895,7 @@ impl Engine {
             Some(s) => Some(s),
             None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
         };
-        let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        let (ns, k) = (self.parallel, mtp);
         let mut bk = Some(bk);
         let mut g = loop {
             match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
@@ -907,13 +910,18 @@ impl Engine {
                 r => break r.context(LOAD_HINT)?,
             }
         };
-        if ngram_cfg.is_enabled() && self.parallel <= 1 {
+        if ngram_cfg.is_enabled() {
             let tok = Tokenizer::from_gguf(&m.w.g).ok();
-            g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
+            g.init_slot_ngrams(|| rusting_strata::ngram::NgramDrafter::new(ngram_cfg.clone(), tok.as_ref()))?;
         }
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
+        g.cache_eviction_value = match std::env::var("STRATA_CACHE_EVICTION").ok().as_deref() {
+            Some("lru") | Some("LRU") => false,
+            Some("value") | Some("VALUE") => true,
+            _ => self.cache_ram_eviction != "lru",
+        };
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
@@ -1399,15 +1407,16 @@ fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> anyh
         if mtp > 0 { notes.push(format!("--mtp {mtp}: requires --gpu: decoding without drafts")); }
         return Ok((notes, p, 0));
     }
-    if p > 1 && mtp > 0 {
-        notes.push(format!("--parallel {p} and --mtp {mtp}: not supported together, decoding without MTP drafts"));
-        return Ok((notes, p, 0));
-    }
     let why = if mtp == 0 { None }
         else if n_nextn == 0 { Some("this model has no MTP head") }
         else { None };
     let mut k = mtp;
-    if let Some(why) = why { notes.push(format!("--mtp {mtp}: {why}: decoding without drafts")); k = 0; }
+    if let Some(why) = why {
+        notes.push(format!("--mtp {mtp}: {why}: decoding without drafts"));
+        k = 0;
+    } else if p > 1 && mtp > 0 {
+        notes.push(format!("--parallel {p} and --mtp {mtp}: dynamic solo mode (MTP active when 1 request decodes, batched step_rows when concurrent)"));
+    }
     Ok((notes, p, k))
 }
 
@@ -4453,14 +4462,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if free && mtp && g.ngram.is_some() => {
+            Runner::Gpu(g) if mtp && g.ngram.is_some() => {
                 let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && mtp => {
+            Runner::Gpu(g) if mtp => {
                 // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n.saturating_sub(out.len() + 1)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -4477,20 +4486,40 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if free && g.ngram.is_some() => {
+            Runner::Gpu(g) if g.ngram.is_some() => {
                 let (toks, nx) = g.ngram_spec_step(next, smp)?;
                 ahead = Some(nx);
                 toks
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
             Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy_guarded(next, smp)?); vec![next] }
-            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
-            // is emitted before it is fed (else every request's first token waits for all queued prefills).
+            // `--parallel`: on token 1 emit `next` immediately (TTFT) then feed via `spec_step`/`step`; once text
+            // started, speculative slots submit `SpecStep` directly (`lone_round` when solo, batched fallback if busy).
+            Runner::Slot(c) if (mtp || c.spec) && !out.is_empty() => {
+                let cap = n.saturating_sub(out.len() + 1);
+                let (toks, nx, l, rw) = c.spec_step(next, row, cap, smp)?;
+                row = rw;
+                if let Some(t) = nx { ahead = Some(t); } else { logits = l; }
+                toks
+            }
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
+            Runner::Slot(c) if (mtp || c.spec) => {
+                let cap = n.saturating_sub(out.len());
+                let (toks, nx, l, rw) = c.spec_step(next, row, cap, smp)?;
+                row = rw;
+                if let Some(t) = nx { ahead = Some(t); } else { logits = l; }
+                for t in toks.into_iter().skip(1) {
+                    if eos.contains(&t) { stopped = true; break 'outer; }
+                    if out.len() == n { break; }
+                    out.push(t);
+                    term::decoded(1);
+                    if out_text!() { stopped = true; break 'outer; }
+                }
+            }
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
@@ -5435,6 +5464,15 @@ enum Job {
     Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
+    /// Speculative decode step (`lone_round` when solo, demoted cleanly to batched `Step` when concurrent).
+    SpecStep {
+        slot: usize,
+        token: u32,
+        row: usize,
+        cap: usize,
+        smp: Box<rusting_strata::ops::Sampler>,
+        back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
+    },
     /// The request is done with its slot.
     Done(usize),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
@@ -5465,7 +5503,7 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant>, spec: bool }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
@@ -5504,10 +5542,38 @@ impl Client {
         self.tx.send(Job::Step { slot, token, logits, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
         r.recv()?
     }
+    fn spec_step(&mut self, token: u32, row: usize, cap: usize, smp: &mut rusting_strata::ops::Sampler)
+        -> anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>
+    {
+        let slot = self.slot.context("spec_step before chat")?;
+        let (back, r) = std::sync::mpsc::channel();
+        let owned = Box::new(std::mem::replace(smp, rusting_strata::ops::Sampler::greedy()));
+        self.tx.send(Job::SpecStep { slot, token, row, cap, smp: owned, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
+        let (res, returned) = r.recv()?;
+        *smp = *returned;
+        res
+    }
 }
 
 impl Drop for Client {
     fn drop(&mut self) { if let Some(s) = self.slot { let _ = self.tx.send(Job::Done(s)); } }
+}
+
+enum StepReply {
+    Plain(std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>),
+    Spec {
+        smp: Box<rusting_strata::ops::Sampler>,
+        back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
+    },
+}
+
+struct SpecReq {
+    slot: usize,
+    token: u32,
+    row: usize,
+    cap: usize,
+    smp: Box<rusting_strata::ops::Sampler>,
+    back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
 }
 
 /// The model thread's view of the slots under `--parallel` (`Serving::serve_slots`).
@@ -5521,7 +5587,9 @@ struct Sched {
     who: Vec<u64>,
     /// Chat jobs waiting for a free slot, and decode steps waiting for a forward (since the first came).
     chats: std::collections::VecDeque<Job>,
-    steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
+    steps: Vec<(usize, u32, bool, StepReply)>,
+    spec_reqs: Vec<SpecReq>,
+    done_slots: Vec<usize>,
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
@@ -5542,6 +5610,7 @@ impl Sched {
 
     /// How long to wait for jobs: until the steps of all decoding slots are in, at most `GATHER` after the first.
     fn wait(&self) -> Duration {
+        if !self.spec_reqs.is_empty() { return Duration::ZERO; }
         match self.since {
             Some(t) if self.steps.len() < self.decoding() => Self::GATHER.saturating_sub(t.elapsed()),
             Some(_) => Duration::ZERO,
@@ -5555,15 +5624,70 @@ impl Sched {
         got.extend(jobs.try_iter());
         for j in got {
             match j {
-                Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
-                Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
+                Job::Done(s) => {
+                    self.held[s] = false;
+                    self.tick += 1;
+                    self.freed[s] = self.tick;
+                    self.done_slots.push(s);
+                }
+                Job::Step { slot, token, logits, back } => {
+                    self.since.get_or_insert_with(Instant::now);
+                    self.steps.push((slot, token, logits, StepReply::Plain(back)));
+                }
+                Job::SpecStep { slot, token, row, cap, smp, back } => {
+                    self.spec_reqs.push(SpecReq { slot, token, row, cap, smp, back });
+                }
                 j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
     }
 
+    fn demote_spec_reqs(&mut self) {
+        for req in self.spec_reqs.drain(..) {
+            let want_logits = req.smp.temp > 0.0 || req.smp.think_guard_active() || req.smp.limit.is_some();
+            self.since.get_or_insert_with(Instant::now);
+            self.steps.push((req.slot, req.token, want_logits, StepReply::Spec { smp: req.smp, back: req.back }));
+        }
+    }
+
+    fn send_row(token_in: u32, want: bool, reply: StepReply, out: anyhow::Result<(u32, Vec<f32>)>) {
+        match reply {
+            StepReply::Plain(back) => { let _ = back.send(out); }
+            StepReply::Spec { smp, back } => {
+                let res = out.map(|(tk, logits)| {
+                    if want { (vec![token_in], None, logits, 0) } else { (vec![token_in], Some(tk), Vec::new(), 0) }
+                });
+                let _ = back.send((res, smp));
+            }
+        }
+    }
+
     fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
+
+    /// Execute Basalt-style `lone_round` speculative step when only 1 request is active outside prefill; otherwise
+    /// demote any pending speculative step requests into the shared `step_rows` / `step_batch` pass.
+    fn dispatch(&mut self, g: &mut GpuModel, in_prefill: bool) {
+        for sl in self.done_slots.drain(..) {
+            g.save_slot_ngrams(sl);
+        }
+        if !in_prefill
+            && self.spec_reqs.len() == 1
+            && self.decoding() == 1
+            && self.chats.is_empty()
+            && self.steps.is_empty()
+            && !g.slot_shifted(self.spec_reqs[0].slot)
+        {
+            let mut req = self.spec_reqs.pop().unwrap();
+            g.use_slot(req.slot);
+            let res = g.solo_spec_step(req.token, req.row, req.cap, &mut req.smp)
+                .map(|(toks, nx, rw)| (toks, Some(nx), Vec::new(), rw));
+            let _ = req.back.send((res, req.smp));
+            return;
+        }
+        self.demote_spec_reqs();
+        if self.ready() { self.run(g); }
+    }
 
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
@@ -5580,13 +5704,21 @@ impl Sched {
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
         // ponytail: a slot that holds an image prompt (RoPE offset from its KV rows) steps alone; give the batched
         // forwards per-row offsets if image chats under --parallel get common.
-        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.slot_shifted(b.0));
+        let (lone, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.slot_shifted(b.0));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
-            let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
+            let res = g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] }));
+            Self::send_row(token, want, back, res);
         }
         // A slot whose KV cannot grow for its token (no VRAM left) fails alone, not the whole forward.
-        batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
+        let mut kept = Vec::with_capacity(batch.len());
+        for (sl, token, want, back) in batch {
+            match g.kv_step(sl) {
+                Ok(()) => kept.push((sl, token, want, back)),
+                Err(err) => Self::send_row(token, want, back, Err(err)),
+            }
+        }
+        let mut batch = kept;
         if batch.is_empty() { return; }
         batch.sort_by_key(|s| s.0);
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
@@ -5598,8 +5730,8 @@ impl Sched {
         }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
         match if big { g.step_batch(&rows) } else { g.step_rows(&rows) } {
-            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
-            Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
+            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { Self::send_row(b.1, b.2, b.3, Ok(l)); },
+            Err(err) => for b in batch { Self::send_row(b.1, b.2, b.3, Err(serve::copy_err(&err))); },
         }
     }
 }
@@ -5618,6 +5750,7 @@ impl Serving {
         let (last, mut idle, mut wake) = (std::sync::Mutex::new(Instant::now()), false, None);
         let rx = self.rx.lock().unwrap();
         let n = g.slots();
+        let slot_spec = g.has_spec_head() || g.ngram.is_some();
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
@@ -5638,7 +5771,7 @@ impl Serving {
                             let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec: slot_spec }), tok, tpl, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5707,7 +5840,7 @@ impl Serving {
                             let end = Instant::now() + t0.elapsed();
                             while s.decoding() > 0 && Instant::now() < end {
                                 s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
-                                if s.ready() { s.run(g); }
+                                s.dispatch(g, true);
                             }
                             t0 = Instant::now();
                             Ok(())
@@ -5749,9 +5882,10 @@ impl Serving {
                     }
                     gpu_model_stats(g, &mut self.stats.lock().unwrap());
                 }
-                if s.ready() { s.run(g); }
+                s.dispatch(g, false);
             }
         });
+        for sl in 0..n { g.save_slot_ngrams(sl); }
         match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
 }
@@ -7029,10 +7163,10 @@ mod flag_tests {
 
     #[test]
     fn parallel_mtp_are_explained() {
-        // `--parallel` with MTP: MTP off, one message naming both flags.
+        // `--parallel` with MTP keeps `k` active for dynamic `lone_round` solo speculation when only 1 slot runs.
         let (n, p, k) = resolve_flags(true, 4, 1, 1).unwrap();
-        assert_eq!((p, k), (4, 0));
-        assert_eq!(n, ["--parallel 4 and --mtp 1: not supported together, decoding without MTP drafts"]);
+        assert_eq!((p, k), (4, 1));
+        assert_eq!(n, ["--parallel 4 and --mtp 1: dynamic solo mode (MTP active when 1 request decodes, batched step_rows when concurrent)"]);
     }
 
     #[test]

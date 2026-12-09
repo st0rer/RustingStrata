@@ -218,14 +218,29 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
 #[derive(Clone)]
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
+pub(super) struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, mtp_dirty: bool, hits: u64, last_used: u64 }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
+/// Buffers stay page-locked (`LockedBytes`) while capacity remains so the OS cannot swap them out.
 #[derive(Clone)]
-struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+pub(super) struct PartCopy { ple_prev: [i64; 2], slot: Vec<crate::memory::LockedBytes>, kv: Vec<crate::memory::LockedBytes> }
 
 impl Parked {
-    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(|b| b.len()).sum() }
+    /// Retention score: weighted tokens saved per MiB of host RAM (`sys` stays above ordinary turns).
+    fn retention_value(&self) -> (u8, u128, u64) {
+        let mib_score = ((self.hits as u128 + 1) * (self.ids.len() as u128) * (1 << 20)) / self.bytes().max(1) as u128;
+        (u8::from(self.sys), mib_score, self.last_used)
+    }
+}
+
+/// Select the victim index in `entries` to evict (`value`: fewest reusable tokens per MiB first; `lru`: oldest).
+fn select_parked_victim(entries: &[Parked], value_mode: bool) -> Option<usize> {
+    if value_mode {
+        (0..entries.len()).min_by_key(|&i| entries[i].retention_value())
+    } else {
+        (0..entries.len()).min_by_key(|&i| (u8::from(entries[i].sys), entries[i].last_used))
+    }
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -408,10 +423,78 @@ struct DFlashGpu {
     low_streak: std::cell::Cell<u8>,
 }
 
+const SHORTLIST_DYN_CAP: usize = 512;
+
+/// Hybrid static + dynamic token shortlist (`base + 512` slots) keeping CUDA graph dimensions fixed while admitting
+/// out-of-shortlist prompt and reply tokens (CJK, domain identifiers, emojis) into the 512-entry circular tail.
 struct Shortlist {
     buf: Buf,
-    ids: Vec<u32>,
-    in_set: Vec<bool>,
+    ids: std::cell::RefCell<Vec<u32>>,
+    in_set: std::cell::RefCell<Vec<bool>>,
+    base_len: usize,
+    len: usize,
+    dyn_next: std::cell::Cell<usize>,
+    evictions: std::cell::Cell<usize>,
+}
+
+impl Shortlist {
+    fn from_parts(buf: Buf, mut ids: Vec<u32>, in_set: Vec<bool>) -> Self {
+        let base_len = ids.len();
+        let pad = ids[0];
+        ids.resize(base_len + SHORTLIST_DYN_CAP, pad);
+        let len = ids.len();
+        Self {
+            buf,
+            ids: std::cell::RefCell::new(ids),
+            in_set: std::cell::RefCell::new(in_set),
+            base_len,
+            len,
+            dyn_next: std::cell::Cell::new(0),
+            evictions: std::cell::Cell::new(0),
+        }
+    }
+
+    fn reset_seq(&self) {
+        self.evictions.set(0);
+    }
+
+    /// Ensure each token in `tokens` is represented in `ids`; updates the tail ring on the GPU in place and returns
+    /// `false` only if more than `SHORTLIST_DYN_CAP` dynamic evictions happen in the current sequence.
+    fn record_tokens(&self, gpu: Option<&dyn Backend>, tokens: &[u32]) -> bool {
+        let mut updates: Vec<(usize, i32)> = Vec::new();
+        {
+            let mut in_set = self.in_set.borrow_mut();
+            let mut ids = self.ids.borrow_mut();
+            let pad = ids[0];
+            for &tok in tokens {
+                let ti = tok as usize;
+                if ti >= in_set.len() || in_set[ti] { continue; }
+                let idx = self.base_len + (self.dyn_next.get() % SHORTLIST_DYN_CAP);
+                let old = ids[idx];
+                if old != pad {
+                    if let Some(slot) = in_set.get_mut(old as usize) { *slot = false; }
+                    let ev = self.evictions.get() + 1;
+                    self.evictions.set(ev);
+                    if ev > SHORTLIST_DYN_CAP {
+                        ids[idx] = tok;
+                        in_set[ti] = true;
+                        self.dyn_next.set((self.dyn_next.get() + 1) % SHORTLIST_DYN_CAP);
+                        return false;
+                    }
+                }
+                ids[idx] = tok;
+                in_set[ti] = true;
+                self.dyn_next.set((self.dyn_next.get() + 1) % SHORTLIST_DYN_CAP);
+                updates.push((idx, tok as i32));
+            }
+        }
+        if let Some(g) = gpu {
+            for (idx, val) in updates {
+                let _ = g.put(&[val], &self.buf, idx);
+            }
+        }
+        true
+    }
 }
 
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
@@ -496,11 +579,13 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
             in_set[i] = true;
         }
     }
-    if ids.is_empty() || ids.len() >= c.n_vocab * 4 / 5 { return Ok(None); }
-    let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+    if ids.is_empty() || ids.len() + SHORTLIST_DYN_CAP >= c.n_vocab * 4 / 5 { return Ok(None); }
+    let mut sl = Shortlist::from_parts(Buf::new(0, 0, ()), ids, in_set);
+    let gpu_ids: Vec<i32> = sl.ids.borrow().iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
     gpu.put(&gpu_ids, &buf, 0)?;
-    Ok(Some(Shortlist { buf, ids, in_set }))
+    sl.buf = buf;
+    Ok(Some(sl))
 }
 
 struct MtpHead {
@@ -526,13 +611,31 @@ struct MtpHead {
     use_short: std::cell::Cell<bool>,
 }
 
+/// Per-slot MTP draft head tracking (`use_slot`), isolated from concurrent `step_rows` runs via `dirty`.
+#[derive(Clone)]
+struct SeqMtp {
+    pos: usize,
+    pend: Vec<u32>,
+    adapt_window: u16,
+    adapt_skip: u8,
+    dirty: bool,
+    saved_dirty: bool,
+}
+
+impl Default for SeqMtp {
+    fn default() -> Self {
+        Self { pos: 0, pend: Vec::new(), adapt_window: 0x0FFF, adapt_skip: 0, dirty: false, saved_dirty: false }
+    }
+}
+
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
-struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, sys: Option<Stash>, sys_owner: u64,
-             ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
+struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, saved_hits: u64, sys: Option<Stash>, sys_owner: u64,
+             sys_mtp_dirty: bool, ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>),
+             mtp: SeqMtp, ngram: Option<crate::ngram::NgramDrafter> }
 
 /// See `GpuModel::sys`.
-type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
+type Stash = (Vec<crate::memory::LockedBytes>, usize, [i64; 2], Vec<u32>);
 
 /// Maximum number of intermediate DeltaNet + conv state snapshots written during a multi-token verify pass.
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
@@ -603,8 +706,15 @@ pub struct GpuModel<'a> {
     /// The owners of the saved and the stashed state.
     saved_owner: u64,
     sys_owner: u64,
+    sys_mtp_dirty: bool,
+    mtp_dirty: bool,
+    saved_mtp_dirty: bool,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
+    /// Eviction policy for `parked` when full (`true` = value-based like Basalt 0.7.1, `false` = LRU).
+    pub cache_eviction_value: bool,
+    park_tick: u64,
+    saved_hits: u64,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
     ctx: usize,
@@ -822,7 +932,7 @@ impl<'a> GpuModel<'a> {
         if gpus.len() == 1 {
             let g = gpus.into_iter().next().unwrap();
             let margin = vram_margin[0];
-            return if ns > 1 { Self::load_slots(m, g, ctx, chunk, margin, ns) } else { Self::load(m, g, ctx, chunk, margin, k) };
+            return if ns > 1 { Self::load_part(m, g, ctx, chunk, margin, k, 0..m.cfg.n_layer, ns) } else { Self::load(m, g, ctx, chunk, margin, k) };
         }
         let rates = gpus.iter().map(|g| copy_rate(g.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
         let free = gpus.iter().map(|g| Ok(g.mem_info()?.0 as f64)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1329,7 +1439,7 @@ impl<'a> GpuModel<'a> {
         // over the parts of a --device split.
         let dense = layers.iter().all(|l| matches!(l.mixer, Mixer::Attn { .. }) && matches!(l.ffn, Ffn::Dense { .. }));
         let one = range.start == 0 && last;
-        let plain = (one || !dense) && (!last || output_norm.is_some() && output.is_some()) && !mtp && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on
+        let plain = (one || !dense) && (!last || output_norm.is_some() && output.is_some()) && (!mtp || ns > STEP_ROWS) && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
         let bt = match &pf {
@@ -1457,7 +1567,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, sys_mtp_dirty: false, mtp_dirty: false, saved_mtp_dirty: false, cache_ram: 0, cache_eviction_value: std::env::var("STRATA_CACHE_EVICTION").map_or(true, |v| !v.eq_ignore_ascii_case("lru")), park_tick: 0, saved_hits: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1469,6 +1579,10 @@ impl<'a> GpuModel<'a> {
         self.reply_base.clear();
         self.reply_mark = 0;
         self.sys = None;
+        self.saved_hits = 0;
+        self.mtp_dirty = false;
+        self.saved_mtp_dirty = false;
+        self.sys_mtp_dirty = false;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
             h.short_oob.set(0); h.use_short.set(h.short.is_some());
@@ -1514,20 +1628,74 @@ impl<'a> GpuModel<'a> {
 
     pub fn has_dflash(&self) -> bool { self.tail().dflash.is_some() }
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
+    /// Whether this model has any learned speculative drafter loaded (`MtpHead`, `DFlash`, or `--draft-model`).
+    pub fn has_spec_head(&self) -> bool { let t = self.tail(); t.mtp.is_some() || t.dflash.is_some() || t.ext_draft.is_some() }
 
-    fn verify_gemm(&self, nt: usize) -> bool {
-        let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        min > 0 && nt >= min && self.rows.is_empty()
+    /// Attach an `NgramDrafter` instance per slot (`0..slots()`), enabling seamless dynamic solo drafting under
+    /// `--parallel` and preserving per-slot n-gram context across interleaved multi-client batch steps.
+    pub fn init_slot_ngrams(&mut self, mut make: impl FnMut() -> anyhow::Result<crate::ngram::NgramDrafter>) -> anyhow::Result<()> {
+        self.ngram = Some(make()?);
+        for s in 0..self.seqs.len() {
+            if s != self.cur { self.seqs[s].ngram = Some(make()?); }
+        }
+        Ok(())
+    }
+
+    /// Persist slot `s`'s dynamic n-gram table if one is attached.
+    pub fn save_slot_ngrams(&mut self, s: usize) {
+        let ng = if s == self.cur { self.ngram.as_mut() } else { self.seqs.get_mut(s).and_then(|q| q.ngram.as_mut()) };
+        if let Some(n) = ng { let _ = n.save_dynamic(); }
+    }
+
+    /// Record a token decoded outside speculative drafting (e.g. `step_rows` / `step_batch`): advances per-slot
+    /// `NgramDrafter` state cleanly and marks any skipped MTP draft head dirty so solo mode safely falls back.
+    pub(super) fn note_batched_step_slot(&mut self, s: usize, tok: u32) {
+        if s == self.cur {
+            if let Some(ng) = self.ngram.as_mut() { ng.accept(&[tok]); }
+            if self.mtp.is_some() { self.mtp_dirty = true; }
+        } else if let Some(q) = self.seqs.get_mut(s) {
+            if let Some(ng) = q.ngram.as_mut() { ng.accept(&[tok]); }
+            if self.mtp.is_some() { q.mtp.dirty = true; }
+        }
+    }
+
+    /// Unified solo speculative decode dispatcher (`lone_round`), routing to hybrid / MTP / DFlash / external / N-gram
+    /// while respecting `cap` remaining tokens and keeping the dynamic 512-entry shortlist updated on accepted tokens.
+    pub fn solo_spec_step(&mut self, t: u32, row: usize, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        let (has_head, has_ngram) = (self.has_spec_head(), self.ngram.is_some());
+        let res = if has_head && has_ngram {
+            let eff = if self.has_dflash() || self.has_ext_draft() { self.k } else { self.k.min(cap) };
+            let saved_k = std::mem::replace(&mut self.k, eff);
+            let r = self.hybrid_spec_step(t, row, smp);
+            self.k = saved_k;
+            r?
+        } else if has_head {
+            let eff = if self.has_dflash() || self.has_ext_draft() { self.k } else { self.k.min(cap) };
+            let saved_k = std::mem::replace(&mut self.k, eff);
+            let r = self.spec_step(t, row, smp);
+            self.k = saved_k;
+            r?
+        } else if has_ngram {
+            let (toks, nx) = self.ngram_spec_step(t, smp)?;
+            (toks, nx, 0)
+        } else {
+            let next = self.step_for_sampler(t, smp)?;
+            (vec![t], next, 0)
+        };
+        self.note_short_tokens(&res.0);
+        Ok(res)
     }
 
     pub(super) fn reset_shortlist(&self) {
         let t = self.tail();
         if let Some(h) = &t.mtp {
             h.short_oob.set(0);
+            if let Some(sl) = &h.short { sl.reset_seq(); }
             h.use_short.set(h.short.is_some());
         }
         if let Some(df) = &t.dflash {
             df.short_oob.set(0);
+            if let Some(sl) = &df.short { sl.reset_seq(); }
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
@@ -1535,24 +1703,16 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
+        let track = |short: &Option<Shortlist>, use_c: &std::cell::Cell<bool>, gpu: &dyn Backend| {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
-            for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
-                }
+            if !sl.record_tokens(Some(gpu), tokens) {
+                use_c.set(false);
             }
-            oob_c.set(oob);
         };
         let t = self.tail();
-        if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
-        if let Some(df) = &t.dflash { track(&df.short, &df.short_oob, &df.use_short); }
+        if let Some(h) = &t.mtp { track(&h.short, &h.use_short, &*t.gpu); }
+        if let Some(df) = &t.dflash { track(&df.short, &df.use_short, &*t.gpu); }
     }
 
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
@@ -1684,6 +1844,11 @@ impl<'a> GpuModel<'a> {
     /// Slots (`load_slots`).
     pub fn slots(&self) -> usize { self.seqs.len() }
 
+    fn verify_gemm(&self, nt: usize) -> bool {
+        let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        min > 0 && nt >= min && self.rows.is_empty()
+    }
+
     /// Make slot `s` current: `prefill`, `prefill_cached`, `step`, `reset` and the rest then use its state.
     pub fn use_slot(&mut self, s: usize) {
         if let Some(n) = self.next.as_mut() { n.use_slot(s); }
@@ -1695,11 +1860,22 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.saved_pos, &mut q.saved_pos);
         std::mem::swap(&mut self.saved_ids, &mut q.saved_ids);
         std::mem::swap(&mut self.saved_owner, &mut q.saved_owner);
+        std::mem::swap(&mut self.saved_hits, &mut q.saved_hits);
         std::mem::swap(&mut self.sys, &mut q.sys);
         std::mem::swap(&mut self.sys_owner, &mut q.sys_owner);
+        std::mem::swap(&mut self.sys_mtp_dirty, &mut q.sys_mtp_dirty);
         std::mem::swap(&mut self.ple_prev, &mut q.ple_prev);
         std::mem::swap(&mut self.saved_ple_prev, &mut q.saved_ple_prev);
         std::mem::swap(&mut self.ple_undo, &mut q.ple_undo);
+        std::mem::swap(&mut self.mtp_dirty, &mut q.mtp.dirty);
+        std::mem::swap(&mut self.saved_mtp_dirty, &mut q.mtp.saved_dirty);
+        std::mem::swap(&mut self.ngram, &mut q.ngram);
+        if let Some(h) = self.mtp.as_mut() {
+            std::mem::swap(&mut h.pos, &mut q.mtp.pos);
+            std::mem::swap(&mut h.pend, &mut q.mtp.pend);
+            std::mem::swap(&mut h.adapt_window, &mut q.mtp.adapt_window);
+            std::mem::swap(&mut h.adapt_skip, &mut q.mtp.adapt_skip);
+        }
         self.seqs[self.cur] = q;
         self.cur = s;
     }
@@ -1900,7 +2076,7 @@ impl<'a> GpuModel<'a> {
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
-        ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
+        ensure!((1..=step_rows_max()).contains(&nt), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
@@ -1936,7 +2112,10 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             q.rows.clear();
             if res.is_ok() {
-                for &(s, ..) in rows { *q.slot_pos(s) += 1; }
+                for &(s, tok, _) in rows {
+                    *q.slot_pos(s) += 1;
+                    q.note_batched_step_slot(s, tok);
+                }
                 q.row_tokens += nt;
                 q.adapt_every = every;
                 q.adapt_swaps = swaps;
@@ -2159,12 +2338,50 @@ impl<'a> GpuModel<'a> {
         Ok(self.verify_greedy(&[token], |_| 0)?.1)
     }
 
-    /// `step_greedy` honoring `smp.think_guard` (zero extra DtoH unless argmax hits a masked stop id inside `<think>`).
+    /// `step_greedy` honoring `smp.think_guard` and bias-free `smp.limit` (zero extra DtoH unless argmax hits a
+    /// forbidden token inside `<think>` or an active grammar).
     pub fn step_greedy_guarded(&mut self, token: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
-        if !smp.think_guard_active() {
+        if !smp.think_guard_active() && smp.limit.is_none() {
             return self.step_greedy(token);
         }
         Ok(self.verify_greedy_guarded(&[token], smp)?.1)
+    }
+
+    /// Execute one target token step matching all active constraints (`temp`, `think_guard`, `limit`, penalties).
+    pub fn step_for_sampler(&mut self, token: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
+        if smp.temp <= 0.0 && !smp.has_logit_modifiers() {
+            self.step_greedy_guarded(token, smp)
+        } else {
+            Ok(smp.pick(&self.step(token)?)? as u32)
+        }
+    }
+
+    /// Verify candidate `[t, draft..]` against the target model under the exact `Sampler` semantics (including greedy,
+    /// `temp > 0` rejection / Leviathan `accept_dist`, `think_guard`, GBNF/JSON grammar `limit`, and penalties).
+    fn verify_for_sampler(&mut self, toks: &[u32], q_dists: Option<&[Vec<(usize, f32)>]>, smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        let m = toks.len() - 1;
+        if smp.temp <= 0.0 && !smp.has_logit_modifiers() {
+            return self.verify_greedy_guarded(toks, smp);
+        }
+        let l = self.verify(toks)?;
+        let mut n = 0;
+        if smp.temp <= 0.0 {
+            while n < m {
+                let p = smp.pick(&l[n])? as u32;
+                if p == toks[n + 1] { n += 1; } else { return Ok((n, p)); }
+            }
+            return Ok((m, smp.pick(&l[m])? as u32));
+        }
+        let use_qd = q_dists.is_some_and(|qd| !qd.is_empty());
+        loop {
+            if n == m { break Ok((n, smp.pick(&l[n])? as u32)); }
+            let res = if use_qd {
+                smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists.unwrap()[n])?
+            } else {
+                smp.accept(&l[n], toks[n + 1] as usize)?
+            };
+            match res { None => n += 1, Some(x) => break Ok((n, x as u32)) }
+        }
     }
 
     /// Run up to `TMAX` tokens at positions pos.. in one forward (each weight read once); returns logits per token.
@@ -2179,41 +2396,18 @@ impl<'a> GpuModel<'a> {
         Ok(logits.chunks(nvoc).map(|c| c.to_vec()).collect())
     }
 
-    /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
-    fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
-        self.verify_greedy_impl(tokens, None, keep)
-    }
-
-    /// Greedy speculation verify that enforces `smp.think_guard` by checking accepted tokens and falling back to
-    /// reading one row of target logits only if argmax attempts a masked stop token while `<think>` is still open.
-    fn verify_greedy_guarded(&mut self, tokens: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
-        if !smp.think_guard_active() {
-            return self.verify_greedy(tokens, |am| (0..tokens.len() - 1).take_while(|&i| am[i] == tokens[i + 1]).count());
-        }
-        let guard = smp.think_guard.as_ref().unwrap().clone();
-        let (n, next) = self.verify_greedy_impl(tokens, Some(&guard), |am| guard.count_greedy_prefix(&tokens[1..], am).0)?;
-        smp.note_guard_tokens(&tokens[1..=n]);
-        smp.note_guard_tokens(&[next]);
-        Ok((n, next))
-    }
-
-    fn verify_greedy_impl(&mut self, tokens: &[u32], guard: Option<&crate::ops::ThinkGuard>, keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
-        // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
+    fn verify_forward_am(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<u32>> {
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
-        let prof = std::env::var_os("STRATA_VK_PROF").is_some();
-        let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(tokens)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [self.kv_row(self.pos + t) as i32, seq as i32]).collect();
         let rope: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
         self.gpu.put(&steps, &self.step_buf, 0)?;
         self.gpu.put(&rope, &self.rope_buf, 0)?;
-        let t1 = prof.then(std::time::Instant::now);
         self.pass(nt)?;
-        let t2 = prof.then(std::time::Instant::now);
         let t = self.tail();
         let g = &t.gpu;
         g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
@@ -2222,23 +2416,54 @@ impl<'a> GpuModel<'a> {
             g.argmax_rows(t.logits.addr(), nvoc, nt, t.amax.addr())?;
             am = g.get::<i32>(&t.amax, 0, nt)?.into_iter().map(|x| x as u32).collect();
         }
+        Ok(am)
+    }
+
+    /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
+    fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        let am = self.verify_forward_am(tokens)?;
         let n = keep(&am);
-        let mut pick = am[n];
-        if let Some(tg) = guard && tg.is_active() {
-            let mut gcopy = tg.clone();
-            for &tk in &tokens[1..=n] { gcopy.observe(tk); }
-            if !gcopy.allows(pick) {
-                let mut row_logits = t.gpu.get::<f32>(&t.logits, n * nvoc, nvoc)?;
-                gcopy.mask(&mut row_logits);
-                pick = crate::ops::argmax(&row_logits) as u32;
-            }
+        let pick = am[n];
+        self.after_forward(tokens.len())?;
+        Ok((n, pick))
+    }
+
+    /// Greedy speculation verify that enforces `smp.think_guard` and bias-free `smp.limit` (grammar), copying back
+    /// only row `i` logits if GPU argmax violates a constraint.
+    fn verify_greedy_guarded(&mut self, tokens: &[u32], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        if !smp.think_guard_active() && smp.limit.is_none() {
+            return self.verify_greedy(tokens, |am| (0..tokens.len() - 1).take_while(|&i| am[i] == tokens[i + 1]).count());
         }
-        let t3 = prof.then(std::time::Instant::now);
+        let mut guard = smp.think_guard.clone();
+        let mut limit = smp.limit.clone();
+        let am = self.verify_forward_am(tokens)?;
+        let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
+        let guard_allows = |g: &Option<crate::ops::ThinkGuard>, t: u32| g.as_ref().is_none_or(|x| !x.is_active() || x.allows(t));
+        let limit_allows = |l: &Option<crate::grammar::Constraint>, t: u32| l.as_ref().is_none_or(|x| x.allows(t));
+        let mut n = 0usize;
+        let pick = loop {
+            let mut cand = am[n];
+            if !guard_allows(&guard, cand) || !limit_allows(&limit, cand) {
+                let t = self.tail();
+                let mut row_logits = t.gpu.get::<f32>(&t.logits, n * nvoc, nvoc)?;
+                if let Some(tg) = guard.as_ref().filter(|x| x.is_active()) { tg.mask(&mut row_logits); }
+                if let Some(lm) = limit.as_ref() { lm.mask(&mut row_logits); }
+                cand = crate::ops::argmax(&row_logits) as u32;
+            }
+            if n < nt - 1 && cand == tokens[n + 1] {
+                if let Some(tg) = guard.as_mut() { tg.observe(cand); }
+                if let Some(lm) = limit.as_mut() { lm.accept(cand); }
+                n += 1;
+            } else {
+                break cand;
+            }
+        };
         self.after_forward(nt)?;
-        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
-            let t4 = std::time::Instant::now();
-            crate::say!("greedy_prof pos={}: embed_htod={:.1}us pass_submit={:.1}us gpu_wait_dtoh={:.1}us after_experts={:.1}us total={:.1}us",
-                self.pos, (t1 - t0).as_secs_f64() * 1e6, (t2 - t1).as_secs_f64() * 1e6, (t3 - t2).as_secs_f64() * 1e6, (t4 - t3).as_secs_f64() * 1e6, (t4 - t0).as_secs_f64() * 1e6);
+        smp.note_guard_tokens(&tokens[1..=n]);
+        smp.note_guard_tokens(&[pick]);
+        if let Some(lim) = smp.limit.as_mut() {
+            for &tk in &tokens[1..=n] { lim.accept(tk); }
+            lim.accept(pick);
         }
         Ok((n, pick))
     }
@@ -2281,6 +2506,7 @@ impl<'a> GpuModel<'a> {
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(r, 0, sr, 0, r.len())?; }
         self.saved_ple_prev = self.ple_prev;
         self.saved_pos = self.pos;
+        self.saved_mtp_dirty = self.mtp_dirty;
         self.saved_ids.clear();
         if let Some(n) = self.next.as_mut() { n.save_state()?; }
         Ok(())
@@ -2358,9 +2584,10 @@ impl<'a> GpuModel<'a> {
             let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
             let mut p = Some(&mut *self);
             while let Some(q) = p {
-                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len()).map(crate::memory::LockedBytes::from_vec)).collect::<anyhow::Result<_>>()?;
                 q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
                 q.sys_owner = owner;
+                q.sys_mtp_dirty = q.saved_mtp_dirty;
                 p = q.next.as_deref_mut();
             }
         }
@@ -2393,10 +2620,11 @@ impl<'a> GpuModel<'a> {
         }
         let mut p = Some(&mut *self);
         while let Some(q) = p {
-            let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+            let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len()).map(crate::memory::LockedBytes::from_vec)).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
             (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
+            q.sys_mtp_dirty = q.saved_mtp_dirty;
             p = q.next.as_deref_mut();
         }
         // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
@@ -2437,20 +2665,31 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             let g = &q.gpu;
-            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
+            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len()).map(crate::memory::LockedBytes::from_vec)).collect::<anyhow::Result<_>>()?;
+            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n).map(crate::memory::LockedBytes::from_vec)).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, mtp_dirty: self.tail().saved_mtp_dirty, hits: self.saved_hits, last_used: 0 }))
     }
 
-    fn insert_parked(&mut self, mut pk: Parked) {
+    pub(super) fn insert_parked(&mut self, mut pk: Parked) {
+        self.park_tick += 1;
+        let tick = self.park_tick;
+        pk.last_used = tick;
         // A system-prompt state stays when a longer conversation that starts with it is parked.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.owner == pk.owner && old.ids == pk.ids);
+        for old in &self.parked {
+            if old.owner == pk.owner && (old.ids == pk.ids || pk.ids.starts_with(&old.ids)) {
+                pk.sys |= old.sys && old.ids == pk.ids;
+                pk.hits = pk.hits.max(old.hits);
+            }
+        }
         self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
+        while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram {
+            let Some(victim) = select_parked_victim(&self.parked, self.cache_eviction_value) else { break };
+            self.parked.remove(victim);
+        }
     }
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
@@ -2628,7 +2867,7 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    slot.push(buf);
+                    slot.push(crate::memory::LockedBytes::from_vec(buf));
                 }
                 r.read_exact(&mut u4)?;
                 let n_kv = u32::from_le_bytes(u4) as usize;
@@ -2639,11 +2878,11 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    kv.push(buf);
+                    kv.push(crate::memory::LockedBytes::from_vec(buf));
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false });
+            loaded.push(Parked { ids, owner, parts, sys: false, mtp_dirty: false, hits: 0, last_used: 0 });
         }
         Ok(loaded)
     }
@@ -2663,11 +2902,11 @@ impl<'a> GpuModel<'a> {
             let (mut parts, mut p) = (vec![], Some(&*self));
             while let Some(q) = p {
                 let s = q.sys.as_ref().context("stash missing in a part")?;
-                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+                let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| crate::memory::LockedBytes::from_vec(d[..b.len() / r * n].to_vec())).collect();
                 parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
                 p = q.next.as_deref();
             }
-            stash = Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false });
+            stash = Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false, mtp_dirty: self.tail().sys_mtp_dirty, hits: 0, last_used: 0 });
         }
         self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
@@ -2692,7 +2931,7 @@ impl<'a> GpuModel<'a> {
             let mut q = Some(&mut *self);
             for c in st.parts {
                 let Some(m) = q else { break };
-                (m.sys, m.sys_owner) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner);
+                (m.sys, m.sys_owner, m.sys_mtp_dirty) = (Some((c.slot, st.ids.len(), c.ple_prev, st.ids.clone())), owner, false);
                 q = m.next.as_deref_mut();
             }
         }
@@ -2726,12 +2965,13 @@ impl<'a> GpuModel<'a> {
                 "saved state does not fit this model's buffers");
             q = m.next.as_deref();
         }
+        self.saved_hits = p.hits.saturating_add(1);
         let mut q = Some(&mut *self);
         for c in p.parts {
             let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
-            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
+            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(&d[..], b, 0)?; }
+            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(&d[..], b, 0)?; }
+            (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_mtp_dirty) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner, p.mtp_dirty);
             q = m.next.as_deref_mut();
         }
         self.restore_state()
@@ -2742,8 +2982,8 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
-            for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
-            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
+            for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(&d[..], b, 0)?; }
+            (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner, q.saved_mtp_dirty) = (s.1, s.2, s.3.clone(), q.sys_owner, q.sys_mtp_dirty);
             p = q.next.as_deref_mut();
         }
         self.restore_state()
@@ -2865,14 +3105,17 @@ impl<'a> GpuModel<'a> {
         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(sr, 0, r, 0, r.len())?; }
         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(sr, 0, r, 0, r.len())?; }
         self.ple_prev = self.saved_ple_prev;
+        self.mtp_dirty = self.saved_mtp_dirty;
         // The draft head's entries before the saved position are still the ones its prompt fill wrote (see `mtp_synced`).
         if let Some(h) = self.mtp.as_mut() {
             let dst = h.eagle.as_ref().map_or(&self.x, |e| &e.cur_g);
             g.dtod(&h.saved_x, 0, dst, 0, h.saved_x.len())?;
-            h.pos = self.pos.saturating_sub(1);
-            h.pend.clear();
-            h.adapt_window = 0x0FFF;
-            h.adapt_skip = 0;
+            if !self.mtp_dirty {
+                h.pos = self.pos.saturating_sub(1);
+                h.pend.clear();
+                h.adapt_window = 0x0FFF;
+                h.adapt_skip = 0;
+            }
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pos = self.pos;
@@ -2884,7 +3127,7 @@ impl<'a> GpuModel<'a> {
 
     /// Whether the draft head holds an entry for each token after the first (it is one entry behind the main model):
     /// prefill then extends it with the prompt, so its drafts see the whole context.
-    fn mtp_synced(&self) -> bool { let t = self.tail(); t.mtp.as_ref().is_some_and(|h| h.pend.is_empty() && h.pos + 1 == t.pos.max(1)) }
+    fn mtp_synced(&self) -> bool { let t = self.tail(); !t.mtp_dirty && t.mtp.as_ref().is_some_and(|h| h.pend.is_empty() && h.pos + 1 == t.pos.max(1)) }
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
@@ -3269,9 +3512,9 @@ impl<'a> GpuModel<'a> {
         }
         if use_short {
             let sl = df.short.as_ref().unwrap();
-            g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.ids.len(), self.logits.addr(), n_draft)?;
+            g.gemv_rows_n(out_w, df.h.addr(), ne, hq, sl.buf.addr(), sl.len, self.logits.addr(), n_draft)?;
             if df.selector.is_none() {
-                g.argmax_rows(self.logits.addr(), sl.ids.len(), n_draft, self.amax.addr())?;
+                g.argmax_rows(self.logits.addr(), sl.len, n_draft, self.amax.addr())?;
             }
         } else if out_gemm {
             g.gemm_dense(out_w, n_draft, df.h.addr(), ne, self.logits.addr(), c.n_vocab, 0)?;
@@ -3309,7 +3552,7 @@ impl<'a> GpuModel<'a> {
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let t_step = std::time::Instant::now();
-            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = self.step_for_sampler(t, smp)?;
             let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
             if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
             return Ok((vec![t], next, 0));
@@ -3366,7 +3609,8 @@ impl<'a> GpuModel<'a> {
             let refine_steps = *DFLASH_STEPS_OV;
             if greedy && refine_steps > 1 && k_eff >= 4 {
                 let ne_df = t_emb.len();
-                let short_ids = if use_short { df.short.as_ref().map(|s| s.ids.as_slice()) } else { None };
+                let short_guard = if use_short { df.short.as_ref().map(|s| s.ids.borrow()) } else { None };
+                let short_ids = short_guard.as_deref().map(Vec::as_slice);
                 for pass in 1..refine_steps {
                     let am_pass = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
                     let anchor = ((k_eff * pass) / refine_steps).clamp(1, k_eff - 1);
@@ -3398,7 +3642,8 @@ impl<'a> GpuModel<'a> {
         let mut q_dists = Vec::new();
         if let Some(sel) = &self.tail().dflash.as_ref().unwrap().selector {
             let tail = self.tail();
-            let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
+            let short_guard = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.borrow()) } else { None };
+            let short_ids = short_guard.as_deref().map(Vec::as_slice);
             let row_len = short_ids.map_or(n_voc, |ids| ids.len());
             let raw_logits = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * row_len)?;
             let h_proj = tail.gpu.get::<f32>(&sel.h_proj, 0, k_eff * sel.rank)?;
@@ -3408,7 +3653,8 @@ impl<'a> GpuModel<'a> {
         } else if greedy {
             let tail = self.tail();
             let am = tail.gpu.get::<i32>(&tail.amax, 0, k_eff)?;
-            let short_ids = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.as_slice()) } else { None };
+            let short_guard = if use_short { tail.dflash.as_ref().and_then(|d| d.short.as_ref()).map(|s| s.ids.borrow()) } else { None };
+            let short_ids = short_guard.as_deref().map(Vec::as_slice);
             for x in am {
                 toks.push(short_ids.map_or(x as u32, |ids| ids[x as usize]));
             }
@@ -3426,26 +3672,23 @@ impl<'a> GpuModel<'a> {
             }
         }
 
+        let k_keep = smp.prune_drafts(&toks[1..]);
         let t_ver = std::time::Instant::now();
-        let (n, next) = if greedy {
-            self.verify_greedy_guarded(&toks, smp)?
+        let (n, next) = if k_keep == 0 {
+            let nx = self.step_for_sampler(t, smp)?;
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, t_ver.elapsed().as_secs_f64() * 1000.0); }
+            return Ok((vec![t], nx, 0));
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
-                    None => n += 1,
-                    Some(x) => break (n, x as u32),
-                }
-            }
+            toks.truncate(1 + k_keep);
+            q_dists.truncate(k_keep);
+            self.verify_for_sampler(&toks, Some(&q_dists), smp)?
         };
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
 
-        self.drafts.0 += k_eff;
+        self.drafts.0 += k_keep;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        if n < k_keep { self.rollback(start, n + 1)?; }
         if ov.is_none()
             && let Some(df) = &self.tail().dflash
         {
@@ -3525,7 +3768,7 @@ impl<'a> GpuModel<'a> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
+            let next = self.step_for_sampler(t, smp)?;
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
@@ -3579,26 +3822,25 @@ impl<'a> GpuModel<'a> {
                 }
             }
         }
+        let k_verify = smp.prune_drafts(&toks[1..]);
+        if k_verify == 0 {
+            self.tail_mut().ext_draft.as_mut().unwrap().restore_state()?;
+            self.tail_mut().ext_draft_pend.clear();
+            let t_step = std::time::Instant::now();
+            let next = self.step_for_sampler(t, smp)?;
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, t_step.elapsed().as_secs_f64() * 1000.0); }
+            return Ok((vec![t], next, 0));
+        }
+        toks.truncate(1 + k_verify);
+        q_dists.truncate(k_verify);
         let start = self.pos;
         let t_ver = std::time::Instant::now();
-        let (n, next) = if greedy {
-            self.verify_greedy_guarded(&toks, smp)?
-        } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
-                    None => n += 1,
-                    Some(x) => break (n, x as u32),
-                }
-            }
-        };
+        let (n, next) = self.verify_for_sampler(&toks, Some(&q_dists), smp)?;
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
-        self.drafts.0 += k_eff;
+        self.drafts.0 += k_verify;
         self.drafts.1 += n;
-        if n < k_eff {
+        if n < k_verify {
             self.rollback(start, n + 1)?;
         }
         {
@@ -3632,9 +3874,9 @@ impl<'a> GpuModel<'a> {
             return self.ext_draft_spec_step(t, smp);
         }
         let k = self.k;
-        // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
-        if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
-            let next = if smp.temp <= 0.0 { self.step_greedy_guarded(t, smp)? } else { smp.pick(&self.step(t)?)? as u32 };
+        // No usable draft head (image prompt dropped it, or concurrent `step_rows` desynced this slot's head): plain steps.
+        if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() || self.tail().mtp_dirty {
+            let next = self.step_for_sampler(t, smp)?;
             return Ok((vec![t], next, 0));
         }
         let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
@@ -3664,25 +3906,29 @@ impl<'a> GpuModel<'a> {
         let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
+        let mut gram_guard = smp.limit.as_ref().filter(|l| l.has_grammar() && !l.waiting()).cloned();
         for i in 0..k_eff {
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
+            if let Some(g) = gram_guard.as_mut() {
+                if !g.allows(d) { break; }
+                g.accept(d);
+            }
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
         }
+        let k_verify = toks.len() - 1;
+        if k_verify == 0 {
+            let h = self.tail_mut().mtp.as_mut().unwrap();
+            h.pos = hp + 1;
+            h.pend.clear();
+            let next = self.step_for_sampler(t, smp)?;
+            return Ok((vec![t], next, 0));
+        }
         let start = self.pos;
-        let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy_guarded(&toks, smp)?
-        } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
-        };
-        self.drafts.0 += k_eff;
+        let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
+        self.drafts.0 += k_verify;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        if n < k_verify { self.rollback(start, n + 1)?; }
         // Draft head entries past t were made from draft hidden states: the next call redoes them from main rows.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
@@ -3706,10 +3952,11 @@ impl<'a> GpuModel<'a> {
         };
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         if self.tail().dflash.is_some() {
-            let (draft, order) = match self.ngram.as_mut() {
+            let (mut draft, order) = match self.ngram.as_mut() {
                 Some(ng) if room > 0 => ng.draft_with_order(t, room),
                 _ => (Vec::new(), 0),
             };
+            draft.truncate(smp.prune_drafts(&draft));
             // Only bypass DFlash when suffix/ngram has a full-block match (`len >= 14 && order >= 8`).
             let strong = draft.len() >= 14 && order >= 8;
             if strong {
@@ -3720,16 +3967,7 @@ impl<'a> GpuModel<'a> {
                 toks.extend_from_slice(&draft);
                 let start = self.pos;
                 let t_ver = std::time::Instant::now();
-                let (n, next) = if smp.temp <= 0.0 {
-                    self.verify_greedy_guarded(&toks, smp)?
-                } else {
-                    let l = self.verify(&toks)?;
-                    let mut n = 0;
-                    loop {
-                        if n == m { break (n, smp.pick(&l[n])? as u32); }
-                        match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-                    }
-                };
+                let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
                 let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
                 self.drafts.0 += m;
                 self.drafts.1 += n;
@@ -3746,10 +3984,11 @@ impl<'a> GpuModel<'a> {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
-        let draft = match self.ngram.as_mut() {
+        let mut draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
         };
+        draft.truncate(smp.prune_drafts(&draft));
         if draft.is_empty() {
             let (toks, next, rw) = self.spec_step(t, row, smp)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
@@ -3762,16 +4001,7 @@ impl<'a> GpuModel<'a> {
             toks.extend_from_slice(&draft);
             let start = self.pos;
             let t_ver = std::time::Instant::now();
-            let (n, next) = if smp.temp <= 0.0 {
-                self.verify_greedy_guarded(&toks, smp)?
-            } else {
-                let l = self.verify(&toks)?;
-                let mut n = 0;
-                loop {
-                    if n == m { break (n, smp.pick(&l[n])? as u32); }
-                    match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-                }
-            };
+            let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
             let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
             self.drafts.0 += m;
             self.drafts.1 += n;
@@ -3785,7 +4015,7 @@ impl<'a> GpuModel<'a> {
             }
             return Ok((toks, next, n));
         }
-        if self.tail().mtp.is_none() { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
+        if self.tail().mtp.is_none() || self.tail().mtp_dirty { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
@@ -3802,16 +4032,7 @@ impl<'a> GpuModel<'a> {
         toks.extend_from_slice(&draft);
         let start = self.pos;
         let t_ver = std::time::Instant::now();
-        let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy_guarded(&toks, smp)?
-        } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == m { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
-        };
+        let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         self.drafts.0 += m;
         self.drafts.1 += n;
@@ -3843,17 +4064,14 @@ impl<'a> GpuModel<'a> {
             self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1)
         };
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
-        let draft = match self.ngram.as_mut() {
+        let mut draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
         };
+        draft.truncate(smp.prune_drafts(&draft));
         if draft.is_empty() {
             let t_step = std::time::Instant::now();
-            let next = if smp.temp <= 0.0 {
-                self.step_greedy_guarded(t, smp)?
-            } else {
-                smp.pick(&self.step(t)?)? as u32
-            };
+            let next = self.step_for_sampler(t, smp)?;
             let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
             if let Some(ng) = self.ngram.as_mut() {
                 ng.observe_verify_cost(1, step_ms);
@@ -3867,16 +4085,7 @@ impl<'a> GpuModel<'a> {
         toks.extend_from_slice(&draft);
         let start = self.pos;
         let t_ver = std::time::Instant::now();
-        let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy_guarded(&toks, smp)?
-        } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == m { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept(&l[n], toks[n + 1] as usize)? { None => n += 1, Some(x) => break (n, x as u32) }
-            }
-        };
+        let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         self.drafts.0 += m;
         self.drafts.1 += n;
@@ -3963,7 +4172,7 @@ impl<'a> GpuModel<'a> {
             if head { d = eg.cfg.d2t.get(d as usize).copied().unwrap_or(d as i32) as u32; }
             return Ok(d);
         }
-        if short_on { d = h.short.as_ref().unwrap().ids.get(d as usize).copied().unwrap_or(d); }
+        if short_on { d = h.short.as_ref().unwrap().ids.borrow().get(d as usize).copied().unwrap_or(d); }
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
@@ -4081,14 +4290,14 @@ impl<'a> GpuModel<'a> {
                     // hc_read leaves the head input in hp and its quantization in hq, as the full-vocabulary path reads them.
                     Some(hr) => {
                         self.hc_read(hr, last, 1, &self.hc_at(), None)?;
-                        g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
+                        g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.len, self.logits.addr(), 1)?;
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
-                        g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                        g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.len, self.logits.addr())?;
                     }
                 }
-                g.argmax_rows(self.logits.addr(), sl.ids.len(), 1, self.amax.addr())?;
+                g.argmax_rows(self.logits.addr(), sl.len, 1, self.amax.addr())?;
             } else {
                 match &h.hc_head {
                     Some(hr) => {
@@ -5146,6 +5355,57 @@ mod tests {
     fn transpose_lora_b_packs_rank_major_per_expert() {
         let b = vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]];
         assert_eq!(super::transpose_lora_b(&b, 3, 2), vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0, 7.0, 9.0, 11.0, 8.0, 10.0, 12.0]);
+    }
+
+    #[test]
+    fn shortlist_dynamic_ring_admits_and_evicts_cleanly() {
+        let vocab = 2000usize;
+        let ids: Vec<u32> = (0..100).collect();
+        let mut in_set = vec![false; vocab];
+        for &id in &ids { in_set[id as usize] = true; }
+        let sl = super::Shortlist::from_parts(super::Buf::new(0, 0, ()), ids, in_set);
+        assert_eq!(sl.len, 100 + super::SHORTLIST_DYN_CAP);
+        // Up to SHORTLIST_DYN_CAP rare tokens are admitted with zero evictions.
+        let rare: Vec<u32> = (200..200 + super::SHORTLIST_DYN_CAP as u32).collect();
+        assert!(sl.record_tokens(None, &rare));
+        assert_eq!(sl.evictions.get(), 0);
+        // Re-observing admitted tokens is a no-op and incurs zero evictions.
+        assert!(sl.record_tokens(None, &rare[..64]));
+        assert_eq!(sl.evictions.get(), 0);
+        // Exceeding SHORTLIST_DYN_CAP unique new tokens in one sequence triggers evictions and disables past cap.
+        let overflow: Vec<u32> = (800..800 + super::SHORTLIST_DYN_CAP as u32 + 2).collect();
+        assert!(!sl.record_tokens(None, &overflow));
+        // Next sequence starts with a clean eviction budget and keeps warmed domain slots.
+        sl.reset_seq();
+        assert_eq!(sl.evictions.get(), 0);
+        assert!(sl.record_tokens(None, &[1100, 1101]));
+    }
+
+    #[test]
+    fn value_eviction_prefers_short_oneoff_over_multiturn_and_pinned() {
+        let make = |n_tok: usize, kv_bytes: usize, sys: bool, hits: u64, last_used: u64| super::Parked {
+            ids: vec![1; n_tok],
+            owner: 0,
+            parts: vec![super::PartCopy {
+                ple_prev: [0, 0],
+                slot: vec![crate::memory::LockedBytes::from_vec(vec![0u8; 64])],
+                kv: vec![crate::memory::LockedBytes::from_vec(vec![0u8; kv_bytes])],
+            }],
+            sys,
+            mtp_dirty: false,
+            hits,
+            last_used,
+        };
+        // Short 200-token subagent (newest last_used = 10) vs 8000-token reused Hermes chat (older last_used = 5) vs pinned sys (last_used = 1).
+        let entries = vec![
+            make(512, 1 << 20, true, 0, 1),
+            make(8000, 8 << 20, false, 3, 5),
+            make(200, 1 << 20, false, 0, 10),
+        ];
+        // Value eviction drops index 2 (200-tok one-off subagent) instead of oldest or reused Hermes session.
+        assert_eq!(super::select_parked_victim(&entries, true), Some(2));
+        // LRU drops oldest non-sys (index 1) while preserving pinned sys (index 0).
+        assert_eq!(super::select_parked_victim(&entries, false), Some(1));
     }
 }
 
