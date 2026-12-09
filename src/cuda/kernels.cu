@@ -6572,8 +6572,9 @@ extern "C" __global__ void lora_a(const float* A, int rank, int n, int nexp, con
     if (threadIdx.x == 0) tmp[row * rank + r] = s;
 }
 
-// Second half: y[d, o] += mult * sum over rows d*group .. of wts[row] * B_e[o] . tmp[row] (wts null: 1). Grid
-// (output rows, n / 256 rounded up): prefill has chunk * k rows, past the 65535 limit of y.
+// Second half: y[d, o] += mult * sum over rows d*group .. of wts[row] * B_t[e, r, o] * tmp[row, r] (wts null: 1).
+// `B` is uploaded transposed as `[nexp, rank, n]` so warp threads along `o` perform 128-byte coalesced reads.
+// Grid (output rows, n / 256 rounded up): prefill has chunk * k rows, past the 65535 limit of y.
 extern "C" __global__ void lora_b(const float* B, int rank, int n, int nexp, const int* ids, const int* gate,
                                   const float* wts, float mult, const float* tmp, int group, float* y) {
     int o = blockIdx.y * blockDim.x + threadIdx.x, d = blockIdx.x;
@@ -6582,9 +6583,10 @@ extern "C" __global__ void lora_b(const float* B, int rank, int n, int nexp, con
     for (int j = 0; j < group; j++) {
         int row = d * group + j, e = nexp == 1 ? 0 : ids[row];
         if (gate[row] < 0 || e < 0 || e >= nexp) continue;
-        const float* b = B + ((size_t)e * n + o) * rank;
+        const float* b = B + (size_t)e * rank * n + o;
+        const float* tr = tmp + (size_t)row * rank;
         float t = 0.0f;
-        for (int r = 0; r < rank; r++) t += b[r] * tmp[row * rank + r];
+        for (int r = 0; r < rank; r++) t += b[(size_t)r * n] * tr[r];
         s += (wts ? wts[row] : 1.0f) * t;
     }
     y[(size_t)d * n + o] += mult * s;

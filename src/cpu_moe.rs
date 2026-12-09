@@ -1855,7 +1855,16 @@ mod avx2 {
     /// Q8_0 (scalar `dot_q8_0`): |w| times q8 with w's sign, as maddubs needs an unsigned first operand.
     pub fn dot_q8_0(row: &[u8], xq: &[Q8K]) -> f32 {
         let mut sumf = 0f32;
-        for (b, y) in row.chunks(272).zip(xq) { unsafe { q8_0_8(b, y, &mut sumf) } }
+        for (i, (b, y)) in row.chunks(272).zip(xq).enumerate() {
+            if (i + 1) * 272 < row.len() {
+                unsafe {
+                    let p = row.as_ptr().add((i + 1) * 272);
+                    _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(p.add(128).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
+            unsafe { q8_0_8(b, y, &mut sumf) }
+        }
         sumf
     }
 
@@ -1865,7 +1874,13 @@ mod avx2 {
         unsafe {
             let ones = _mm256_set1_epi16(1);
             let (mut sumf0, mut sumf1) = (0.0f32, 0.0f32);
-            for ((b0, b1), y) in r0.chunks(272).zip(r1.chunks(272)).zip(xq) {
+            for (i, ((b0, b1), y)) in r0.chunks(272).zip(r1.chunks(272)).zip(xq).enumerate() {
+                if (i + 1) * 272 < r0.len().min(r1.len()) {
+                    let p0 = r0.as_ptr().add((i + 1) * 272);
+                    let p1 = r1.as_ptr().add((i + 1) * 272);
+                    _mm_prefetch(p0.cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(p1.cast::<i8>(), _MM_HINT_T0);
+                }
                 if b0.len() < 272 || b1.len() < 272 {
                     q8_0_8(b0, y, &mut sumf0);
                     q8_0_8(b1, y, &mut sumf1);
@@ -1890,15 +1905,60 @@ mod avx2 {
         }
     }
 
+    /// `dot_q8_0` of one row with `N` activations (4 or 8), loading weights and computing `abs(w)` once across all
+    /// tokens while keeping the exact per-block float accumulation order of `dot_q8_0` and staying within 16 YMMs.
+    #[inline(always)]
+    unsafe fn dotn_q8_0<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut sumf = [0f32; N];
+            for (i, b) in row.chunks(272).enumerate() {
+                if (i + 1) * 272 < row.len() {
+                    let p = row.as_ptr().add((i + 1) * 272);
+                    _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(p.add(128).cast::<i8>(), _MM_HINT_T0);
+                }
+                let yd_lo = _mm_setr_ps(xq[0][i].d, xq[1][i].d, xq[2][i].d, xq[3][i].d);
+                let yd_hi = if N > 4 {
+                    _mm_setr_ps(xq[4][i].d, xq[5][i].d, xq[6][i].d, xq[7][i].d)
+                } else {
+                    _mm_setzero_ps()
+                };
+                for j in 0..b.len() / 34 {
+                    let bj = &b[34 * j..];
+                    let w = _mm256_loadu_si256(bj[2..].as_ptr() as *const __m256i);
+                    let aw = _mm256_sign_epi8(w, w);
+                    let dw = _mm_set1_ps(d16(bj));
+                    let dot1 = |t: usize| {
+                        let sy = _mm256_sign_epi8(q8(&xq[t][i], 32 * j), w);
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sy), ones)
+                    };
+                    let pack4 = |v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i, yd: __m128| -> [f32; 4] {
+                        let a = _mm256_hadd_epi32(v0, v1);
+                        let b = _mm256_hadd_epi32(v2, v3);
+                        let ab = _mm256_hadd_epi32(a, b);
+                        let s4 = _mm_add_epi32(_mm256_castsi256_si128(ab), _mm256_extracti128_si256::<1>(ab));
+                        std::mem::transmute(_mm_mul_ps(_mm_mul_ps(dw, yd), _mm_cvtepi32_ps(s4)))
+                    };
+                    let p0 = pack4(dot1(0), dot1(1), dot1(2), dot1(3), yd_lo);
+                    for t in 0..4 { sumf[t] += p0[t]; }
+                    if N > 4 {
+                        let p1 = pack4(dot1(4), dot1(5), dot1(6), dot1(7), yd_hi);
+                        for t in 0..4 { sumf[4 + t] += p1[t]; }
+                    }
+                }
+            }
+            sumf
+        }
+    }
+
     /// `dot_q8_0` of one row with four activations (see `super::int_dot4`).
     #[inline(always)]
-    pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
-        let mut sumf = [0f32; 4];
-        for (i, b) in row.chunks(272).enumerate() {
-            for k in 0..4 { unsafe { q8_0_8(b, &xq[k][i], &mut sumf[k]) } }
-        }
-        sumf
-    }
+    pub fn dot4_q8_0(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { unsafe { dotn_q8_0(row, xq) } }
+
+    /// `dot_q8_0` of one row with eight activations on AVX2 (`super::int_dot8`).
+    #[inline(always)]
+    pub fn dot8_q8_0(row: &[u8], xq: [&[Q8K]; 8]) -> [f32; 8] { unsafe { dotn_q8_0(row, xq) } }
 
     /// Two-row `dot_q5k` sharing `xq` loads across rows `r0` and `r1` (bit-exact per row).
     #[inline(always)]
@@ -2003,33 +2063,42 @@ mod avx2 {
         }
     }
 
-    /// `dot_q6k` of one row with four activations (see `super::int_dot4`).
+    /// `dot_q6k` of one row with `T` activations (4 or 8), decoding each Q6_K block once while keeping the exact
+    /// per-block arithmetic of `dot_q6k`. For `T > 4`, unpacks each 32-weight subgroup on the fly so accumulators stay
+    /// inside AVX2's 16 YMM registers without stack spills.
     #[inline(always)]
-    pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] {
+    fn dotn_q6k<const T: usize>(row: &[u8], xq: [&[Q8K]; T]) -> [f32; T] {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
-            let mut sumf = [0f32; 4];
+            let mut sumf = [0f32; T];
+            let nb = row.len() / 210;
             for (i, b) in row.chunks_exact(210).enumerate() {
+                if i + 3 < nb {
+                    let p = row.as_ptr().add((i + 3) * 210);
+                    _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(p.add(128).cast::<i8>(), _MM_HINT_T0);
+                }
                 let sc = |g: usize| b[192 + g] as i8 as i32;
-                let mut sumi = [_mm256_setzero_si256(); 4];
+                let mut sumi = [_mm256_setzero_si256(); T];
                 for n in 0..2 {
                     let (la, lb, qh) = (ld(b, 64 * n), ld(b, 64 * n + 32), ld(b, 128 + 32 * n));
                     let hi = |k: usize| _mm256_slli_epi16(crumb(qh, k), 4);
-                    let w = [
-                        _mm256_or_si256(_mm256_and_si256(la, m4), hi(0)),
-                        _mm256_or_si256(_mm256_and_si256(lb, m4), hi(1)),
-                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), hi(2)),
-                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), hi(3)),
-                    ];
-                    for (kk, w) in w.into_iter().enumerate() {
+                    for kk in 0..4 {
+                        let w = match kk {
+                            0 => _mm256_or_si256(_mm256_and_si256(la, m4), hi(0)),
+                            1 => _mm256_or_si256(_mm256_and_si256(lb, m4), hi(1)),
+                            2 => _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), hi(2)),
+                            _ => _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), hi(3)),
+                        };
                         let g = 8 * n + 2 * kk;
-                        for k in 0..4 {
-                            sumi[k] = _mm256_add_epi32(sumi[k], udot32(w, q8(&xq[k][i], 128 * n + 32 * kk), sc(g), sc(g + 1)));
+                        let (s0, s1) = (sc(g), sc(g + 1));
+                        for k in 0..T {
+                            sumi[k] = _mm256_add_epi32(sumi[k], udot32(w, q8(&xq[k][i], 128 * n + 32 * kk), s0, s1));
                         }
                     }
                 }
                 let d6 = d16(&b[208..]);
-                for k in 0..4 {
+                for k in 0..T {
                     let y = &xq[k][i];
                     let m: i32 = (0..16).map(|g| sc(g) * y.bs[g] as i32).sum();
                     sumf[k] += d6 * y.d * (hsum_i32(sumi[k]) - 32 * m) as f32;
@@ -2039,6 +2108,14 @@ mod avx2 {
         }
     }
 
+    /// `dot_q6k` of one row with four activations (see `super::int_dot4`).
+    #[inline(always)]
+    pub fn dot4_q6k(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_q6k(row, xq) }
+
+    /// `dot_q6k` of one row with eight activations on AVX2 (`super::int_dot8`).
+    #[inline(always)]
+    pub fn dot8_q6k(row: &[u8], xq: [&[Q8K]; 8]) -> [f32; 8] { dotn_q6k(row, xq) }
+
     /// Q6_K with unsigned 6-bit codes (maddubs needs an unsigned first operand); the -32 offset comes off through
     /// the Q8_K group sums. Each block is added in the scalar `dot_q6k`'s order, so this, `dot4_q6k` and the 8-row
     /// prefill kernel `q6k_x8` give the same bits.
@@ -2046,7 +2123,13 @@ mod avx2 {
         unsafe {
             let m4 = _mm256_set1_epi8(0xF);
             let mut sumf = 0.0;
-            for (b, y) in row.chunks_exact(210).zip(xq) {
+            let nb = row.len() / 210;
+            for (i, (b, y)) in row.chunks_exact(210).zip(xq).enumerate() {
+                if i + 3 < nb {
+                    let p = row.as_ptr().add((i + 3) * 210);
+                    _mm_prefetch(p.cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(p.add(128).cast::<i8>(), _MM_HINT_T0);
+                }
                 let sc = |g: usize| b[192 + g] as i8 as i32;
                 let mut sumi = _mm256_setzero_si256();
                 for n in 0..2 {
@@ -2216,7 +2299,7 @@ mod avx2 {
                 unsafe { k(row, xq) }
             }
         )* } }
-        vl8!(dot8_iq2xxs dot8_iq2xs dot8_iq2s dot8_iq3xxs dot8_iq3s dot8_q2_0 dot8_iq4nl);
+        vl8!(dot8_q8_0 dot8_q6k dot8_iq2xxs dot8_iq2xs dot8_iq2s dot8_iq3xxs dot8_iq3s dot8_q2_0 dot8_iq4nl);
         macro_rules! vl16 { ($($f:ident)*) => { $(
             pub fn $f(row: &[u8], xq: [&[Q8K]; 16]) -> [f32; 16] {
                 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -3090,23 +3173,32 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     default_affine4::<false>(ty)
 }
 
-/// Eight dots of one row at once, with `int_dot`'s bits (see `int_dot4`): the grid types, whose decoding costs more
-/// than the products, so a batch of tokens (prompt experts on the CPU) decodes each block an eighth as often. Needs
-/// AVX-512VL for the registers; None elsewhere.
+/// Eight dots of one row at once, with `int_dot`'s bits (see `int_dot4`): Q8_0 and Q6_K fit inside AVX2's 16 YMM
+/// registers on Haswell/Zen without AVX-512VL; the grid types use AVX-512VL for extra register headroom.
 pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() && avx2::has_avx512_vl() {
-        if avx2::z::has() {
+    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() {
+        let vl = avx2::has_avx512_vl();
+        if vl && avx2::z::has() {
             return match ty {
+                GgmlType::Q8_0 => Some(avx2::vl::dot8_q8_0), GgmlType::Q6K => Some(avx2::vl::dot8_q6k),
                 GgmlType::IQ2XXS => Some(avx2::z::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::z::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::z::dot8_iq2s),
                 GgmlType::IQ3XXS => Some(avx2::z::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::z::dot8_iq3s),
                 GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
             };
         }
+        if vl {
+            return match ty {
+                GgmlType::Q8_0 => Some(avx2::vl::dot8_q8_0), GgmlType::Q6K => Some(avx2::vl::dot8_q6k),
+                GgmlType::IQ2XXS => Some(avx2::vl::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::vl::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::vl::dot8_iq2s),
+                GgmlType::IQ3XXS => Some(avx2::vl::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::vl::dot8_iq3s),
+                GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
+            };
+        }
         return match ty {
-            GgmlType::IQ2XXS => Some(avx2::vl::dot8_iq2xxs), GgmlType::IQ2XS => Some(avx2::vl::dot8_iq2xs), GgmlType::IQ2S => Some(avx2::vl::dot8_iq2s),
-            GgmlType::IQ3XXS => Some(avx2::vl::dot8_iq3xxs), GgmlType::IQ3S => Some(avx2::vl::dot8_iq3s),
-            GgmlType::Q2_0 => Some(avx2::vl::dot8_q2_0), GgmlType::IQ4NL => Some(avx2::vl::dot8_iq4nl), _ => None,
+            GgmlType::Q8_0 => Some(avx2::dot8_q8_0),
+            GgmlType::Q6K => Some(avx2::dot8_q6k),
+            _ => None,
         };
     }
     let _ = ty;
@@ -3737,12 +3829,26 @@ fn row_group<S: AsRef<[Q8K]>>(w: &[u8], g: &[usize], xq: &[S], o: &mut [f32], sc
             for i in 0..8 { o[j + i] = v[i] * scale; }
             j += 8;
         }
+        let tail = g.len() - j;
+        if tail >= 5 {
+            // One padded 8-token call reads the expert weight row from RAM once instead of falling into 4 + tail.
+            let v = dot8(w, std::array::from_fn(|i| xq[g[j + i.min(tail - 1)]].as_ref()));
+            for i in 0..tail { o[j + i] = v[i] * scale; }
+            return;
+        }
     }
     if let Some(dot4) = dot4 {
         while j + 4 <= g.len() {
             let v = dot4(w, [xq[g[j]].as_ref(), xq[g[j + 1]].as_ref(), xq[g[j + 2]].as_ref(), xq[g[j + 3]].as_ref()]);
             for i in 0..4 { o[j + i] = v[i] * scale; }
             j += 4;
+        }
+        let tail = g.len() - j;
+        if tail >= 2 {
+            // Two or three routed tokens share one weight-row read via padded 4-token dispatch (exact per lane).
+            let v = dot4(w, std::array::from_fn(|i| xq[g[j + i.min(tail - 1)]].as_ref()));
+            for i in 0..tail { o[j + i] = v[i] * scale; }
+            return;
         }
     }
     for j in j..g.len() { o[j] = dot(w, xq[g[j]].as_ref()) * scale; }
@@ -4542,11 +4648,14 @@ mod tests {
     fn dot8_matches_single_dots() {
         let mut r = 0x2545F4914F6CDD1Du64;
         let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u8 };
-        for (ty, n) in [(GgmlType::IQ2XXS, 2560), (GgmlType::IQ2XS, 2560), (GgmlType::IQ2S, 2560), (GgmlType::IQ3XXS, 2560), (GgmlType::IQ3S, 2560), (GgmlType::Q2_0, 640), (GgmlType::IQ4NL, 640)] {
+        for (ty, n) in [(GgmlType::Q8_0, 2560), (GgmlType::Q6K, 2560), (GgmlType::IQ2XXS, 2560), (GgmlType::IQ2XS, 2560), (GgmlType::IQ2S, 2560), (GgmlType::IQ3XXS, 2560), (GgmlType::IQ3S, 2560), (GgmlType::Q2_0, 640), (GgmlType::IQ4NL, 640)] {
             let (Some(d8), Some(d1)) = (int_dot8(ty), int_dot(ty)) else { continue };
             let xs: Vec<Vec<Q8K>> = (0..8).map(|t| quantize_q8k(&(0..n).map(|i| ((i as f32 * 0.7548777 + t as f32 * 0.37).fract() - 0.5) * (1.0 + t as f32)).collect::<Vec<f32>>())).collect();
             let mut row: Vec<u8> = (0..n / ty.block_elems() * ty.block_bytes()).map(|_| rnd()).collect();
-            for b in row.chunks_exact_mut(ty.block_bytes()) { b[0..2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes()); }
+            for b in row.chunks_exact_mut(ty.block_bytes()) {
+                let d_off = if ty == GgmlType::Q6K { 208 } else { 0 };
+                b[d_off..d_off + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+            }
             let v = d8(&row, std::array::from_fn(|i| &xs[i][..]));
             for t in 0..8 { assert_eq!(v[t].to_bits(), d1(&row, &xs[t]).to_bits(), "{} activation {t}", ty.name()); }
         }

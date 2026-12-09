@@ -158,9 +158,23 @@ const QSA_GATHER_MIN: usize = 8 * 1024;
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
-/// One adapter's `ffn_down_exps` factors of a layer for `lora_rows`: A (nexp x rank x n_ff_exp) and B (nexp x n_embd x
-/// rank) as f32, and m = scale * alpha / rank.
+/// One adapter's `ffn_down_exps` factors of a layer for `lora_rows`: A (nexp x rank x n_ff_exp) and transposed B
+/// (`nexp x rank x n_embd`, coalesced along `n_embd` in `lora_b`) as f32, and m = scale * alpha / rank.
 struct LoraDown { mult: f32, rank: usize, nexp: usize, a: Buf, b: Buf }
+
+/// Transpose per-expert `B` matrices from `[nexp][out_dim, rank]` into `[nexp, rank, out_dim]` so CUDA `lora_b`
+/// warps reading adjacent output coordinates execute coalesced 128-byte loads.
+fn transpose_lora_b(b_experts: &[Vec<f32>], out_dim: usize, rank: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(b_experts.len() * out_dim * rank);
+    for b in b_experts {
+        for r in 0..rank {
+            for o in 0..out_dim {
+                out.push(b[o * rank + r]);
+            }
+        }
+    }
+    out
+}
 
 enum Ffn {
     Dense { gate: GpuTensor, up: GpuTensor, down: GpuTensor },
@@ -1277,7 +1291,7 @@ impl<'a> GpuModel<'a> {
         let mut lora_down: HashMap<usize, Vec<LoraDown>> = HashMap::new();
         let mut lora_tmp = None;
         if has_exp_lora && !lora_host {
-            let up = |v: &[Vec<f32>]| -> anyhow::Result<Buf> { let f = v.concat(); let b = gpu.zeros::<f32>(f.len())?; gpu.put(&f, &b, 0)?; Ok(b) };
+            let up = |f: &[f32]| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(f.len())?; gpu.put(f, &b, 0)?; Ok(b) };
             let mut rank = 0;
             for l in &m.loras {
                 for (name, e) in &l.entries {
@@ -1285,7 +1299,9 @@ impl<'a> GpuModel<'a> {
                     // The part's layers and the MTP block after them.
                     if il < range.start || il > range.end { continue; }
                     let mult = if l.alpha > 0.0 { l.scale * l.alpha / e.rank as f32 } else { l.scale };
-                    lora_down.entry(il).or_default().push(LoraDown { mult, rank: e.rank, nexp: e.n_expert, a: up(&e.a)?, b: up(&e.b)? });
+                    let a_flat = e.a.concat();
+                    let bt_flat = transpose_lora_b(&e.b, e.out_dim, e.rank);
+                    lora_down.entry(il).or_default().push(LoraDown { mult, rank: e.rank, nexp: e.n_expert, a: up(&a_flat)?, b: up(&bt_flat)? });
                     rank = rank.max(e.rank);
                 }
             }
@@ -5124,6 +5140,12 @@ mod tests {
             }
             gm.reset().unwrap();
         });
+    }
+
+    #[test]
+    fn transpose_lora_b_packs_rank_major_per_expert() {
+        let b = vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]];
+        assert_eq!(super::transpose_lora_b(&b, 3, 2), vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0, 7.0, 9.0, 11.0, 8.0, 10.0, 12.0]);
     }
 }
 

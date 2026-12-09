@@ -15,11 +15,12 @@
    - Фиксирует поток CUDA/хоста на физическом Ядре 0 (`pin_host`), а воркеров `strata-experts-{i}` — строго на первых логических потоках физических ядер `1..=17`, убирая конкуренцию за Ядро 0 и перегрузку шины/L3 HT-братьями.
 2. **Взвешенное отсечение `MOE_BMASS` в `CpuWorker` ([`src/cpu_worker.rs`](../src/cpu_worker.rs))**:
    - Во время многотокенной спекулятивной верификации (`nt >= 2`) на внутренних MoE-слоях при `--tail-skip > 0` или `STRATA_MOE_BMASS=1` сохраняет якорный токен `t = 0`, всех GPU/резидентных экспертов (`slot != -1`) и общих экспертов (`cnt >= 2`), отбрасывая только слабые одиночные CPU-промахи на `t >= 1` (`sum(0.85^t * w) < 0.20`).
-3. **2-строчный AVX2 `dot2_*`, предвыборка для 4Rx4 DDR3 и нарезка чанков ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
+3. **2-строчный AVX2 `dot2_*`, быстрый `dot4_q8_0`/`dot8_*` без AVX-512VL, `row_group` и предвыборка для 4Rx4 DDR3 ([`src/cpu_moe.rs`](../src/cpu_moe.rs))**:
    - `DecodeExpertScratch::run` использует `int_dot2` (`dot2_iq4xs`, `dot2_q4k`, `dot2_q5k`, `dot2_q6k`, `dot2_q8_0`) для одновременного декодирования **2 строк весов** на каждый блок активаций (`xq`): вдвое снижает загрузки `xq` из L1d, разрывает цепочки зависимостей `vpmaddubsw`/`vpmaddwd`/`vpaddd` на Haswell и перекрывает два потока LFB, скрывая задержки переключения рангов `4Rx4` DDR3-1866 (побитово точно).
-   - Выдаёт `_mm_prefetch(..., _MM_HINT_T0)` на 2–3 строки вперёд (`шаг 128 Б` до `512 Б` на строку) и переключается на 64-строчные чанки при `ff <= 1024`.
+   - Многотокенные `dotn_q8_0<4/8>` и `dotn_q6k<4/8>` загружают веса и `abs(w)` ровно **1 раз** на все 4 или 8 токенов внутри 16 YMM-регистров AVX2 (без необходимости AVX-512VL для `int_dot8` на `Q8_0`/`Q6_K`), а `row_group` при `2..3` и `5..7` маршрутизированных токенах на эксперт использует дополненный вызов `dot4`/`dot8`, чтобы не перечитывать строку весов из RAM 2–3 раза.
+   - Выдаёт `_mm_prefetch(..., _MM_HINT_T0)` как на 2–3 строки вперёд (`шаг 128 Б` до `512 Б` на строку), так и внутри строки для блоков `Q8_0`/`Q6_K`, и переключается на 64-строчные чанки при `ff <= 1024`.
 4. **PTX-оптимизации для Turing `sm_75` ([`src/cuda/kernels.cu`](../src/cuda/kernels.cu), [`src/cuda/mod.rs`](../src/cuda/mod.rs))**:
-   - Исправлен хост-диспатч `turing_i8` (`m8n8k16` INT8 Tensor Core `gemmi_*` в `q8_x`/`mmq`/`int8_gemm`), добавлены `lop3.b32` в распаковку `Q3_K`/`Q5_K`/`Q6_K`, бес-`I2F` Marlin `f16x2` деквантование для `--kv q4`, `ld.global.cs` в `QR<8/12/13>` и 128-битная `uint4`-запись в WC mailbox `moe_route`.
+   - Исправлен хост-диспатч `turing_i8` (`m8n8k16` INT8 Tensor Core `gemmi_*` в `q8_x`/`mmq`/`int8_gemm`), добавлены `lop3.b32` в распаковку `Q3_K`/`Q5_K`/`Q6_K`, бес-`I2F` Marlin `f16x2` деквантование для `--kv q4`, `ld.global.cs` в `QR<8/12/13>`, 128-битная `uint4`-запись в WC mailbox `moe_route` и coalesced транспонированный `[nexp, rank, n_embd]` буфер для `lora_b`.
 5. **Онлайн-калибровка стоимости верификации и быстрый SSE-стриминг (`--serve`)**:
    - `dflash_spec_step`, `hybrid_spec_step` и `ngram_spec_step` замеряют время `step`/`verify` и калибруют `NgramDrafter::observe_verify_cost` (`ApexChain` + `ApexCalib`), а однопроходный `suffix_draft_with_order` ускоряет CPU-драфтинг.
    - HTTP-сервер в [`src/main.rs`](../src/main.rs) включает `TCP_NODELAY` и отправляет SSE-события одним `write_all`.
@@ -79,16 +80,24 @@ cargo build --release --features cuda
      * soft memlock unlimited
      * hard memlock unlimited
      ```
-   - Проверьте режим THP:
+   - Проверьте режим THP и примените PCIe/sysctl-тюнинг с помощью [`tools/tune_xeon_pcie.sh`](../tools/tune_xeon_pcie.sh):
      ```bash
-     cat /sys/kernel/mm/transparent_hugepage/enabled  # нужно [always] или [madvise]
+     cat /sys/kernel/mm/transparent_hugepage/enabled  # лучше [madvise] + defrag=defer+madvise
+     bash tools/tune_xeon_pcie.sh                     # аудит текущих параметров (read-only)
+     sudo bash tools/tune_xeon_pcie.sh --apply        # swappiness=1, sched_autogroup=0, THP madvise, performance
      ```
+   - При загрузке очень крупных моделей (>100 ГБ) с `STRATA_MLOCK_EXPERTS=1` учитывайте `systemd-oomd`: чтение GGUF с диска заполняет page cache и при малом запасе unpinned RAM `systemd-oomd` может убить процесс по PSI (`memory pressure > 50%`). Помогает запуск без жёсткого `systemd-oomd` давления на scope или освобождение page cache читаемых файлов (не сбрасывайте кеш для таблиц PLE/Engram!).
 
 3. **Разблокированная CMP 50HX (`cmp50 unlock` + PCIe Gen2 x16 + `turing_i8`):**
    - Проверьте реальный линк после старта (`nvidia-smi -q -d PCIE` / `lspci -vv | grep LnkSta` -> `Speed 5GT/s (Gen2), Width x16`). Включите persistence (`sudo systemctl enable --now nvidia-persistenced && sudo nvidia-smi -pm 1`) или `nvidia-pstated`, чтобы `TU102` не зависал в P8 между запросами.
+   - Для PCIe Gen2 x16 на Xeon добавьте в `/etc/modprobe.d/nvidia-strata.conf` параметр **`options nvidia NVreg_EnablePCIERelaxedOrderingMode=1`**, а в командную строку ядра Linux — **`iommu=pt pcie_aspm=off pci=pcie_bus_perf intel_idle.max_cstate=1`** (убирает трансляционные и энергосберегающие задержки PCIe DMA и пробуждения ядер между слоями MoE).
    - С активным `cmp50 unlock` (полные тензорные ядра `m16n8k8` FP16 + `m8n8k16` INT8 с фиксом `turing_i8` в `cuda/mod.rs`) и PCIe Gen2 x16 (~6–7 ГБ/с DMA) **prefill** (`--chunk 1024..2048`) эффективно использует асинхронный стейджинг экспертов поверх CPU (`stage_early` + `adjust_cpu_frac`), особенно при `STRATA_MLOCK_EXPERTS=1`.
    - **Выбор KV-кэша (`--kv q4` против `--kv q8`):** благодаря Marlin `f16x2` декванту в `ldkv<2>` режим `--kv q4` не упирается в 1/4-rate `I2F` и освобождает дополнительные гигабайты из 20 ГБ VRAM под горячих экспертов Qwen 4 / Qwen Flash Next на длинных контекстах (`--ctx 32768..65536`).
-   - **Политика разделения для decode:** даже на PCIe Gen2 x16 (~6–7 ГБ/с) 17 ядер Xeon на 4-канальной DDR3-1866 (~50 ГБ/с) быстрее zero-copy DMA по PCIe для одиночных токенов — оставляйте `--host-share 0`.
+   - **Политика разделения для decode и спекулятивного драфтинга:**
+     - Даже на PCIe Gen2 x16 (~6–7 ГБ/с) физические ядра Xeon на 4-канальной DDR3-1866 (~50 ГБ/с) быстрее zero-copy DMA по PCIe для одиночных токенов — оставляйте `--host-share 0`.
+     - На гибридном CPU+GPU спекулятивном декодировании с DFlash2 не занижайте порог принятия драфта ниже `--draft-conf 0.8`: отклонённые токены активируют лишних уникальных экспертов на CPU, и их прогон по DDR3 съедает весь выигрыш.
+     - Если конвертируете драфтер в `Q4_0` (`STRATA_DFLASH_Q4=1`), конвертируйте из исходных весов `BF16` (`safetensors`), а не переквантовывайте из уже сжатого `Q8_0` (иначе накапливается двойная ошибка округления).
+     - Для тяжёлых по вычислениям квантов вроде `IQ1_S` / `IQ2_*` иногда выгодно слегка превысить число физических ядер за счёт частичного SMT (например `--threads 20` на 18C/36T, но не все 36 потоков, чтобы не душить Ядро 0 / запуск CUDA), тогда как для memory-bound `Q4_K`/`Q8_0` оставляйте `17` потоков без HT.
    - Проверьте `STRATA_MOE_PREFETCH=1` и `STRATA_GEMV_LOADW=1` на ваших GGUF-квантизациях.
 
 4. **BIOS для Xeon E5-2696 v3 (`CoD`, Snoop Mode, Turbo Unlock):**
