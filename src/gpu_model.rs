@@ -588,6 +588,226 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     Ok(Some(sl))
 }
 
+const MAX_POLICY_DEPTH: usize = 16;
+const CONF_BINS: usize = 10;
+
+/// Online cost-aware speculative depth policy (adapted from Shifter's `DraftPolicy`):
+/// tracks smoothed draft latency, ridge-regularized linear verify latency `base + slope * (width - 1)`,
+/// per-depth acceptance ratios, and optional 10-bin confidence calibration so speculative passes stop
+/// as soon as another draft token reduces expected throughput `tokens / ms`.
+#[derive(Clone)]
+struct DraftPolicy {
+    enabled: bool,
+    draft_ms: f64,
+    sums: [f64; 5], // [w, sum_x, sum_x2, sum_y, sum_xy]
+    prior_base: f64,
+    prior_slope: f64,
+    pos_hits: [f64; MAX_POLICY_DEPTH],
+    pos_tries: [f64; MAX_POLICY_DEPTH],
+    conf_hits: [f64; CONF_BINS],
+    conf_tries: [f64; CONF_BINS],
+    skip_probe: u8,
+}
+
+impl Default for DraftPolicy {
+    fn default() -> Self { Self::new(true) }
+}
+
+impl DraftPolicy {
+    fn new(enabled: bool) -> Self {
+        let mut p = Self {
+            enabled,
+            draft_ms: 0.8,
+            sums: [0.0; 5],
+            prior_base: 8.0,
+            prior_slope: 2.0,
+            pos_hits: [0.0; MAX_POLICY_DEPTH],
+            pos_tries: [2.0; MAX_POLICY_DEPTH],
+            conf_hits: [0.0; CONF_BINS],
+            conf_tries: [4.0; CONF_BINS],
+            skip_probe: 0,
+        };
+        p.reset_acceptance();
+        p.seed_regression();
+        p
+    }
+
+    fn seed_regression(&mut self) {
+        self.sums = [0.0; 5];
+        for w in 1..=4usize {
+            let x = (w - 1) as f64;
+            let y = self.prior_base + self.prior_slope * x;
+            for s in &mut self.sums { *s *= 0.96; }
+            self.sums[0] += 1.0;
+            self.sums[1] += x;
+            self.sums[2] += x * x;
+            self.sums[3] += y;
+            self.sums[4] += x * y;
+        }
+    }
+
+    fn reset_acceptance(&mut self) {
+        for (i, hit) in self.pos_hits.iter_mut().enumerate() {
+            let p = (0.85 - 0.08 * i as f64).max(0.25);
+            *hit = 2.0 * p;
+            self.pos_tries[i] = 2.0;
+        }
+        for b in 0..CONF_BINS {
+            self.conf_tries[b] = 4.0;
+            self.conf_hits[b] = 4.0 * ((b as f64 + 0.5) / CONF_BINS as f64);
+        }
+        self.skip_probe = 0;
+    }
+
+    fn conf_bin(prob: f32) -> usize {
+        ((prob.clamp(0.0, 0.9999) * CONF_BINS as f32) as usize).min(CONF_BINS - 1)
+    }
+
+    fn pos_acc(&self, idx: usize) -> f64 {
+        let i = idx.min(MAX_POLICY_DEPTH - 1);
+        (self.pos_hits[i] / self.pos_tries[i].max(1e-6)).clamp(0.01, 0.99)
+    }
+
+    fn conf_acc(&self, idx: usize, conf: Option<f32>) -> f64 {
+        let pa = self.pos_acc(idx);
+        match conf {
+            Some(c) => {
+                let b = Self::conf_bin(c);
+                let ca = (self.conf_hits[b] / self.conf_tries[b].max(1e-6)).clamp(0.01, 0.99);
+                0.7 * ca + 0.3 * pa
+            }
+            None => pa,
+        }
+    }
+
+    fn fit_verify(&self) -> (f64, f64) {
+        let w = self.sums[0] + 1.0;
+        let sx = self.sums[1] + 1.0;
+        let sx2 = self.sums[2] + 2.0;
+        let sy = self.sums[3] + self.prior_base + self.prior_slope;
+        let sxy = self.sums[4] + self.prior_base + 2.0 * self.prior_slope;
+        let det = w * sx2 - sx * sx;
+        let slope = if det > 1e-6 { ((w * sxy - sx * sy) / det).clamp(0.05, 500.0) } else { self.prior_slope };
+        let base = ((sy - slope * sx) / w).max(0.1);
+        (base, slope)
+    }
+
+    fn observe_draft_ms(&mut self, ms: f64) {
+        if ms.is_finite() && ms > 0.0 {
+            self.draft_ms = (0.85 * self.draft_ms + 0.15 * ms).clamp(0.02, 500.0);
+        }
+    }
+
+    fn observe_round(&mut self, n_verify: usize, ver_ms: f64, accepted: usize, drafted: usize, confs: &[Option<f32>]) {
+        if ver_ms.is_finite() && ver_ms > 0.0 && n_verify >= 1 {
+            let x = (n_verify - 1) as f64;
+            let y = ver_ms.clamp(0.05, 5000.0);
+            for s in &mut self.sums { *s *= 0.96; }
+            self.sums[0] += 1.0;
+            self.sums[1] += x;
+            self.sums[2] += x * x;
+            self.sums[3] += y;
+            self.sums[4] += x * y;
+            if n_verify == 1 {
+                self.prior_base = (0.85 * self.prior_base + 0.15 * y).max(0.1);
+            } else {
+                let s_obs = ((y - self.prior_base) / x).clamp(0.05, y);
+                self.prior_slope = 0.85 * self.prior_slope + 0.15 * s_obs;
+            }
+        }
+        if drafted == 0 { return; }
+        let tested = accepted.min(drafted);
+        for i in 0..tested.min(MAX_POLICY_DEPTH) {
+            self.pos_hits[i] = self.pos_hits[i] * 0.94 + 1.0;
+            self.pos_tries[i] = self.pos_tries[i] * 0.94 + 1.0;
+            if let Some(Some(c)) = confs.get(i) {
+                let b = Self::conf_bin(*c);
+                self.conf_hits[b] = self.conf_hits[b] * 0.96 + 1.0;
+                self.conf_tries[b] = self.conf_tries[b] * 0.96 + 1.0;
+            }
+        }
+        if accepted < drafted {
+            if accepted < MAX_POLICY_DEPTH {
+                self.pos_hits[accepted] *= 0.94;
+                self.pos_tries[accepted] = self.pos_tries[accepted] * 0.94 + 1.0;
+            }
+            if let Some(Some(c)) = confs.get(accepted) {
+                let b = Self::conf_bin(*c);
+                self.conf_hits[b] *= 0.96;
+                self.conf_tries[b] = self.conf_tries[b] * 0.96 + 1.0;
+            }
+        }
+        if accepted > 0 { self.skip_probe = 0; }
+    }
+
+    /// Optimal draft depth `0..=max_k` before running sequential draft steps.
+    fn plan_depth(&mut self, max_k: usize) -> usize {
+        if !self.enabled || max_k == 0 { return max_k; }
+        if self.skip_probe > 0 {
+            self.skip_probe -= 1;
+            return 0;
+        }
+        let (base, slope) = self.fit_verify();
+        let mut best_w = 0usize;
+        let mut best_rate = 1.0 / base;
+        let mut surv = 1.0;
+        let mut exp = 1.0;
+        for w in 1..=max_k.min(MAX_POLICY_DEPTH) {
+            surv *= self.pos_acc(w - 1);
+            exp += surv;
+            let time = (w as f64) * self.draft_ms + base + (w as f64) * slope;
+            let rate = exp / time;
+            if rate >= best_rate {
+                best_rate = rate;
+                best_w = w;
+            }
+        }
+        if best_w == 0 { self.skip_probe = 3; }
+        best_w
+    }
+
+    /// Online per-step gate: returns updated `(expected, survival)` if adding step `step_idx` improves throughput.
+    fn should_continue(&self, step_idx: usize, conf: Option<f32>, partial_exp: f64, survival: f64, seq_draft: bool) -> Option<(f64, f64)> {
+        if !self.enabled {
+            let next_surv = survival * self.conf_acc(step_idx, conf);
+            return Some((partial_exp + next_surv, next_surv));
+        }
+        let (base, slope) = self.fit_verify();
+        let d_cur = if step_idx == 0 { 0.0 } else if seq_draft { (step_idx as f64) * self.draft_ms } else { self.draft_ms };
+        let d_next = if seq_draft { ((step_idx + 1) as f64) * self.draft_ms } else { self.draft_ms };
+        let cur_time = d_cur + base + (step_idx as f64) * slope;
+        let next_time = d_next + base + ((step_idx + 1) as f64) * slope;
+        let next_surv = survival * self.conf_acc(step_idx, conf);
+        let next_exp = partial_exp + next_surv;
+        if next_exp / next_time >= partial_exp / cur_time {
+            Some((next_exp, next_surv))
+        } else {
+            None
+        }
+    }
+
+    /// Optimal kept prefix `0..=confs.len()` for a single parallel draft pass (DFlash / selector).
+    fn plan_parallel_keep(&self, confs: &[Option<f32>]) -> usize {
+        if !self.enabled || confs.is_empty() { return confs.len(); }
+        let (base, slope) = self.fit_verify();
+        let mut best_w = 0usize;
+        let mut best_rate = 1.0 / base;
+        let mut surv = 1.0;
+        let mut exp = 1.0;
+        for (i, &c) in confs.iter().enumerate() {
+            surv *= self.conf_acc(i, c);
+            exp += surv;
+            let time = self.draft_ms + base + ((i + 1) as f64) * slope;
+            let rate = exp / time;
+            if rate >= best_rate {
+                best_rate = rate;
+                best_w = i + 1;
+            }
+        }
+        best_w
+    }
+}
+
 struct MtpHead {
     layer: Layer, eh_proj: Option<GpuTensor>, enorm: GpuTensor, hnorm: GpuTensor,
     /// The head's norm, or with hyper-connections its read (`nextn.hc_head_*`). Rows of `eh` and `x` are then per
@@ -600,10 +820,8 @@ struct MtpHead {
     /// Accepted drafts of the last `spec_step` whose draft head entries (from the main model's hidden rows 0..) are
     /// still to be written; the next `spec_step` writes them in its first draft pass.
     pend: Vec<u32>,
-    /// 12-step rolling window of draft acceptance bits (LSB = latest step), used for adaptive speculative depth.
-    adapt_window: u16,
-    /// Remaining 1-token bypass steps before probing EAGLE3/MTP again on partially-resident MoE runs.
-    adapt_skip: u8,
+    /// Online cost-aware speculative depth policy (verify latency regression + per-position/confidence tracking).
+    policy: DraftPolicy,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
@@ -612,27 +830,20 @@ struct MtpHead {
 }
 
 /// Per-slot MTP draft head tracking (`use_slot`), isolated from concurrent `step_rows` runs via `dirty`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SeqMtp {
     pos: usize,
     pend: Vec<u32>,
-    adapt_window: u16,
-    adapt_skip: u8,
+    policy: DraftPolicy,
     dirty: bool,
     saved_dirty: bool,
-}
-
-impl Default for SeqMtp {
-    fn default() -> Self {
-        Self { pos: 0, pend: Vec::new(), adapt_window: 0x0FFF, adapt_skip: 0, dirty: false, saved_dirty: false }
-    }
 }
 
 /// What a slot keeps while another slot is current (`use_slot`): the `GpuModel` fields of the same names.
 #[derive(Default)]
 struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, saved_ids: Vec<u32>, saved_owner: u64, saved_hits: u64, sys: Option<Stash>, sys_owner: u64,
              sys_mtp_dirty: bool, ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>),
-             mtp: SeqMtp, ngram: Option<crate::ngram::NgramDrafter> }
+             mtp: SeqMtp, draft_policy: DraftPolicy, ngram: Option<crate::ngram::NgramDrafter> }
 
 /// See `GpuModel::sys`.
 type Stash = (Vec<crate::memory::LockedBytes>, usize, [i64; 2], Vec<u32>);
@@ -788,6 +999,8 @@ pub struct GpuModel<'a> {
     graph_tag: u64,
     /// Speculative N-gram / lookup cache drafter (standalone or combined with `mtp`/`dflash` via `hybrid_spec_step`).
     pub ngram: Option<crate::ngram::NgramDrafter>,
+    /// Cost-aware depth policy shared by DFlash and standalone external draft models.
+    draft_policy: DraftPolicy,
     /// The layers of this part are `first..first + layers.len()`.
     first: usize,
     /// The part on the next device of a model split by layers (`load_split`): this part's hidden state goes to it
@@ -1289,8 +1502,7 @@ impl<'a> GpuModel<'a> {
                     eagle: Some(eg),
                     saved_x: gpu.zeros::<f32>(c.n_embd)?,
                     pend: vec![],
-                    adapt_window: 0x0FFF,
-                    adapt_skip: 0,
+                    policy: DraftPolicy::new(std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0")),
                     short: None,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(false),
@@ -1315,8 +1527,7 @@ impl<'a> GpuModel<'a> {
                     eagle: None,
                     saved_x: gpu.zeros::<f32>(hcn * c.n_embd)?,
                     pend: vec![],
-                    adapt_window: 0x0FFF,
-                    adapt_skip: 0,
+                    policy: DraftPolicy::new(std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0")),
                     short,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
@@ -1567,7 +1778,8 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, sys_mtp_dirty: false, mtp_dirty: false, saved_mtp_dirty: false, cache_ram: 0, cache_eviction_value: std::env::var("STRATA_CACHE_EVICTION").map_or(true, |v| !v.eq_ignore_ascii_case("lru")), park_tick: 0, saved_hits: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        let draft_policy = DraftPolicy::new(std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0"));
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, sys_mtp_dirty: false, mtp_dirty: false, saved_mtp_dirty: false, cache_ram: 0, cache_eviction_value: std::env::var("STRATA_CACHE_EVICTION").map_or(true, |v| !v.eq_ignore_ascii_case("lru")), park_tick: 0, saved_hits: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, draft_policy, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -1583,8 +1795,9 @@ impl<'a> GpuModel<'a> {
         self.mtp_dirty = false;
         self.saved_mtp_dirty = false;
         self.sys_mtp_dirty = false;
+        self.draft_policy.reset_acceptance();
         if let Some(h) = self.mtp.as_mut() {
-            h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
+            h.pos = 0; h.pend.clear(); h.policy.reset_acceptance();
             h.short_oob.set(0); h.use_short.set(h.short.is_some());
         }
         if let Some(df) = self.dflash.as_mut() {
@@ -1870,11 +2083,11 @@ impl<'a> GpuModel<'a> {
         std::mem::swap(&mut self.mtp_dirty, &mut q.mtp.dirty);
         std::mem::swap(&mut self.saved_mtp_dirty, &mut q.mtp.saved_dirty);
         std::mem::swap(&mut self.ngram, &mut q.ngram);
+        std::mem::swap(&mut self.draft_policy, &mut q.draft_policy);
         if let Some(h) = self.mtp.as_mut() {
             std::mem::swap(&mut h.pos, &mut q.mtp.pos);
             std::mem::swap(&mut h.pend, &mut q.mtp.pend);
-            std::mem::swap(&mut h.adapt_window, &mut q.mtp.adapt_window);
-            std::mem::swap(&mut h.adapt_skip, &mut q.mtp.adapt_skip);
+            std::mem::swap(&mut h.policy, &mut q.mtp.policy);
         }
         self.seqs[self.cur] = q;
         self.cur = s;
@@ -3113,8 +3326,7 @@ impl<'a> GpuModel<'a> {
             if !self.mtp_dirty {
                 h.pos = self.pos.saturating_sub(1);
                 h.pend.clear();
-                h.adapt_window = 0x0FFF;
-                h.adapt_skip = 0;
+                h.policy.reset_acceptance();
             }
         }
         if let Some(df) = self.dflash.as_mut() {
@@ -3586,6 +3798,7 @@ impl<'a> GpuModel<'a> {
         let greedy = smp.temp <= 0.0;
         let use_short = greedy && self.tail().dflash.as_ref().is_some_and(|df| df.use_short.get() && df.short.is_some());
 
+        let t_df_draft = std::time::Instant::now();
         {
             let tail = self.tail();
             let df = tail.dflash.as_ref().unwrap();
@@ -3672,11 +3885,26 @@ impl<'a> GpuModel<'a> {
             }
         }
 
-        let k_keep = smp.prune_drafts(&toks[1..]);
+        let df_draft_ms = t_df_draft.elapsed().as_secs_f64() * 1000.0;
+        self.draft_policy.observe_draft_ms(df_draft_ms);
+        let confs: Vec<Option<f32>> = if q_dists.is_empty() {
+            vec![None; k_eff]
+        } else {
+            (0..k_eff).map(|i| {
+                let d_id = toks[1 + i] as usize;
+                q_dists.get(i).and_then(|q| q.iter().find_map(|&(id, p)| (id == d_id).then_some(p)))
+            }).collect()
+        };
+        let mut k_keep = smp.prune_drafts(&toks[1..]);
+        if ov.is_none() && !q_dists.is_empty() && k_keep > 0 {
+            k_keep = k_keep.min(self.draft_policy.plan_parallel_keep(&confs[..k_keep]));
+        }
         let t_ver = std::time::Instant::now();
         let (n, next) = if k_keep == 0 {
             let nx = self.step_for_sampler(t, smp)?;
-            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, t_ver.elapsed().as_secs_f64() * 1000.0); }
+            let step_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+            self.draft_policy.observe_round(1, step_ms, 0, 0, &[]);
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
             return Ok((vec![t], nx, 0));
         } else {
             toks.truncate(1 + k_keep);
@@ -3684,6 +3912,7 @@ impl<'a> GpuModel<'a> {
             self.verify_for_sampler(&toks, Some(&q_dists), smp)?
         };
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+        self.draft_policy.observe_round(toks.len(), ver_ms, n, k_keep, &confs[..k_keep]);
         if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
 
         self.drafts.0 += k_keep;
@@ -3772,10 +4001,24 @@ impl<'a> GpuModel<'a> {
             return Ok((vec![t], next, 0));
         }
         let greedy = smp.temp <= 0.0;
-        let mut toks = Vec::with_capacity(k_eff + 1);
+        let k_plan = self.draft_policy.plan_depth(k_eff);
+        if k_plan == 0 {
+            let t_step = std::time::Instant::now();
+            let next = self.step_for_sampler(t, smp)?;
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            self.draft_policy.observe_round(1, step_ms, 0, 0, &[]);
+            self.tail_mut().ext_draft_pend.push(t);
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
+            return Ok((vec![t], next, 0));
+        }
+        let mut toks = Vec::with_capacity(k_plan + 1);
         toks.push(t);
         let mut q_dists = Vec::new();
+        let mut confs: Vec<Option<f32>> = Vec::with_capacity(k_plan);
+        let t_draft_start = std::time::Instant::now();
+        let (mut p_exp, mut p_surv) = (1.0f64, 1.0f64);
         {
+            let policy = self.draft_policy.clone();
             let tail = self.tail_mut();
             let mut pend = std::mem::take(&mut tail.ext_draft_pend);
             pend.push(t);
@@ -3792,6 +4035,7 @@ impl<'a> GpuModel<'a> {
                     ed.step_greedy(*pend.last().unwrap())?
                 };
                 toks.push(first_d);
+                confs.push(None);
             } else {
                 let logits = if pend.len() == 1 {
                     ed.step(pend[0])?
@@ -3805,22 +4049,40 @@ impl<'a> GpuModel<'a> {
                     last_l
                 };
                 let (d0, q0) = smp.draft_dist(&logits)?;
+                let p0 = q0.iter().find_map(|&(id, p)| (id == d0 as usize).then_some(p));
                 toks.push(d0);
                 q_dists.push(q0);
+                confs.push(p0);
+            }
+            if let Some((ne, ns)) = policy.should_continue(0, confs[0], p_exp, p_surv, true) {
+                (p_exp, p_surv) = (ne, ns);
             }
             ed.saved_ids.extend_from_slice(&pend);
             ed.save_state()?;
-            for i in 1..k_eff {
+            for i in 1..k_plan {
+                if policy.should_continue(i, None, p_exp, p_surv, true).is_none() { break; }
                 let prev_d = toks[i];
                 if greedy {
-                    toks.push(ed.step_greedy(prev_d)?);
+                    let di = ed.step_greedy(prev_d)?;
+                    let Some((ne, ns)) = policy.should_continue(i, None, p_exp, p_surv, true) else { break; };
+                    (p_exp, p_surv) = (ne, ns);
+                    toks.push(di);
+                    confs.push(None);
                 } else {
                     let l = ed.step(prev_d)?;
                     let (di, qi) = smp.draft_dist(&l)?;
+                    let pi = qi.iter().find_map(|&(id, p)| (id == di as usize).then_some(p));
+                    let Some((ne, ns)) = policy.should_continue(i, pi, p_exp, p_surv, true) else { break; };
+                    (p_exp, p_surv) = (ne, ns);
                     toks.push(di);
                     q_dists.push(qi);
+                    confs.push(pi);
                 }
             }
+        }
+        let k_drafted = toks.len() - 1;
+        if k_drafted > 0 {
+            self.draft_policy.observe_draft_ms(t_draft_start.elapsed().as_secs_f64() * 1000.0 / k_drafted as f64);
         }
         let k_verify = smp.prune_drafts(&toks[1..]);
         if k_verify == 0 {
@@ -3828,7 +4090,9 @@ impl<'a> GpuModel<'a> {
             self.tail_mut().ext_draft_pend.clear();
             let t_step = std::time::Instant::now();
             let next = self.step_for_sampler(t, smp)?;
-            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, t_step.elapsed().as_secs_f64() * 1000.0); }
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            self.draft_policy.observe_round(1, step_ms, 0, 0, &[]);
+            if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(1, step_ms); }
             return Ok((vec![t], next, 0));
         }
         toks.truncate(1 + k_verify);
@@ -3837,6 +4101,7 @@ impl<'a> GpuModel<'a> {
         let t_ver = std::time::Instant::now();
         let (n, next) = self.verify_for_sampler(&toks, Some(&q_dists), smp)?;
         let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
+        self.draft_policy.observe_round(toks.len(), ver_ms, n, k_verify, &confs[..k_verify]);
         if let Some(ng) = self.ngram.as_mut() { ng.observe_verify_cost(toks.len(), ver_ms); }
         self.drafts.0 += k_verify;
         self.drafts.1 += n;
@@ -3846,11 +4111,11 @@ impl<'a> GpuModel<'a> {
         {
             let tail = self.tail_mut();
             let ed = tail.ext_draft.as_mut().unwrap();
-            if k_eff > 1 {
-                if n == k_eff {
-                    ed.saved_ids.extend_from_slice(&toks[1..k_eff]);
+            if k_drafted > 1 {
+                if n == k_drafted {
+                    ed.saved_ids.extend_from_slice(&toks[1..k_drafted]);
                     ed.save_state()?;
-                    tail.ext_draft_pend = vec![toks[k_eff]];
+                    tail.ext_draft_pend = vec![toks[k_drafted]];
                 } else {
                     ed.restore_state()?;
                     tail.ext_draft_pend = toks[1..=n].to_vec();
@@ -3879,35 +4144,46 @@ impl<'a> GpuModel<'a> {
             let next = self.step_for_sampler(t, smp)?;
             return Ok((vec![t], next, 0));
         }
-        let partial_moe = self.parts().any(|p| p.cache.as_ref().is_some_and(|c| !c.fully_resident()))
-            && std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
-        let h = self.tail_mut().mtp.as_mut().unwrap();
-        let mut first = std::mem::take(&mut h.pend);
-        if first.len() != row { first.clear(); }
-        first.push(t);
-        let nf = first.len();
-        let hp = h.pos + nf - 1;
-        let hits12 = (h.adapt_window & 0x0FFF).count_ones();
-        let hits6 = (h.adapt_window & 0x3F).count_ones();
-        // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || partial_moe && h.adapt_skip > 0 {
-            if k > 0 { h.adapt_skip -= 1; }
+        let k_eff = {
+            let h = self.tail_mut().mtp.as_mut().unwrap();
+            if k == 0 { 0 } else { h.policy.plan_depth(k) }
+        };
+        let (first, hp, nf, policy_snap) = {
+            let h = self.tail_mut().mtp.as_mut().unwrap();
+            let mut first = std::mem::take(&mut h.pend);
+            if first.len() != row { first.clear(); }
+            first.push(t);
+            let nf = first.len();
+            let hp = h.pos + nf - 1;
+            (first, hp, nf, h.policy.clone())
+        };
+        // `k` 0 or policy skip (`decode` near limit or verify slope > acceptance benefit): flush head, run 1-token step.
+        if k_eff == 0 {
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
+            let t_step = std::time::Instant::now();
             let next = if smp.temp <= 0.0 {
                 self.step_greedy_guarded(t, smp)?
             } else {
                 smp.pick(&self.step(t)?)? as u32
             };
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            self.tail_mut().mtp.as_mut().unwrap().policy.observe_round(1, step_ms, 0, 0, &[]);
             return Ok((vec![t], next, 0));
         }
-        let is_eagle = h.eagle.is_some();
-        let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         let mut gram_guard = smp.limit.as_ref().filter(|l| l.has_grammar() && !l.waiting()).cloned();
+        let t_draft = std::time::Instant::now();
+        let (mut p_exp, mut p_surv) = (1.0f64, 1.0f64);
         for i in 0..k_eff {
+            if i > 0 {
+                let Some((ne, ns)) = policy_snap.should_continue(i, None, p_exp, p_surv, true) else { break; };
+                (p_exp, p_surv) = (ne, ns);
+            } else if let Some((ne, ns)) = policy_snap.should_continue(0, None, p_exp, p_surv, true) {
+                (p_exp, p_surv) = (ne, ns);
+            }
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             if let Some(g) = gram_guard.as_mut() {
                 if !g.allows(d) { break; }
@@ -3917,15 +4193,24 @@ impl<'a> GpuModel<'a> {
             toks.push(d);
         }
         let k_verify = toks.len() - 1;
+        if k_verify > 0 {
+            let avg_draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0 / k_verify as f64;
+            self.tail_mut().mtp.as_mut().unwrap().policy.observe_draft_ms(avg_draft_ms);
+        }
         if k_verify == 0 {
             let h = self.tail_mut().mtp.as_mut().unwrap();
             h.pos = hp + 1;
             h.pend.clear();
+            let t_step = std::time::Instant::now();
             let next = self.step_for_sampler(t, smp)?;
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            self.tail_mut().mtp.as_mut().unwrap().policy.observe_round(1, step_ms, 0, 0, &[]);
             return Ok((vec![t], next, 0));
         }
         let start = self.pos;
+        let t_ver = std::time::Instant::now();
         let (n, next) = self.verify_for_sampler(&toks, None, smp)?;
+        let ver_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
         self.drafts.0 += k_verify;
         self.drafts.1 += n;
         if n < k_verify { self.rollback(start, n + 1)?; }
@@ -3933,10 +4218,7 @@ impl<'a> GpuModel<'a> {
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
-        h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
-        if partial_moe && n == 0 && (if is_eagle { hits12 <= 3 && hits6 <= 1 } else { hits12 <= 8 || hits6 <= 3 }) {
-            h.adapt_skip = if is_eagle { 2 } else { 3 };
-        }
+        h.policy.observe_round(toks.len(), ver_ms, n, k_verify, &[]);
         toks.truncate(n + 1);
         Ok((toks, next, n))
     }
@@ -4037,14 +4319,11 @@ impl<'a> GpuModel<'a> {
         self.drafts.0 += m;
         self.drafts.1 += n;
         if n < m { self.rollback(start, n + 1)?; }
+        let nt_ver = toks.len();
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
-        if n > 0 {
-            h.adapt_window = ((h.adapt_window << 1) | 1) & 0x0FFF;
-            h.adapt_skip = 0;
-        }
-        let nt_ver = toks.len();
+        h.policy.observe_round(nt_ver, ver_ms, n, m, &[]);
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() {
             ng.observe_verify_cost(nt_ver, ver_ms);
@@ -5406,6 +5685,44 @@ mod tests {
         assert_eq!(super::select_parked_victim(&entries, true), Some(2));
         // LRU drops oldest non-sys (index 1) while preserving pinned sys (index 0).
         assert_eq!(super::select_parked_victim(&entries, false), Some(1));
+    }
+
+    #[test]
+    fn draft_policy_adapts_depth_to_verify_slope_and_recovers() {
+        let mut p = super::DraftPolicy::new(true);
+        // High verify slope (e.g., CMP 50HX + Xeon DDR3 CPU-expert misses): step=20ms, verify(2)=38ms, verify(3)=56ms.
+        p.observe_draft_ms(2.0);
+        for _ in 0..8 {
+            p.observe_round(1, 20.0, 0, 0, &[]);
+            p.observe_round(3, 56.0, 0, 2, &[]);
+        }
+        // After sustained rejections with high verify slope, plan_depth cuts to 0 + sets skip_probe cooldown.
+        assert_eq!(p.plan_depth(4), 0);
+        // Probe opens automatically once skip_probe drains (`skip_probe == 3`).
+        for _ in 0..3 { assert_eq!(p.plan_depth(4), 0); }
+        // Feed easy accepted tokens on fast GPU verify -> recovers full depth cleanly.
+        p.observe_draft_ms(0.5);
+        for _ in 0..12 {
+            p.observe_round(4, 24.0, 3, 3, &[]);
+        }
+        let recovered = p.plan_depth(4);
+        assert!(recovered >= 2, "expected DraftPolicy to recover multi-token depth, got {recovered}");
+    }
+
+    #[test]
+    fn draft_policy_confidence_bins_gate_speculation() {
+        let mut p = super::DraftPolicy::new(true);
+        p.observe_draft_ms(1.0);
+        for _ in 0..10 {
+            p.observe_round(1, 12.0, 0, 0, &[]);
+            p.observe_round(3, 22.0, 2, 2, &[Some(0.95), Some(0.92)]);
+            p.observe_round(3, 22.0, 0, 2, &[Some(0.15), Some(0.15)]);
+        }
+        // High-confidence bin clears throughput gate; low-confidence bin triggers immediate cutoff.
+        assert!(p.should_continue(0, Some(0.95), 1.0, 1.0, true).is_some());
+        assert!(p.should_continue(0, Some(0.15), 1.0, 1.0, true).is_none());
+        // Parallel keep trims trailing low-confidence tokens cleanly.
+        assert_eq!(p.plan_parallel_keep(&[Some(0.95), Some(0.92), Some(0.15)]), 2);
     }
 }
 

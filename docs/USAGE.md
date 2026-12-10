@@ -606,6 +606,7 @@ rustingstrata serve --model model.gguf --gpu --device 0,1 --split 30,70
 | `STRATA_CPU_SHARED_INT=1` | `--fast-cpu`: общий целочисленный путь также для типов Q и IQ, имеющих собственные кернелы. |
 | `STRATA_Q4K_X8=0` | Отключает 8-строчные AVX2-тайлы `rows_x8` в `matmul_q8k` / prefill (используется `dot4`/`dot`). |
 | `STRATA_LOCK_PARKED=0` | Не фиксирует (`mlock`/`VirtualLock`) буферы отложенных в `--cache-ram` диалогов в физической RAM. |
+| `STRATA_MTP_ADAPT=0` | Отключает онлайн-подстройку глубины черновиков `DraftPolicy` для `--mtp` и `--draft-model` (держит фиксированную глубину). |
 | `STRATA_CACHE_EVICTION` | `value` или `lru` — переопределяет политику вытеснения `--cache-ram-eviction`. |
 | `STRATA_PTQ1_REPACK=0` | Сохраняет раскладку PTQ1_0 из файла: без копии в RAM, медленнее. |
 | `STRATA_AVX512=1` | Кернелы AVX-512 для CPU-экспертов в сборке под CPU с AVX-512 VNNI и VBMI. Отсутствуют в релизных бинарниках. Жадная генерация может меняться в спорных точках. |
