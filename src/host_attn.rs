@@ -69,13 +69,28 @@ fn fexp(x: f32) -> f32 {
 /// positions up to `lim[t]`; results are [token][head].
 fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     #[cfg(target_arch = "x86_64")]
-    if a.mode == 2 && a.hd % 32 == 0 && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
-        let grp = a.nh / a.nkv;
-        macro_rules! go { ($($g:literal),*; $($t:literal),*) => { go!(@g [$($g),*] [$($t),*]) };
-            (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go!(@t $g $ts), )* _ => None } };
-            (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => Some(unsafe { avx512::chunk_q4::<$g, $t>(a, q, lim, p0, p1) }), )* _ => None } };
+    {
+        if a.mode == 2 && a.hd % 32 == 0 && std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+            let grp = a.nh / a.nkv;
+            macro_rules! go { ($($g:literal),*; $($t:literal),*) => { go!(@g [$($g),*] [$($t),*]) };
+                (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go!(@t $g $ts), )* _ => None } };
+                (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => Some(unsafe { avx512::chunk_q4::<$g, $t>(a, q, lim, p0, p1) }), )* _ => None } };
+            }
+            if let Some(r) = go!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
         }
-        if let Some(r) = go!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
+        if a.hd % 32 == 0 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
+            let grp = a.nh / a.nkv;
+            macro_rules! go2 { ($($g:literal),*; $($t:literal),*) => { go2!(@g [$($g),*] [$($t),*]) };
+                (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go2!(@t $g $ts), )* _ => None } };
+                (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => go2!(@m $g $t), )* _ => None } };
+                (@m $g:literal $t:literal) => { match a.mode {
+                    0 => Some(unsafe { avx2::chunk::<0, $g, $t>(a, q, lim, p0, p1) }),
+                    1 => Some(unsafe { avx2::chunk::<1, $g, $t>(a, q, lim, p0, p1) }),
+                    _ => Some(unsafe { avx2::chunk::<2, $g, $t>(a, q, lim, p0, p1) }),
+                } };
+            }
+            if let Some(r) = go2!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
+        }
     }
     chunk_generic(a, q, lim, p0, p1)
 }
@@ -235,6 +250,129 @@ mod avx512 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// Dequantize a 32-element block `b` of cache row `r` (in `perm(MODE, _)` order) into four `__m256` vectors.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    unsafe fn deq_blk<const MODE: u32>(r: *const u8, hd: usize, b: usize) -> [__m256; 4] {
+        unsafe {
+            match MODE {
+                0 => {
+                    let p = r.add(64 * b);
+                    [
+                        _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i)),
+                        _mm256_cvtph_ps(_mm_loadu_si128(p.add(16) as *const __m128i)),
+                        _mm256_cvtph_ps(_mm_loadu_si128(p.add(32) as *const __m128i)),
+                        _mm256_cvtph_ps(_mm_loadu_si128(p.add(48) as *const __m128i)),
+                    ]
+                }
+                1 => {
+                    let d = _mm256_set1_ps(half::f16::from_bits((r.add(hd + 2 * b) as *const u16).read_unaligned()).to_f32());
+                    let p = r.add(32 * b);
+                    [
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p as *const __m128i))), d),
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.add(8) as *const __m128i))), d),
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.add(16) as *const __m128i))), d),
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.add(24) as *const __m128i))), d),
+                    ]
+                }
+                _ => {
+                    let d = _mm256_set1_ps(half::f16::from_bits((r.add(hd / 2 + 2 * b) as *const u16).read_unaligned()).to_f32());
+                    let p = r.add(16 * b);
+                    let x0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p as *const __m128i));
+                    let x1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.add(8) as *const __m128i));
+                    let mask = _mm256_set1_epi32(15);
+                    let eight = _mm256_set1_ps(8.0);
+                    let lo0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(x0, mask)), eight), d);
+                    let lo1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_and_si256(x1, mask)), eight), d);
+                    let hi0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<4>(x0)), eight), d);
+                    let hi1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<4>(x1)), eight), d);
+                    [lo0, lo1, hi0, hi1]
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[inline]
+    unsafe fn hsum256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_hadd_ps(s, s);
+        let s = _mm_hadd_ps(s, s);
+        _mm_cvtss_f32(s)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn chunk<const MODE: u32, const G: usize, const T: usize>(
+        a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let (nh, nkv, hd) = (a.nh, a.nkv, a.hd);
+        let (rb, nb, n) = (row_bytes(MODE, hd), hd / 32, p1 - p0);
+        let (kc, vc) = (a.kc as *const u8, a.vc as *const u8);
+        let rows = T * nh;
+        let mut sc = vec![f32::NEG_INFINITY; rows * n];
+        let qp = q.as_ptr();
+        unsafe {
+            // Single pass over kc for all T tokens and G heads per KV group.
+            for p in p0..p1 {
+                for g in 0..nkv {
+                    let r = kc.add((p * nkv + g) * rb);
+                    let mut acc = [[_mm256_setzero_ps(); G]; T];
+                    for b in 0..nb {
+                        let [v0, v1, v2, v3] = deq_blk::<MODE>(r, hd, b);
+                        for t in 0..T {
+                            if p > lim[t] { continue; }
+                            for h in 0..G {
+                                let qh = qp.add((t * nh + g * G + h) * hd + 32 * b);
+                                acc[t][h] = _mm256_fmadd_ps(v0, _mm256_loadu_ps(qh), acc[t][h]);
+                                acc[t][h] = _mm256_fmadd_ps(v1, _mm256_loadu_ps(qh.add(8)), acc[t][h]);
+                                acc[t][h] = _mm256_fmadd_ps(v2, _mm256_loadu_ps(qh.add(16)), acc[t][h]);
+                                acc[t][h] = _mm256_fmadd_ps(v3, _mm256_loadu_ps(qh.add(24)), acc[t][h]);
+                            }
+                        }
+                    }
+                    for t in 0..T {
+                        if p > lim[t] { continue; }
+                        for h in 0..G {
+                            sc[(t * nh + g * G + h) * n + p - p0] = hsum256(acc[t][h]) * a.scale;
+                        }
+                    }
+                }
+            }
+            let (m, l) = softmax_rows(&mut sc, rows, n);
+            let mut out = vec![0f32; rows * hd];
+            let op = out.as_mut_ptr();
+            // Single pass over vc: read each row once for all T tokens and G heads into the L1-resident output slice.
+            for p in p0..p1 {
+                for g in 0..nkv {
+                    let r = vc.add((p * nkv + g) * rb);
+                    for b in 0..nb {
+                        let [v0, v1, v2, v3] = deq_blk::<MODE>(r, hd, b);
+                        for t in 0..T {
+                            if p > lim[t] { continue; }
+                            for h in 0..G {
+                                let w = _mm256_set1_ps(*sc.get_unchecked((t * nh + g * G + h) * n + p - p0));
+                                let dst = op.add((t * nh + g * G + h) * hd + 32 * b);
+                                _mm256_storeu_ps(dst, _mm256_fmadd_ps(w, v0, _mm256_loadu_ps(dst)));
+                                _mm256_storeu_ps(dst.add(8), _mm256_fmadd_ps(w, v1, _mm256_loadu_ps(dst.add(8))));
+                                _mm256_storeu_ps(dst.add(16), _mm256_fmadd_ps(w, v2, _mm256_loadu_ps(dst.add(16))));
+                                _mm256_storeu_ps(dst.add(24), _mm256_fmadd_ps(w, v3, _mm256_loadu_ps(dst.add(24))));
+                            }
+                        }
+                    }
+                }
+            }
+            (m, l, out)
+        }
+    }
+}
+
 fn chunk_generic(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let w = a.nh * a.hd;
     let (mut m, mut l, mut acc) = (vec![], vec![], vec![]);
@@ -381,4 +519,92 @@ pub fn start_worker(mb: usize) {
             }
         }
     }).expect("host-attn thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_chunk_matches_scalar_generic_across_modes() {
+        if !(std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c"))
+        {
+            return;
+        }
+        for &(mode, hd, nkv, grp, nt) in &[
+            (0u32, 128usize, 4usize, 4usize, 1usize),
+            (1u32, 128usize, 2usize, 8usize, 3usize),
+            (2u32, 256usize, 2usize, 4usize, 4usize),
+            (2u32, 128usize, 8usize, 1usize, 2usize),
+        ] {
+            let nh = nkv * grp;
+            let n_pos = 37usize;
+            let rb = row_bytes(mode, hd);
+            let mut kc = vec![0u8; n_pos * nkv * rb];
+            let mut vc = vec![0u8; n_pos * nkv * rb];
+            for p in 0..n_pos {
+                for g in 0..nkv {
+                    let off = (p * nkv + g) * rb;
+                    match mode {
+                        0 => {
+                            for i in 0..hd {
+                                let kbits = half::f16::from_f32((((p * 13 + g * 7 + i * 5) % 41) as f32 - 20.0) * 0.05).to_le_bytes();
+                                let vbits = half::f16::from_f32((((p * 11 + g * 3 + i * 7) % 37) as f32 - 18.0) * 0.06).to_le_bytes();
+                                kc[off + 2 * i..off + 2 * i + 2].copy_from_slice(&kbits);
+                                vc[off + 2 * i..off + 2 * i + 2].copy_from_slice(&vbits);
+                            }
+                        }
+                        1 => {
+                            for b in 0..hd / 32 {
+                                let dk = half::f16::from_f32(0.02 + ((p + g + b) % 5) as f32 * 0.01).to_le_bytes();
+                                let dv = half::f16::from_f32(0.03 + ((p + g + b) % 4) as f32 * 0.01).to_le_bytes();
+                                kc[off + hd + 2 * b..off + hd + 2 * b + 2].copy_from_slice(&dk);
+                                vc[off + hd + 2 * b..off + hd + 2 * b + 2].copy_from_slice(&dv);
+                                for i in 0..32 {
+                                    kc[off + 32 * b + i] = (((p * 17 + i * 9 + g) % 200) as i32 - 100) as i8 as u8;
+                                    vc[off + 32 * b + i] = (((p * 19 + i * 7 + g) % 200) as i32 - 100) as i8 as u8;
+                                }
+                            }
+                        }
+                        _ => {
+                            for b in 0..hd / 32 {
+                                let dk = half::f16::from_f32(0.04 + ((p + g + b) % 6) as f32 * 0.01).to_le_bytes();
+                                let dv = half::f16::from_f32(0.05 + ((p + g + b) % 5) as f32 * 0.01).to_le_bytes();
+                                kc[off + hd / 2 + 2 * b..off + hd / 2 + 2 * b + 2].copy_from_slice(&dk);
+                                vc[off + hd / 2 + 2 * b..off + hd / 2 + 2 * b + 2].copy_from_slice(&dv);
+                                for i in 0..16 {
+                                    kc[off + 16 * b + i] = ((p * 7 + i + g) % 256) as u8;
+                                    vc[off + 16 * b + i] = ((p * 11 + i * 3 + g) % 256) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let q: Vec<f32> = (0..nt * nh * hd).map(|i| ((i * 23 + 7) % 89) as f32 * 0.02 - 0.8).collect();
+            let lim: Vec<usize> = (0..nt).map(|t| 10 + t * 8).collect();
+            let ha = HostAttn {
+                q: q.as_ptr() as usize, step: 0, part: 0,
+                kc: kc.as_ptr() as usize, vc: vc.as_ptr() as usize,
+                nh, nkv, hd, nt, scale: 1.0 / (hd as f32).sqrt(), mode,
+            };
+            let (m_ref, l_ref, a_ref) = chunk_generic(&ha, &q, &lim, 0, n_pos);
+            let (m_got, l_got, a_got) = unsafe {
+                match (mode, grp, nt) {
+                    (0, 4, 1) => avx2::chunk::<0, 4, 1>(&ha, &q, &lim, 0, n_pos),
+                    (1, 8, 3) => avx2::chunk::<1, 8, 3>(&ha, &q, &lim, 0, n_pos),
+                    (2, 4, 4) => avx2::chunk::<2, 4, 4>(&ha, &q, &lim, 0, n_pos),
+                    (2, 1, 2) => avx2::chunk::<2, 1, 2>(&ha, &q, &lim, 0, n_pos),
+                    _ => unreachable!(),
+                }
+            };
+            for (a, b) in m_ref.iter().zip(&m_got) { assert!((a - b).abs() < 1e-5, "mode {mode} max: {a} vs {b}"); }
+            for (a, b) in l_ref.iter().zip(&l_got) { assert!((a - b).abs() < 1e-4, "mode {mode} sum: {a} vs {b}"); }
+            let max_err = a_ref.iter().zip(&a_got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(max_err < 1e-4, "mode {mode} hd {hd} grp {grp} nt {nt}: max_err = {max_err}");
+        }
+    }
 }

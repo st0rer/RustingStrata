@@ -29,6 +29,9 @@ pub const TMAX: usize = 17;
 /// computed, and its weight is dropped (the other weights are not rescaled), as PolyStrata's route tail skip. Experts
 /// in VRAM always run. Process-wide, like `crate::ctx_limit`: set before the model loads.
 static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
+/// `--tail-renorm` (`STRATA_TAIL_RENORM=1`): rescale surviving experts' weights per token when `--tail-skip`
+/// or `BMASS` drops CPU picks so pre-scale routing weight mass stays constant.
+static TAIL_RENORM: AtomicBool = AtomicBool::new(false);
 /// CPU expert picks the workers saw while `--tail-skip` was on, and how many of them they dropped.
 static TAIL_PICKS: AtomicU64 = AtomicU64::new(0);
 static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +39,27 @@ static TAIL_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
 
 pub fn tail_skip_rank() -> usize { TAIL_SKIP.load(Ordering::Relaxed) }
+
+pub fn set_tail_renorm(on: bool) { TAIL_RENORM.store(on, Ordering::Relaxed); }
+
+pub fn tail_renorm_enabled() -> bool { TAIL_RENORM.load(Ordering::Relaxed) }
+
+/// Per-token weight multipliers when `--tail-renorm` is active (`1.0` when nothing was dropped or nothing kept).
+pub fn tail_renorm_scales(v: &[u32], kt: usize, k: usize, keep: &[bool]) -> Vec<f32> {
+    if k == 0 { return vec![]; }
+    let nt = kt / k;
+    let w = |j: usize| f32::from_bits(v[kt + j]);
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    (0..nt).map(|t| {
+        let (mut total, mut kept, mut dropped) = (0.0f32, 0.0f32, false);
+        for j in t * k..(t + 1) * k {
+            let wj = w(j);
+            total += wj;
+            if !cpu(j) || keep[j] { kept += wj; } else { dropped = true; }
+        }
+        if dropped && kept > 0.0 && total > 0.0 { total / kept } else { 1.0 }
+    }).collect()
+}
 
 /// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
 /// picks (token t at t * k); slot -1 is an expert on the CPU (-2: the GPU reads it from host memory). A CPU pick is
@@ -143,13 +167,15 @@ pub fn tail_skip_report() -> Option<String> {
 }
 
 /// Per layer: ids, weights and slots for up to TMAX tokens of `k` entries (token t at t * k; the three arrays are
-/// each NTOK * k long), then TMAX activations of `n` floats at `h` and TMAX results at `y`.
-pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub stride: usize }
+/// each NTOK * k long), then TMAX activations of `n` floats at `h`, TMAX results at `y`, and TMAX renorm scales at `renorm`.
+pub struct Mailbox { pub k: usize, pub n: usize, pub h: usize, pub y: usize, pub renorm: usize, pub stride: usize }
 
 impl Mailbox {
     pub fn new(k: usize, n: usize) -> Mailbox {
         let h = (IDS + 3 * TMAX * k).next_multiple_of(16);
-        Mailbox { k, n, h, y: h + TMAX * n, stride: (h + 2 * TMAX * n).next_multiple_of(16) }
+        let y = h + TMAX * n;
+        let renorm = y + TMAX * n;
+        Mailbox { k, n, h, y, renorm, stride: (renorm + TMAX).next_multiple_of(16) }
     }
 }
 
@@ -223,14 +249,20 @@ impl CpuWorker {
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
+            // Every forward raises the first MoE layer first: a newer seq there means the GPU started the next token.
+            let first = moe_layers.first().map_or(0, |&il| il * lay.stride);
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
                     let b = il * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
-                    // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
-                    // next token, so it did not wait for this one). Waiting for the old seq would hang.
+                    // Skip the layer on its skip flag, or on a newer seq on it or on the first MoE layer (the GPU
+                    // already moved on to the next token, so it did not wait for this one). Waiting for the old seq
+                    // would hang: a forward that failed after `begin` raised none of its layers.
                     let req = || unsafe { at(REQ).read_volatile() };
-                    let skip = || unsafe { at(SKIP).read_volatile() };
+                    let skip = || unsafe {
+                        let f = |o: usize| (w(first + o) as *mut u32).read_volatile();
+                        skip_word(seq, at(SKIP).read_volatile(), f(REQ), f(SKIP))
+                    };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
                     if r != seq { continue; }
                     // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
@@ -247,6 +279,10 @@ impl CpuWorker {
                     let v = &route_words;
                     let inner = moe_layers.len() > 4 && moe_layers[2..moe_layers.len() - 2].contains(&il);
                     let keep = tail_select_layer(v, kt, k, inner);
+                    let scales = if tail_renorm_enabled() { tail_renorm_scales(v, kt, k, &keep) } else { vec![1.0; nt] };
+                    for (t, &sc) in scales.iter().enumerate() {
+                        unsafe { at(lay.renorm + t).write_volatile(sc.to_bits()) };
+                    }
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
                     if let Some(pre) = &pre {
                         let mut missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
@@ -580,6 +616,13 @@ fn pin_host() {
     }
 }
 
+/// The skip word a layer's wait reads for `seq`: a newer seq the GPU raised on the first MoE layer (`first_req`,
+/// `first_skip`), else the layer's own (`own`).
+fn skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
+    let newer = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) > 0;
+    if newer(first_req) { first_req } else if newer(first_skip) { first_skip } else { own }
+}
+
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
@@ -684,6 +727,19 @@ mod tests {
         });
     }
 
+    /// A forward that failed after `begin` raised none of its layers: the next token's seq on the first MoE layer
+    /// ends the wait for the old one, so the worker gets to the layer the GPU waits on.
+    #[test]
+    fn a_newer_seq_on_the_first_layer_ends_the_old_token() {
+        let stop = AtomicBool::new(false);
+        assert_eq!(skip_word(7, 3, 8, 0), 8);
+        assert_eq!(skip_word(7, 3, 0, 8), 8);
+        assert_eq!(skip_word(7, 3, 7, 0), 3, "seq 7 on the first layer is this token's own");
+        assert_eq!(skip_word(7, 3, 0, 7), 3);
+        assert_eq!(skip_word(u32::MAX, 0, 1, 0), 1, "seq 1 follows u32::MAX");
+        assert_eq!(wait_req(7, || 6, || skip_word(7, 0, 8, 0), &stop), Some(6), "the layer is left");
+    }
+
     /// Mailbox words for a request's (expert, weight, slot) picks.
     fn words(picks: &[(u32, f32, i32)]) -> Vec<u32> {
         let kt = picks.len();
@@ -757,5 +813,21 @@ mod tests {
         assert_eq!(cores[0].mask, 0b0011);
         assert_eq!(cores[1].mask, 0b1100);
         assert_eq!(1usize << cores[1].mask.trailing_zeros(), 0b0100);
+    }
+
+    #[test]
+    fn tail_renorm_scales_rescales_kept_experts_only_when_dropped() {
+        // Token 0 keeps all picks -> scale 1.0; Token 1 drops expert 3 (weight 0.25 of 1.0) -> scale 1.0 / 0.75.
+        let v = words(&[
+            (0, 0.6, 0), (1, 0.4, -1),
+            (2, 0.75, 1), (3, 0.25, -1),
+        ]);
+        let keep = vec![true, true, true, false];
+        let scales = tail_renorm_scales(&v, 4, 2, &keep);
+        assert_eq!(scales[0], 1.0);
+        assert!((scales[1] - 1.0 / 0.75).abs() < 1e-6);
+        // All CPU picks dropped -> safe fallback 1.0 (zero result, no division by zero).
+        let v_all = words(&[(0, 0.5, -1), (1, 0.5, -1)]);
+        assert_eq!(tail_renorm_scales(&v_all, 2, 2, &[false, false]), vec![1.0]);
     }
 }

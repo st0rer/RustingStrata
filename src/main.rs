@@ -173,6 +173,10 @@ struct Engine {
     /// with `--fixed-experts`), not with `--parallel`.
     #[arg(long, default_value_t = 0, value_name = "R")]
     tail_skip: usize,
+    /// Rescale the surviving experts' weights per token when `--tail-skip` or `BMASS` drops CPU experts, preserving
+    /// total pre-scale routing weight mass (`STRATA_TAIL_RENORM=1`). Reduces tool-call / quality drift under tail-skip.
+    #[arg(long)]
+    tail_renorm: bool,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
     /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
@@ -644,9 +648,14 @@ impl Engine {
         }
     }
 
+    /// Update the vision encoder's GPU target (`device` and `backend`). Called at startup (`ds_env`) and in `serve`.
+    fn vision_gpu(&self) {
+        if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
+    }
+
     /// Hand `--backend`, `--device`, and `--kv` to the DeepSeek, GLM, Gemma 4 and Inkling 2 paths.
     fn ds_env(&self) -> anyhow::Result<()> {
-        if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
+        self.vision_gpu();
         // SAFETY: called at the start of a command, before any thread reads these variables.
         if self.gpu && std::env::var_os("STRATA_DS_GPU").is_none() {
             unsafe { std::env::set_var("STRATA_DS_GPU", "1"); }
@@ -657,8 +666,9 @@ impl Engine {
         if self.device != [0] || given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
-        // mixed layout silently degrades to plain f16.
-        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
+        // mixed layout silently degrades to plain f16. Always write when explicit flags were given so no prior
+        // `STRATA_KV_*` leaks across in-process loads, while still respecting user env vars when `--kv` is default.
+        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) || std::env::var_os("STRATA_KV_K").is_none() {
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         }
         Ok(())
@@ -672,6 +682,11 @@ impl Engine {
 
     /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
     /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
+    /// Effective `--tail-renorm` (CLI flag or `STRATA_TAIL_RENORM` != 0).
+    fn eff_tail_renorm(&self) -> bool {
+        self.tail_renorm || std::env::var("STRATA_TAIL_RENORM").is_ok_and(|v| v != "0")
+    }
+
     /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
     /// this and keep the budget their fraction of free VRAM gives. Also sets `--tail-skip`, which Inkling 2's CPU
     /// worker reads (it answers one request at a time).
@@ -679,6 +694,7 @@ impl Engine {
         let mb = vram_margins(&self.vram_margin, &self.device)?;
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
+        rusting_strata::cpu_worker::set_tail_renorm(self.eff_tail_renorm());
         Ok(())
     }
 
@@ -731,7 +747,14 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        if let Some(n) = num("vram_margin", 0, 1 << 20)? { e.vram_margin = vec![n.to_string()]; }
+        let margin_given = !v["vram_margin"].is_null();
+        if let Some(s) = v["vram_margin"].as_str() {
+            let spec: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+            anyhow::ensure!(!spec.is_empty(), "vram_margin must not be empty");
+            e.vram_margin = spec;
+        } else if let Some(n) = num("vram_margin", 0, 1 << 20)? {
+            e.vram_margin = vec![n.to_string()];
+        }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
         if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
@@ -744,6 +767,15 @@ impl Engine {
             // As `--device` takes it: `0` or `0,1`.
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
                 .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
+            anyhow::ensure!(!e.device.is_empty(), "device must not be empty");
+        }
+        // Validate carried or updated per-device `vram_margin` and `--split` against the effective `device` list
+        // before unloading the running model so invalid combinations fail with HTTP 400.
+        if margin_given || !v["device"].is_null() {
+            vram_margins(&e.vram_margin, &e.device)?;
+        }
+        if !v["device"].is_null() {
+            let _ = split_arg(e.split.as_deref(), e.device.len())?;
         }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
@@ -754,6 +786,7 @@ impl Engine {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
         }
         if !v["pretty"].is_null() { e.pretty = v["pretty"].as_bool().context("pretty must be true or false")?; }
+        if !v["tail_renorm"].is_null() { e.tail_renorm = v["tail_renorm"].as_bool().context("tail_renorm must be true or false")?; }
         if !v["graph"].is_null() {
             e.graph = v["graph"].as_bool().context("graph must be true or false")?;
         } else if !v["status_graph"].is_null() {
@@ -872,6 +905,7 @@ impl Engine {
             say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
         }
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
+        rusting_strata::cpu_worker::set_tail_renorm(parallel == 1 && self.eff_tail_renorm());
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
@@ -2789,6 +2823,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None => ModelPresets::default(),
             };
             rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
+            rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
             let base_ctx_explicit = rusting_strata::CTX.load(Relaxed) != 0;
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
@@ -3146,11 +3181,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
                 // Build effective Engine cleanly from CLI base + sticky `/api/load` options + target model's preset +
                 // this load's one-shot options; roll back sticky state and auto-unload timeout if loading fails.
-                let (old, old_ctx, old_sticky, old_idle) = (
+                let (old, old_ctx, old_sticky, old_idle, old_ds_devices) = (
                     engine.clone(),
                     rusting_strata::CTX.load(Relaxed),
                     s.sticky_opts.lock().unwrap().clone(),
                     *s.idle.lock().unwrap(),
+                    std::env::var_os("STRATA_DS_DEVICES"),
                 );
                 let o = load_req.as_ref().map(|r| r.opts.clone()).unwrap_or(serde_json::Value::Null);
                 if let Some(req) = &load_req {
@@ -3185,6 +3221,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let eff_ctx_explicit = s.base_ctx_explicit || sticky_has_ctx || preset_has_ctx || one_has_ctx;
                     rusting_strata::CTX.store(if eff_ctx_explicit { load_engine.ctx } else { 0 }, Relaxed);
                     rusting_strata::cpu_worker::set_tail_skip(load_engine.tail_skip);
+                    rusting_strata::cpu_worker::set_tail_renorm(load_engine.eff_tail_renorm());
+                    if !o["device"].is_null() {
+                        // SAFETY: between loads, before the next model opens its GPUs.
+                        unsafe { std::env::set_var("STRATA_DS_DEVICES", load_engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
+                    }
+                    load_engine.vision_gpu();
                     set_kv_env_for(&load_engine.kv, load_engine.k.as_deref(), load_engine.v.as_deref())?;
                     Ok(())
                 })() {
@@ -3192,6 +3234,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     rusting_strata::CTX.store(old_ctx, Relaxed);
                     *s.sticky_opts.lock().unwrap() = old_sticky;
                     *s.idle.lock().unwrap() = old_idle;
+                    match old_ds_devices {
+                        Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
+                        None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+                    }
+                    engine.vision_gpu();
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     if let Some(mut w) = w.take() {
                         let b = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}).to_string();
@@ -3277,6 +3324,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         rusting_strata::CTX.store(old_ctx, Relaxed);
                         *s.sticky_opts.lock().unwrap() = old_sticky;
                         *s.idle.lock().unwrap() = old_idle;
+                        match old_ds_devices {
+                            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
+                            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+                        }
+                        engine.vision_gpu();
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
@@ -4692,6 +4744,7 @@ struct ModelPreset {
     k: Option<String>,
     v: Option<String>,
     tail_skip: Option<usize>,
+    tail_renorm: Option<bool>,
     reasoning_effort: Option<String>,
     thinking_budget: Option<usize>,
     think: Option<bool>,
@@ -4711,6 +4764,7 @@ impl ModelPreset {
             effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref())?;
         }
         if let Some(ts) = self.tail_skip { e.tail_skip = ts; }
+        if let Some(tr) = self.tail_renorm { e.tail_renorm = tr; }
         if let Some(re) = &self.reasoning_effort { e.reasoning_effort = Some(re.clone()); }
         if let Some(tb) = self.thinking_budget { e.thinking_budget = tb; }
         if let Some(th) = self.think { e.think_default = th; }
@@ -4821,6 +4875,7 @@ impl ModelPresets {
                 "thinking_budget" => cur.thinking_budget = Some(parse_u64(one()?)? as usize),
                 "max_tokens" => cur.max_tokens = Some(parse_u64(one()?)? as usize),
                 "tail_skip" => cur.tail_skip = Some(parse_u64(one()?)? as usize),
+                "tail_renorm" => cur.tail_renorm = Some(parse_bool(one()?)?),
                 "think" => cur.think = Some(parse_bool(one()?)?),
                 "preserve_thinking" => cur.preserve_thinking = Some(parse_bool(one()?)?),
                 _ => anyhow::bail!("line {line_no}: unknown --models-preset key `{key}`"),
@@ -4862,6 +4917,7 @@ impl ModelPresets {
                 if s.k.is_some() { merged.k = s.k.clone(); }
                 if s.v.is_some() { merged.v = s.v.clone(); }
                 if s.tail_skip.is_some() { merged.tail_skip = s.tail_skip; }
+                if s.tail_renorm.is_some() { merged.tail_renorm = s.tail_renorm; }
                 if s.reasoning_effort.is_some() { merged.reasoning_effort = s.reasoning_effort.clone(); }
                 if s.thinking_budget.is_some() { merged.thinking_budget = s.thinking_budget; }
                 if s.think.is_some() { merged.think = s.think; }
@@ -7054,9 +7110,16 @@ mod flag_tests {
         assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().with(&serde_json::json!({"threads": 0})).unwrap().threads, None);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
             serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
-            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
+            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2}), serde_json::json!({"vram_margin": ""})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+        let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512,256"})).unwrap();
+        assert_eq!(two.vram_margin, vec!["512".to_string(), "256".to_string()]);
+        assert!(two.with(&serde_json::json!({"device": "0"})).is_err(), "carried per-device vram_margin must fail against 1 device");
+        assert!(two.with(&serde_json::json!({"device": "0,1,2"})).is_err(), "carried per-device vram_margin must fail against 3 devices");
+        let mut with_split = two.clone();
+        with_split.split = Some("0.5,0.5".into());
+        assert!(with_split.with(&serde_json::json!({"device": "0"})).is_err(), "carried --split must fail when device count changes");
     }
 
     #[test]

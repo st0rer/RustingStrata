@@ -1043,7 +1043,15 @@ impl Gpu {
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
-        if q8.0.len() < need { q8.0 = self.stream.alloc_zeros::<u8>(need)?; }
+        if q8.0.len() < need {
+            // Free the smaller activation cache into the stream pool before growing so short -> long prompt
+            // transitions do not briefly require old + new VRAM at once (safe under CUDA graph capture: no sync).
+            if q8.0.len() >= 1 << 20 {
+                q8.0 = self.stream.alloc_zeros::<u8>(1)?;
+                q8.1 = None;
+            }
+            q8.0 = self.stream.alloc_zeros::<u8>(need)?;
+        }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
         q8.1 = key;

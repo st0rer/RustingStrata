@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 fn dbg() -> bool { std::env::var_os("STRATA_VISION_DEBUG").is_some() }
 
@@ -766,17 +766,29 @@ fn add_bias_rows(out: &mut [f32], bias: &Tensor, cols: usize) {
 }
 
 /// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind and device. Unset: the CPU.
-static GPU_AT: OnceLock<(Option<String>, usize)> = OnceLock::new();
+static GPU_AT: Mutex<Option<(Option<String>, usize)>> = Mutex::new(None);
+/// Lock-free flag matching `GPU_AT.is_some()`, so `gpu_enabled()` stays cheap.
+static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The backend, opened at the first image (`Some(None)`: it did not open). Encodes take turns on it.
 static GPU: Mutex<Option<Option<Box<dyn Backend>>>> = Mutex::new(None);
 
 /// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan). `STRATA_VISION_CPU` keeps the CPU.
+/// Can be called repeatedly (e.g. on `/api/load`); changes to `(kind, device)` discard the cached backend handle.
 pub fn use_gpu(kind: Option<String>, device: usize) {
-    if std::env::var_os("STRATA_VISION_CPU").is_none() { let _ = GPU_AT.set((kind, device)); }
+    if std::env::var_os("STRATA_VISION_CPU").is_some() { return; }
+    let next = (kind, device);
+    let mut at = GPU_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = at.as_ref() != Some(&next);
+    *at = Some(next);
+    GPU_ENABLED.store(true, Relaxed);
+    drop(at);
+    if changed {
+        *GPU.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Whether GPU vision encoding is enabled (`use_gpu` was called and `STRATA_VISION_CPU` is not set).
-pub fn gpu_enabled() -> bool { GPU_AT.get().is_some() }
+pub fn gpu_enabled() -> bool { GPU_ENABLED.load(Relaxed) }
 
 fn is_oom_error(e: &anyhow::Error) -> bool {
     if let Some(err) = e.downcast_ref::<cudarc::driver::result::DriverError>() {
@@ -808,11 +820,11 @@ fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Err
 /// `f` on the encoder's GPU; `None` without one, or when `f` fails, so the caller runs the CPU code. A non-OOM
 /// failure sets `off` so an unsupported shape/kernel stays on the CPU; transient OOMs can retry once VRAM is free.
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
-    let (kind, device) = GPU_AT.get()?;
-    if off.load(Relaxed) { return None; }
+    if !GPU_ENABLED.load(Relaxed) || off.load(Relaxed) { return None; }
+    let (kind, device) = GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        match crate::backend::open(kind.as_deref(), *device) {
+        match crate::backend::open(kind.as_deref(), device) {
             Ok(b) => *g = Some(Some(b)),
             Err(e) => {
                 crate::say!("vision: no GPU ({e:#}), images encode on the CPU");
@@ -1082,6 +1094,22 @@ mod tests {
         }
         let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(max_err < 1e-5, "max_err = {max_err}");
+    }
+
+    #[test]
+    fn use_gpu_updates_target_and_resets_cached_handle_on_change() {
+        let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_guard);
+        use_gpu(Some("cuda".into()), 0);
+        assert!(gpu_enabled());
+        assert_eq!(GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone(), Some((Some("cuda".into()), 0)));
+        *GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+        // Same target keeps cached slot intact; changing device clears it so the new GPU opens.
+        use_gpu(Some("cuda".into()), 0);
+        assert!(GPU.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        use_gpu(Some("cuda".into()), 1);
+        assert_eq!(GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone(), Some((Some("cuda".into()), 1)));
+        assert!(GPU.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }
 

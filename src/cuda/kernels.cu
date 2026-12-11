@@ -4120,9 +4120,11 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
                                           int y_off, const int* step, const int* slots) {
     unsigned int seq = step[1];
     __shared__ int miss;
+    __shared__ float rscale;
     if (threadIdx.x == 0) {
         int m = 0;
         for (int j = 0; j < k; j++) m |= slots[j] < 0;
+        float sc = 1.0f;
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
@@ -4130,14 +4132,17 @@ extern "C" __global__ void ink_ffn_sum_mb(float* acc, const float* d, const floa
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
+            sc = __uint_as_float(((volatile const unsigned int*)mb)[y_off + 17 * n]);
         }
         miss = m;
+        rscale = sc;
     }
     __syncthreads();
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     float o = miss ? __uint_as_float(((volatile const unsigned int*)mb)[y_off + c]) : 0.f;
     for (int e = 0; e < k; e++) if (wh[e] != 0.f) o += wh[e] * d[(size_t)e * n + c];
+    if (miss && rscale != 1.0f) o *= rscale;
     acc[c] = o;
 }
 
@@ -6512,14 +6517,17 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
                                        const int* slots, int n) {
     unsigned int seq = step[1];
     int tk = blockIdx.y;
+    int scale_off = y_off + 17 * n + tk;
     // Every pointer offset is size_t. On sm_120 (NVRTC 13.0) compute-sanitizer showed a read through a pointer cut
     // to its low 32 bits here (#34); `w` and `sg` were the two with an int offset and one address for all threads.
     x += (size_t)tk * n; ye += (size_t)tk * k * n; w += (size_t)tk * k; slots += (size_t)tk * k; y_off += tk * n;
     if (sh) { sh += (size_t)tk * n; if (sg) sg += (size_t)tk; }
     __shared__ int miss;
+    __shared__ float rscale;
     if (threadIdx.x == 0) {
         int m = 0;
         if (mb) for (int j = 0; j < k; j++) m |= slots[j] < 0;
+        float sc = 1.0f;
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
@@ -6527,15 +6535,20 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
+            sc = __uint_as_float(((volatile const unsigned int*)mb)[scale_off]);
         }
         miss = m;
+        rscale = sc;
     }
     __syncthreads();
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float y = 0.0f;
     for (int j = 0; j < k; j++) if (w[j] != 0.0f) y += w[j] * ye[(size_t)j * n + i];
-    if (miss) y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
+    if (miss) {
+        y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
+        if (rscale != 1.0f) y *= rscale;
+    }
     if (sh) y += (sg ? sigmoid(sg[0]) : 1.0f) * sh[i];
     x[i] += y;
 }
