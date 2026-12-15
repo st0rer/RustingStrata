@@ -205,6 +205,10 @@ struct Engine {
     /// with `--fixed-experts`), not with `--parallel`.
     #[arg(long, default_value_t = 0, value_name = "R")]
     tail_skip: usize,
+    /// With `--tail-skip`: rescale the kept experts' weights per token when a CPU expert is dropped (default off;
+    /// `STRATA_TAIL_RENORM=1` also enables it).
+    #[arg(long)]
+    tail_renorm: bool,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
     /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
@@ -775,7 +779,7 @@ impl Engine {
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
         rusting_strata::cpu_worker::set_bmass_allowed(self.parallel <= 1);
-        rusting_strata::cpu_worker::set_tail_renorm(std::env::var("STRATA_TAIL_RENORM").ok().as_deref() == Some("1"));
+        rusting_strata::cpu_worker::set_tail_renorm(self.tail_renorm || std::env::var("STRATA_TAIL_RENORM").is_ok_and(|v| v != "0"));
         Ok(())
     }
 
@@ -1005,7 +1009,7 @@ impl Engine {
         }
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         rusting_strata::cpu_worker::set_bmass_allowed(parallel <= 1);
-        rusting_strata::cpu_worker::set_tail_renorm(std::env::var("STRATA_TAIL_RENORM").ok().as_deref() == Some("1"));
+        rusting_strata::cpu_worker::set_tail_renorm(self.tail_renorm || std::env::var("STRATA_TAIL_RENORM").is_ok_and(|v| v != "0"));
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.

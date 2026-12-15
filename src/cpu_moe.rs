@@ -700,6 +700,118 @@ mod avx2 {
 
     /// Two-row `dot_iq4xs` sharing `xq` loads and `KVALUES_IQ4NL` across rows `r0` and `r1` (bit-exact per row).
     #[inline(always)]
+    /// `dot_iq3xxs` of two rows sharing one activation (decode CPU experts of IQ3_XXS packs): the activation block
+    /// is loaded once and each row's grid/signs/scale are decoded beside it.
+    pub fn dot2_iq3xxs(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for ((b0, b1), y) in r0.chunks_exact(98).zip(r1.chunks_exact(98)).zip(xq) {
+                let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for ib in 0..8 {
+                    let q = q8(y, 32 * ib);
+                    let (qs0, gas0) = (&b0[2..66], &b0[66..98]);
+                    let v0 = u64::from_le_bytes(qs0[8 * ib..8 * ib + 8].try_into().unwrap());
+                    let g0 = |i: usize| IQ3XXS_GRID[(v0 >> (8 * i)) as u8 as usize] as i32;
+                    let grid0 = _mm256_set_epi32(g0(7), g0(6), g0(5), g0(4), g0(3), g0(2), g0(1), g0(0));
+                    let aux0 = u32::from_le_bytes(gas0[4 * ib..4 * ib + 4].try_into().unwrap());
+                    let s0 = |l: u32| sg(((aux0 >> (7 * l)) & 127) as usize);
+                    let signs0 = _mm256_set_epi64x(s0(3), s0(2), s0(1), s0(0));
+                    let ls0 = _mm256_set1_epi16(2 * (aux0 >> 28) as i16 + 1);
+                    let dot0 = _mm256_maddubs_epi16(grid0, _mm256_sign_epi8(q, signs0));
+                    sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(dot0, ls0));
+
+                    let (qs1, gas1) = (&b1[2..66], &b1[66..98]);
+                    let v1 = u64::from_le_bytes(qs1[8 * ib..8 * ib + 8].try_into().unwrap());
+                    let g1 = |i: usize| IQ3XXS_GRID[(v1 >> (8 * i)) as u8 as usize] as i32;
+                    let grid1 = _mm256_set_epi32(g1(7), g1(6), g1(5), g1(4), g1(3), g1(2), g1(1), g1(0));
+                    let aux1 = u32::from_le_bytes(gas1[4 * ib..4 * ib + 4].try_into().unwrap());
+                    let s1 = |l: u32| sg(((aux1 >> (7 * l)) & 127) as usize);
+                    let signs1 = _mm256_set_epi64x(s1(3), s1(2), s1(1), s1(0));
+                    let ls1 = _mm256_set1_epi16(2 * (aux1 >> 28) as i16 + 1);
+                    let dot1 = _mm256_maddubs_epi16(grid1, _mm256_sign_epi8(q, signs1));
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, ls1));
+                }
+                acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(sumi0), acc0);
+                acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(sumi1), acc1);
+            }
+            [0.25 * hsum(acc0), 0.25 * hsum(acc1)]
+        }
+    }
+
+    /// `dot_iq3s` of two rows sharing one activation.
+    pub fn dot2_iq3s(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let m1 = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
+            let m2 = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+            let shl = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+            let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for ((b0, b1), y) in r0.chunks_exact(110).zip(r1.chunks_exact(110)).zip(xq) {
+                let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for ib in 0..8 {
+                    let q = q8(y, 32 * ib);
+                    let (qs0, qh0) = (&b0[2..66], &b0[66..74]);
+                    let lo0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs0[8 * ib..].as_ptr() as *const __m128i));
+                    let hi0 = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(qh0[ib] as i32), shl), _mm256_set1_epi32(256));
+                    let grid0 = _mm256_i32gather_epi32(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo0, hi0), 4);
+                    let sb0 = i32::from_le_bytes(b0[74 + 4 * ib..78 + 4 * ib].try_into().unwrap());
+                    let s0 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sb0), m1), m2), m2);
+                    let ls0 = _mm256_set1_epi16(2 * (b0[106 + ib / 2] >> (4 * (ib % 2)) & 0xF) as i16 + 1);
+                    let dot0 = _mm256_maddubs_epi16(grid0, _mm256_sub_epi8(_mm256_xor_si256(s0, q), s0));
+                    sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(dot0, ls0));
+                    let (qs1, qh1) = (&b1[2..66], &b1[66..74]);
+                    let lo1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qs1[8 * ib..].as_ptr() as *const __m128i));
+                    let hi1 = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(qh1[ib] as i32), shl), _mm256_set1_epi32(256));
+                    let grid1 = _mm256_i32gather_epi32(IQ3S_GRID.as_ptr() as *const i32, _mm256_or_si256(lo1, hi1), 4);
+                    let sb1 = i32::from_le_bytes(b1[74 + 4 * ib..78 + 4 * ib].try_into().unwrap());
+                    let s1 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sb1), m1), m2), m2);
+                    let ls1 = _mm256_set1_epi16(2 * (b1[106 + ib / 2] >> (4 * (ib % 2)) & 0xF) as i16 + 1);
+                    let dot1 = _mm256_maddubs_epi16(grid1, _mm256_sub_epi8(_mm256_xor_si256(s1, q), s1));
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, ls1));
+                }
+                acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(sumi0), acc0);
+                acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(sumi1), acc1);
+            }
+            [hsum(acc0), hsum(acc1)]
+        }
+    }
+
+    /// `dot_iq2xs` of two rows sharing one activation.
+    pub fn dot2_iq2xs(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            for ((b0, b1), y) in r0.chunks_exact(74).zip(r1.chunks_exact(74)).zip(xq) {
+                let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for ib in 0..8 {
+                    let q = q8(y, 32 * ib);
+                    let v0 = u64::from_le_bytes(b0[2 + 8 * ib..10 + 8 * ib].try_into().unwrap());
+                    let (q0, q1, q2, q3) = (v0 as u16, (v0 >> 16) as u16, (v0 >> 32) as u16, (v0 >> 48) as u16);
+                    let g0 = |q: u16| IQ2XS_GRID[(q & 511) as usize] as i64;
+                    let grid0 = _mm256_set_epi64x(g0(q3), g0(q2), g0(q1), g0(q0));
+                    let signs0 = _mm256_set_epi64x(sg((q3 >> 9) as usize), sg((q2 >> 9) as usize),
+                                                   sg((q1 >> 9) as usize), sg((q0 >> 9) as usize));
+                    let sc0 = b0[66 + ib];
+                    let ls0 = _mm256_set_m128i(_mm_set1_epi16(2 * (sc0 >> 4) as i16 + 1), _mm_set1_epi16(2 * (sc0 & 0xF) as i16 + 1));
+                    let dot0 = _mm256_maddubs_epi16(grid0, _mm256_sign_epi8(q, signs0));
+                    sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(dot0, ls0));
+
+                    let v1 = u64::from_le_bytes(b1[2 + 8 * ib..10 + 8 * ib].try_into().unwrap());
+                    let (q0, q1, q2, q3) = (v1 as u16, (v1 >> 16) as u16, (v1 >> 32) as u16, (v1 >> 48) as u16);
+                    let g1 = |q: u16| IQ2XS_GRID[(q & 511) as usize] as i64;
+                    let grid1 = _mm256_set_epi64x(g1(q3), g1(q2), g1(q1), g1(q0));
+                    let signs1 = _mm256_set_epi64x(sg((q3 >> 9) as usize), sg((q2 >> 9) as usize),
+                                                   sg((q1 >> 9) as usize), sg((q0 >> 9) as usize));
+                    let sc1 = b1[66 + ib];
+                    let ls1 = _mm256_set_m128i(_mm_set1_epi16(2 * (sc1 >> 4) as i16 + 1), _mm_set1_epi16(2 * (sc1 & 0xF) as i16 + 1));
+                    let dot1 = _mm256_maddubs_epi16(grid1, _mm256_sign_epi8(q, signs1));
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, ls1));
+                }
+                acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(sumi0), acc0);
+                acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(sumi1), acc1);
+            }
+            [0.125 * hsum(acc0), 0.125 * hsum(acc1)]
+        }
+    }
+
     pub fn dot2_iq4xs(r0: &[u8], r1: &[u8], xq: &[Q8K]) -> [f32; 2] {
         unsafe {
             let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
@@ -3320,6 +3432,9 @@ pub fn int_dot2(ty: GgmlType) -> Option<fn(&[u8], &[u8], &[Q8K]) -> [f32; 2]> {
         return match ty {
             GgmlType::IQ4XS => Some(avx2::dot2_iq4xs),
             GgmlType::IQ4NL => Some(avx2::dot2_iq4nl),
+            GgmlType::IQ3XXS => Some(avx2::dot2_iq3xxs),
+            GgmlType::IQ3S => Some(avx2::dot2_iq3s),
+            GgmlType::IQ2XS => Some(avx2::dot2_iq2xs),
             GgmlType::Q4_0 => Some(avx2::dot2_q4::<2>),
             GgmlType::Q4_1 => Some(avx2::dot2_q4::<3>),
             GgmlType::Q5_0 => Some(avx2::dot2_q4::<6>),
@@ -5056,6 +5171,12 @@ mod tests {
         for (ty, n) in [
             (GgmlType::Q4K, 512usize),
             (GgmlType::IQ4XS, 512),
+            (GgmlType::IQ3XXS, 512),
+            (GgmlType::IQ2XS, 512),
+            (GgmlType::IQ3XXS, 288),
+            (GgmlType::IQ3S, 512),
+            (GgmlType::IQ3S, 288),
+            (GgmlType::IQ2XS, 288),
             (GgmlType::IQ4NL, 512),
             (GgmlType::IQ4NL, 288),
             (GgmlType::Q4_0, 512),
@@ -5088,6 +5209,9 @@ mod tests {
             }
             let (ref0, ref1, got) = match ty {
                 GgmlType::IQ4XS => (avx2::dot_iq4xs(&r0, &xq), avx2::dot_iq4xs(&r1, &xq), avx2::dot2_iq4xs(&r0, &r1, &xq)),
+                GgmlType::IQ3XXS => (avx2::dot_iq3xxs(&r0, &xq), avx2::dot_iq3xxs(&r1, &xq), avx2::dot2_iq3xxs(&r0, &r1, &xq)),
+                GgmlType::IQ3S => (avx2::dot_iq3s(&r0, &xq), avx2::dot_iq3s(&r1, &xq), avx2::dot2_iq3s(&r0, &r1, &xq)),
+                GgmlType::IQ2XS => (avx2::dot_iq2xs(&r0, &xq), avx2::dot_iq2xs(&r1, &xq), avx2::dot2_iq2xs(&r0, &r1, &xq)),
                 GgmlType::IQ4NL => (avx2::dot_iq4nl(&r0, &xq), avx2::dot_iq4nl(&r1, &xq), avx2::dot2_iq4nl(&r0, &r1, &xq)),
                 GgmlType::Q4_0 => (avx2::dot_q4::<2>(&r0, &xq), avx2::dot_q4::<2>(&r1, &xq), avx2::dot2_q4::<2>(&r0, &r1, &xq)),
                 GgmlType::Q4_1 => (avx2::dot_q4::<3>(&r0, &xq), avx2::dot_q4::<3>(&r1, &xq), avx2::dot2_q4::<3>(&r0, &r1, &xq)),
