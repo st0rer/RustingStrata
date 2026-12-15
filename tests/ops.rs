@@ -234,4 +234,20 @@ fn think_guard_blocks_eos_until_exit_and_supports_spec_prefix() {
     assert_eq!(g.count_greedy_prefix(&[0, 1, 3], &[0, 1, 3, 0]), (3, false));
     // draft=[0, 3(eos)], am=[0, 3, 0] -> eos while active is stopped BEFORE pos 1!
     assert_eq!(g.count_greedy_prefix(&[0, 3], &[0, 3, 0]), (1, true));
+
+    // Multi-token exit markers: a tokenizer may split "</think>" into [7, 8]. The guard must stay armed after a
+    // partial match (7), disarm only after 8, and block eos in between.
+    let mut s3 = Sampler::greedy();
+    s3.set_think_guard_seqs(vec![3], vec![vec![7, 8], vec![2]]);
+    let l7 = [1.0f32, 0.5, 0.5, 10.0, 0.5, 0.5, 0.5, 9.0, 8.0];
+    let l8 = [1.0f32, 0.5, 0.5, 10.0, 0.5, 0.5, 0.5, 8.0, 9.0];
+    assert_eq!(s3.pick(&l7).unwrap(), 7, "partial exit token chosen, guard stays active");
+    assert!(s3.think_guard_active());
+    assert_eq!(s3.pick(&l8).unwrap(), 8, "second exit token completes the sequence");
+    assert!(!s3.think_guard_active());
+    assert_eq!(s3.pick(&l8).unwrap(), 3, "eos allowed after the multi-token exit");
+
+    let g2 = ThinkGuard::new_seqs(vec![3], vec![vec![7, 8]]).unwrap();
+    assert_eq!(g2.count_greedy_prefix(&[7, 8, 3], &[7, 8, 3]), (3, false));
+    assert_eq!(g2.count_greedy_prefix(&[7, 3], &[7, 3]), (1, true));
 }

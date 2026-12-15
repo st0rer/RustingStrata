@@ -156,15 +156,41 @@ const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
 #[derive(Clone, Debug)]
 pub struct ThinkGuard {
     stop_ids: Vec<u32>,
-    exit_ids: Vec<u32>,
+    /// Exit marker token sequences; a marker may be one token or several (`tok.encode("</think>")`).
+    exit_seqs: Vec<Vec<u32>>,
+    exit_pos: Vec<usize>,
     active: bool,
 }
 
 impl ThinkGuard {
-    pub fn new(mut stop_ids: Vec<u32>, exit_ids: Vec<u32>) -> Option<Self> {
-        stop_ids.retain(|id| !exit_ids.contains(id));
-        if stop_ids.is_empty() || exit_ids.is_empty() { return None; }
-        Some(ThinkGuard { stop_ids, exit_ids, active: true })
+    pub fn new(stop_ids: Vec<u32>, exit_ids: Vec<u32>) -> Option<Self> {
+        Self::new_seqs(stop_ids, exit_ids.into_iter().map(|id| vec![id]).collect())
+    }
+
+    /// Like `new`, with multi-token exit markers (a tokenizer may split `</think>` into several tokens).
+    pub fn new_seqs(mut stop_ids: Vec<u32>, mut exit_seqs: Vec<Vec<u32>>) -> Option<Self> {
+        exit_seqs.retain(|s| !s.is_empty());
+        let single: Vec<u32> = exit_seqs.iter().filter(|s| s.len() == 1).filter_map(|s| s.first().copied()).collect();
+        stop_ids.retain(|id| !single.contains(id));
+        if stop_ids.is_empty() || exit_seqs.is_empty() { return None; }
+        let exit_pos = vec![0usize; exit_seqs.len()];
+        Some(ThinkGuard { stop_ids, exit_seqs, exit_pos, active: true })
+    }
+
+    fn step_seqs(seqs: &[Vec<u32>], pos: &mut [usize], t: u32) -> bool {
+        let mut done = false;
+        for (i, seq) in seqs.iter().enumerate() {
+            let p = &mut pos[i];
+            if seq.get(*p) == Some(&t) {
+                *p += 1;
+                if *p >= seq.len() { done = true; }
+            } else {
+                *p = usize::from(seq.first() == Some(&t));
+                if *p >= seq.len() { done = true; }
+            }
+        }
+        if done { pos.fill(0); }
+        done
     }
 
     pub fn is_active(&self) -> bool { self.active }
@@ -179,13 +205,14 @@ impl ThinkGuard {
     }
 
     pub fn observe(&mut self, t: u32) {
-        if self.active && self.exit_ids.contains(&t) { self.active = false; }
+        if self.active && Self::step_seqs(&self.exit_seqs, &mut self.exit_pos, t) { self.active = false; }
     }
 
     /// Count accepted greedy drafts from `draft` against `am` without accepting a stop token inside `<think>`.
     /// Returns `(accepted_count, still_active_after_accepted)`.
     pub fn count_greedy_prefix(&self, draft: &[u32], am: &[u32]) -> (usize, bool) {
         let mut act = self.active;
+        let mut pos = self.exit_pos.clone();
         let m = draft.len();
         for i in 0..m {
             if act && self.stop_ids.contains(&am[i]) {
@@ -194,7 +221,7 @@ impl ThinkGuard {
             if am[i] != draft[i] {
                 return (i, act);
             }
-            if act && self.exit_ids.contains(&am[i]) {
+            if act && Self::step_seqs(&self.exit_seqs, &mut pos, am[i]) {
                 act = false;
             }
         }
@@ -257,6 +284,11 @@ impl Sampler {
 
     pub fn set_think_guard(&mut self, stop_ids: Vec<u32>, exit_ids: Vec<u32>) {
         self.think_guard = ThinkGuard::new(stop_ids, exit_ids);
+    }
+
+    /// Guard with possibly multi-token exit markers (see `ThinkGuard::new_seqs`).
+    pub fn set_think_guard_seqs(&mut self, stop_ids: Vec<u32>, exit_seqs: Vec<Vec<u32>>) {
+        self.think_guard = ThinkGuard::new_seqs(stop_ids, exit_seqs);
     }
 
     pub fn think_guard_active(&self) -> bool {

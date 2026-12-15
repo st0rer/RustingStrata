@@ -3816,7 +3816,8 @@ unsafe impl<T: Send> Sync for SendPtr<T> {}
 pub fn fused_experts_supported(m: &Model, il: usize) -> bool {
     let t = |s: &str| m.w.layer(il, s).ok();
     let (Some(g), Some(u), Some(d)) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight")) else { return false };
-    m.cfg.hadamard.is_none() && g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
+    // Gyro files (hadamard) are supported too: the fused path rotates the input and the activation.
+    g.ty == u.ty && float_dot(g.ty).is_none() && float_dot(d.ty).is_none()
         && int_dot(g.ty).is_some() && int_dot(d.ty).is_some()
 }
 
@@ -3926,6 +3927,7 @@ pub struct DecodeExpertScratch {
     combined: Vec<f32>,
     input: Vec<Q8K>,
     activation: Vec<Q8K>,
+    rot_h: Vec<f32>,
     left: Vec<PaddedAtomic>,
     down_chunks: Vec<PaddedAtomic>,
 }
@@ -3934,7 +3936,7 @@ impl DecodeExpertScratch {
     pub fn new() -> Self {
         Self {
             gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
-            input: Vec::new(), activation: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            input: Vec::new(), activation: Vec::new(), rot_h: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
         }
     }
 
@@ -3949,8 +3951,12 @@ impl DecodeExpertScratch {
         let (gate, up, down) = (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_down_exps.weight"));
         let (dg, dd) = (int_dot(gate.ty).unwrap(), int_dot(down.ty).unwrap());
         let (dg2, dd2) = (int_dot2(gate.ty), int_dot2(down.ty));
+        // Gyro files: gate/up read the rotated input, down reads the rotated activation (as in `experts`).
+        let rot = c.hadamard.as_ref();
+        if let Some(r) = rot { self.rot_h.clear(); self.rot_h.extend_from_slice(h); r.rotate(&mut self.rot_h); }
         self.input.clear();
-        self.input.extend(h.chunks(256).map(quantize_q8k_block));
+        let hsrc: &[f32] = if rot.is_some() { &self.rot_h } else { h };
+        self.input.extend(hsrc.chunks(256).map(quantize_q8k_block));
         let xq = &self.input;
         let n_threads = rayon::current_num_threads().max(1);
         let (gu_rows, down_rows) = if k * (2 * ff) < n_threads * 512 {
@@ -3977,6 +3983,7 @@ impl DecodeExpertScratch {
         let abort = LaneAbort::new();
         on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
+            let mut act_vals: Vec<f32> = Vec::new();
             run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| lane_guard(&abort, || {
                 let (j, ch) = (i / ga, i % ga);
                 let e = sel[j].0;
@@ -3998,10 +4005,19 @@ impl DecodeExpertScratch {
                     // below publishes the complete slice to all its down tasks.
                     let act = unsafe { std::slice::from_raw_parts_mut(aq.0.add(j * blocks), blocks) };
                     let (gate, up) = g.split_at(ff);
-                    for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
-                        let mut values = [0.0; 256];
-                        for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
-                        *dst = quantize_q8k_block(&values[..gate.len()]);
+                    if let Some(r) = rot {
+                        act_vals.clear();
+                        act_vals.extend(gate.iter().zip(up).map(|(&g, &u)| ops::silu(g) * u));
+                        r.rotate(&mut act_vals);
+                        for (ch, dst) in act_vals.chunks(256).zip(act.iter_mut()) {
+                            *dst = quantize_q8k_block(ch);
+                        }
+                    } else {
+                        for ((gate, up), dst) in gate.chunks(256).zip(up.chunks(256)).zip(act) {
+                            let mut values = [0.0; 256];
+                            for ((v, &g), &u) in values.iter_mut().zip(gate).zip(up) { *v = ops::silu(g) * u; }
+                            *dst = quantize_q8k_block(&values[..gate.len()]);
+                        }
                     }
                     down_chunks[j].store(da, Release);
                 }
@@ -4164,17 +4180,25 @@ impl VerifyExpertScratch {
         let xq_blocks = ne.div_ceil(256);
         let act_blocks = ff.div_ceil(256);
         self.xq.resize_with(self.xq.len().max(nt * xq_blocks), || Q8K { d: 0.0, qs: [0; 256], bs: [0; 16] });
+        let rot = c.hadamard.as_ref();
         if nt <= 4 {
+            let mut tmp: Vec<f32> = Vec::new();
             for ti in 0..nt {
                 let row = &hs_flat[ti * ne..(ti + 1) * ne];
-                for (dst, ch) in self.xq[ti * xq_blocks..(ti + 1) * xq_blocks].iter_mut().zip(row.chunks(256)) {
+                let src: &[f32] = if let Some(r) = rot {
+                    tmp.clear(); tmp.extend_from_slice(row); r.rotate(&mut tmp); &tmp
+                } else { row };
+                for (dst, ch) in self.xq[ti * xq_blocks..(ti + 1) * xq_blocks].iter_mut().zip(src.chunks(256)) {
                     *dst = quantize_q8k_block(ch);
                 }
             }
         } else {
-            self.xq[..nt * xq_blocks].par_chunks_mut(xq_blocks).enumerate().for_each(|(ti, dst_row)| {
+            self.xq[..nt * xq_blocks].par_chunks_mut(xq_blocks).enumerate().for_each_init(Vec::new, |tmp, (ti, dst_row)| {
                 let row = &hs_flat[ti * ne..(ti + 1) * ne];
-                for (dst, ch) in dst_row.iter_mut().zip(row.chunks(256)) { *dst = quantize_q8k_block(ch); }
+                let src: &[f32] = if let Some(r) = rot {
+                    tmp.clear(); tmp.extend_from_slice(row); r.rotate(tmp); tmp
+                } else { row };
+                for (dst, ch) in dst_row.iter_mut().zip(src.chunks(256)) { *dst = quantize_q8k_block(ch); }
             });
         }
         let xq_refs: Vec<&[Q8K]> = (0..nt).map(|ti| &self.xq[ti * xq_blocks..(ti + 1) * xq_blocks]).collect();
@@ -4216,6 +4240,7 @@ impl VerifyExpertScratch {
             let (tp, dp, aqp) = (tp, dp, aqp);
             let mut idx_buf: Vec<usize> = Vec::new();
             let mut xs_buf: Vec<&[Q8K]> = Vec::new();
+            let mut act_vals: Vec<f32> = Vec::new();
             run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| lane_guard(&abort, || {
                 let (gi, c_idx) = (i / ga, i % ga);
                 let (e, gl, at) = (eids[gi], glens[gi], starts[gi]);
@@ -4245,15 +4270,24 @@ impl VerifyExpertScratch {
                     let b = unsafe { std::slice::from_raw_parts(tp.0.add(2 * ff * at), 2 * ff * gl) };
                     for j in 0..gl {
                         let dst_j = unsafe { std::slice::from_raw_parts_mut(aqp.0.add((at + j) * act_blocks), act_blocks) };
-                        for (bi, dst) in dst_j.iter_mut().enumerate() {
-                            let i0 = bi * 256;
-                            let len = 256.min(ff - i0);
-                            let mut values = [0.0f32; 256];
-                            for k in 0..len {
-                                let i = i0 + k;
-                                values[k] = ops::silu(b[i * gl + j]) * b[ff * gl + i * gl + j];
+                        if let Some(r) = rot {
+                            act_vals.clear();
+                            act_vals.extend((0..ff).map(|i| ops::silu(b[i * gl + j]) * b[ff * gl + i * gl + j]));
+                            r.rotate(&mut act_vals);
+                            for (dst, chunk) in dst_j.iter_mut().zip(act_vals.chunks(256)) {
+                                *dst = quantize_q8k_block(chunk);
                             }
-                            *dst = quantize_q8k_block(&values[..len]);
+                        } else {
+                            for (bi, dst) in dst_j.iter_mut().enumerate() {
+                                let i0 = bi * 256;
+                                let len = 256.min(ff - i0);
+                                let mut values = [0.0f32; 256];
+                                for k in 0..len {
+                                    let i = i0 + k;
+                                    values[k] = ops::silu(b[i * gl + j]) * b[ff * gl + i * gl + j];
+                                }
+                                *dst = quantize_q8k_block(&values[..len]);
+                            }
                         }
                     }
                     down_chunks[gi].store(da, Release);

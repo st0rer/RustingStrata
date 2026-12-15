@@ -1984,8 +1984,11 @@ fn arm_think_guard(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
         && !smp.limit.as_ref().is_some_and(|c| c.waiting())
         && std::env::var("STRATA_THINK_GUARD").ok().as_deref() != Some("0")
     {
-        let exits: Vec<u32> = ["</think>", "<tool_call>"].into_iter().filter_map(|t| tok.token_id(t)).collect();
-        smp.set_think_guard(tok.eos_ids(), exits);
+        // A tokenizer may split `</think>` into several tokens: match exit markers as token sequences, not only as
+        // one id (token_id returned None for those models and disarmed the guard completely).
+        let exits: Vec<Vec<u32>> = ["</think>", "<tool_call>"].into_iter()
+            .filter_map(|t| tok.encode(t).ok()).filter(|v| !v.is_empty()).collect();
+        smp.set_think_guard_seqs(tok.eos_ids(), exits);
     }
 }
 
@@ -3234,15 +3237,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     set_kv_env_for(&load_engine.kv, load_engine.k.as_deref(), load_engine.v.as_deref())?;
                     Ok(())
                 })() {
-                    engine = old;
+                    engine = old.clone();
                     rusting_strata::CTX.store(old_ctx, Relaxed);
                     *s.sticky_opts.lock().unwrap() = old_sticky;
                     *s.idle.lock().unwrap() = old_idle;
-                    match old_ds_devices {
+                    match old_ds_devices.clone() {
                         Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
                         None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
                     }
                     engine.vision_gpu();
+                    rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
+                    rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
+                    rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     if let Some(mut w) = w.take() {
                         let b = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}).to_string();
@@ -3305,6 +3311,21 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // (the one `--auto-unload` freed, or the one the request replaced); with none, no model is loaded.
                     Err(e) if w.is_none() && s.parked.lock().unwrap().is_some() => {
                         say!("loading {}: {e:#}", p.display());
+                        // The load failed after `engine`/sticky/CTX/env were already switched for the attempt: put
+                        // every one of them back to the state of the model that was parked before it.
+                        engine = old.clone();
+                        rusting_strata::CTX.store(old_ctx, Relaxed);
+                        *s.sticky_opts.lock().unwrap() = old_sticky.clone();
+                        *s.idle.lock().unwrap() = old_idle;
+                        match old_ds_devices.clone() {
+                            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
+                            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+                        }
+                        engine.vision_gpu();
+                        rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
+                        rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
+                        rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
+                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                         let (mut c, pq, ..) = s.parked.lock().unwrap().take().unwrap();
                         s.waiting.fetch_sub(1, Relaxed);
                         let head_sent = pq.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
