@@ -708,7 +708,7 @@ impl<'a> GlmModel<'a> {
                     }
                     let [g, u, d]: [Mat<'a>; 3] = std::array::from_fn(|i| {
                         if m[i].gpu.is_some() { return m[i]; }
-                        let x = ex(tens[i], e, true);
+                        let x = ex(tens[i], e, share == 0.0);
                         if x.gpu.is_some() { x } else { x.staged() }
                     });
                     on_gpu.push((g, u, d, w));
@@ -889,7 +889,7 @@ impl<'a> GlmModel<'a> {
             }
             on_gpu.push((e, std::array::from_fn::<Mat<'a>, 3, _>(|i| {
                 if m[i].gpu.is_some() { return m[i]; }
-                let x = ex(tens[i], e, true);
+                let x = ex(tens[i], e, share == 0.0);
                 if x.gpu.is_some() { x } else { x.staged() }
             })));
         }

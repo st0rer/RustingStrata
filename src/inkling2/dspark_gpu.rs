@@ -11,6 +11,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::dspark::DsparkDrafter;
 
+static NEXT_GRAPH_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct GpuDsparkLayer {
     pub swa: bool,
     pub dflare_norm: Buf,
@@ -47,6 +49,11 @@ pub enum GpuMarkovHead {
 }
 
 pub struct GpuDspark {
+    /// Per-instance base for CUDA graph keys (graphs hold pointers into this instance's buffers).
+    graph_tag: u64,
+    /// Set when `truncate` dropped committed positions: `ctx_last` no longer matches `kv_len`, so no draft until the
+    /// next `inject_subset` commits a context vector again.
+    ctx_dirty: bool,
     pub n_layer: usize,
     pub n_embd: usize,
     pub n_head: usize,
@@ -135,7 +142,8 @@ impl GpuDspark {
         let (n_layer, n_embd, n_head, n_head_kv) = (ds.n_layer, ds.n_embd, ds.n_head, ds.n_head_kv);
         let (head_dim, n_ff, rank, block_size) = (ds.head_dim, ds.n_ff, ds.rank, ds.block_size);
         let (n_swa, eps, rope_theta) = (ds.n_swa, ds.eps, ds.rope_theta);
-        ensure!(head_dim <= 256, "dspark_gpu: head_dim {head_dim} > 256 unsupported");
+        ensure!(head_dim > 0 && head_dim <= 256 && head_dim % 32 == 0,
+            "dspark_gpu: head_dim {head_dim} must be a positive multiple of 32 and <= 256");
         let target_layers = ds.target_layers;
         let kw = n_head_kv * head_dim;
         let qd = n_head * head_dim;
@@ -250,6 +258,8 @@ impl GpuDspark {
         let scr_inj_v = be.alloc(4 * max_inj_chunk * kw)?;
 
         Ok(Self {
+            graph_tag: NEXT_GRAPH_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ctx_dirty: false,
             n_layer,
             n_embd,
             n_head,
@@ -302,8 +312,13 @@ impl GpuDspark {
     pub fn truncate(&mut self, len: usize) {
         if len < self.kv_len {
             self.kv_len = len;
+            self.ctx_dirty = true;
         }
     }
+
+    /// Graph keys are unique per instance: the backend's graph cache is process-wide and a recreated GpuDspark
+    /// would otherwise replay a graph whose node arguments point at the previous instance's freed buffers.
+    fn graph_base(&self) -> u64 { 0x4453_0000_0000_0000u64 | (self.graph_tag << 12) }
 
     pub fn inject_subset(
         &mut self,
@@ -386,6 +401,7 @@ impl GpuDspark {
             be.dtod(&self.scr_inj_ctx, last_idx * 4 * n, &self.ctx_last, 0, 4 * n)?;
         }
 
+        self.ctx_dirty = false;
         self.kv_len = pos0 + keep;
         Ok(())
     }
@@ -403,7 +419,7 @@ impl GpuDspark {
         max_draft: usize,
     ) -> Result<Vec<u32>> {
         let count = max_draft.min(self.block_size.saturating_sub(1));
-        if count == 0 || pos0 == 0 || pos0 > self.kv_len {
+        if self.ctx_dirty || count == 0 || pos0 == 0 || pos0 > self.kv_len {
             return Ok(Vec::new());
         }
         let (bs, n, nh, nkv, hd, nf) = (self.block_size, self.n_embd, self.n_head, self.n_head_kv, self.head_dim, self.n_ff);
@@ -425,7 +441,7 @@ impl GpuDspark {
         be.dspark_init_inp(self.scr_anchor_emb.addr(), self.mask_embd.addr(), self.scr_inp.addr(), n, bs, self.mask_stride)?;
 
         // 2. Run the 3 non-causal DSpark transformer layers + output RMS norm (Captured in CUDA Graph)
-        let layers_key = 0x4453_504C_0000_0000u64;
+        let layers_key = self.graph_base();
         be.graph(layers_key, &mut || {
             let pos_ptr = self.scr_meta.addr();
             for il in 0..self.n_layer {
@@ -480,7 +496,7 @@ impl GpuDspark {
                 // One batched target LM head projection for all `count` slots (vs `count` full reads).
                 be.gemvq(target_output, self.scr_hidden.addr() + 4 * n as u64, n, 0, base_logits.addr(), *logits_stride, count)?;
                 let nv = n_vocab.min(w2.rows).min(*logits_stride);
-                let markov_key = 0x4453_504B_2000_0000u64 | (count as u64);
+                let markov_key = self.graph_base() | 0x100 | (count as u64);
                 be.graph(markov_key, &mut || {
                     for step in 0..count {
                         let h_row_addr = self.scr_hidden.addr() + 4 * ((step + 1) * n) as u64;
@@ -510,7 +526,7 @@ impl GpuDspark {
                 })?;
             }
             GpuMarkovHead::HiddenOut { weight, bias } => {
-                let markov_key = 0x4453_504B_0000_0000u64 | (count as u64);
+                let markov_key = self.graph_base() | 0x200 | (count as u64);
                 be.graph(markov_key, &mut || {
                     for step in 0..count {
                         let h_row_addr = self.scr_hidden.addr() + 4 * ((step + 1) * n) as u64;

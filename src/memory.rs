@@ -100,6 +100,7 @@ fn lock_parked_enabled() -> bool {
 }
 
 /// Page-locked ledger tracking Windows hard working-set minimum so `VirtualLock` stays bounded to active locked bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 struct WorkingSetLedger {
     base_min: usize,
@@ -107,6 +108,7 @@ struct WorkingSetLedger {
     applied_min: usize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl WorkingSetLedger {
     const SLACK: usize = 512 << 20;
 
@@ -331,6 +333,11 @@ impl LockedBytes {
         }
         let len = v.len();
         let cap = len.next_multiple_of(PAGE_SIZE);
+        // No RAM to spare: leave the bytes in the ordinary heap (no page-aligned copy, no failed lock attempt).
+        let have_headroom = available_ram().is_none_or(|avail| avail > (cap as u64).saturating_add(LOCK_MIN_SPARAM));
+        if !have_headroom {
+            return Self { inner: LockedInner::Heap(v) };
+        }
         let Ok(layout) = std::alloc::Layout::from_size_align(cap, PAGE_SIZE) else {
             return Self { inner: LockedInner::Heap(v) };
         };
@@ -344,15 +351,14 @@ impl LockedBytes {
                 std::ptr::write_bytes(ptr.as_ptr().add(len), 0, cap - len);
             }
         }
-        let have_headroom = available_ram().is_none_or(|avail| avail > (cap as u64).saturating_add(LOCK_MIN_SPARAM));
-        let locked_len = if have_headroom {
+        let locked_len = {
             #[cfg(windows)]
             unsafe { win_lock::lock_pages(ptr.as_ptr(), cap) }
             #[cfg(target_os = "linux")]
             unsafe { linux_lock::lock_pages(ptr.as_ptr(), cap) }
             #[cfg(not(any(windows, target_os = "linux")))]
             { 0 }
-        } else { 0 };
+        };
         Self { inner: LockedInner::Aligned { ptr, len, cap, locked_len } }
     }
 

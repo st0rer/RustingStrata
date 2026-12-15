@@ -34,14 +34,33 @@ if [[ "$APPLY" -eq 1 ]]; then
         echo "Error: --apply requires root (run with sudo)." >&2
         exit 1
     fi
+    BACKUP="/var/tmp/rustingstrata-tune-backup-$(date +%Y%m%d-%H%M%S).txt"
+    {
+        echo "vm.swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo unknown)"
+        echo "kernel.sched_autogroup_enabled=$(sysctl -n kernel.sched_autogroup_enabled 2>/dev/null || echo unknown)"
+        [[ -r /sys/kernel/mm/transparent_hugepage/enabled ]] && echo "thp.enabled=$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+        [[ -r /sys/kernel/mm/transparent_hugepage/defrag ]] && echo "thp.defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag)"
+    } > "$BACKUP"
+    echo "Saved previous values to $BACKUP"
+
     echo "--- Applying Live Runtime Tunables ---"
-    sysctl -w vm.swappiness=1
+    # ZRAM on CachyOS/DietPi relies on swappiness > 1 to swap cold anonymous pages into compressed RAM; leaving it
+    # at 1 can hurt large-model runs that overflow RAM. FORCE_SWAPPINESS=1 overrides.
+    if swapon --show=NAME,TYPE --noheadings 2>/dev/null | grep -qi zram; then
+        if [[ "${FORCE_SWAPPINESS:-0}" == "1" ]]; then
+            sysctl -w vm.swappiness=1 || true
+        else
+            echo "zram is active: leaving vm.swappiness=$(sysctl -n vm.swappiness) (FORCE_SWAPPINESS=1 to override)"
+        fi
+    else
+        sysctl -w vm.swappiness=1 || true
+    fi
     sysctl -w kernel.sched_autogroup_enabled=0 || true
     if [[ -w /sys/kernel/mm/transparent_hugepage/enabled ]]; then
-        echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+        echo madvise > /sys/kernel/mm/transparent_hugepage/enabled || echo "warn: could not set THP enabled"
     fi
     if [[ -w /sys/kernel/mm/transparent_hugepage/defrag ]]; then
-        echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag || echo madvise > /sys/kernel/mm/transparent_hugepage/defrag
+        (echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag) || (echo madvise > /sys/kernel/mm/transparent_hugepage/defrag) || echo "warn: could not set THP defrag"
     fi
     if command -v cpupower >/dev/null 2>&1; then
         cpupower frequency-set -g performance || true
@@ -49,6 +68,12 @@ if [[ "$APPLY" -eq 1 ]]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
         nvidia-smi -pm 1 || true
     fi
+    echo "--- Readback (verify) ---"
+    echo "vm.swappiness=$(sysctl -n vm.swappiness 2>/dev/null || echo unknown)"
+    echo "kernel.sched_autogroup_enabled=$(sysctl -n kernel.sched_autogroup_enabled 2>/dev/null || echo unknown)"
+    [[ -r /sys/kernel/mm/transparent_hugepage/enabled ]] && echo "thp.enabled=$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+    [[ -r /sys/kernel/mm/transparent_hugepage/defrag ]] && echo "thp.defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag)"
+    echo "Note: these live changes are not persistent; kernel cmdline (below) needs a manual edit and reboot."
 else
     cat <<'EOF'
 

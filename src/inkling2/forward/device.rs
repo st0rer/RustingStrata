@@ -156,20 +156,20 @@ struct PrefillScratch {
 
 impl PrefillScratch {
     /// Bytes `alloc` takes (plus a little for the allocator).
-    fn bytes(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool) -> usize {
+    fn bytes(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool, dspark: bool) -> usize {
         let (kw, n_slot) = (c.n_head_kv * c.head_dim, c.n_slot());
         let rb = 2 * be.kv_words(kw).max(be.kv_words_v(kw));
         let lay = PrefillLayout::at(0, c, rank, max_nt).end as usize;
         let swa = (n_slot * VERIFY_MAX * rb).max(1024);
         let extra = if light { 0 } else {
-            2 * max_nt * rb + 4 * VERIFY_MAX * vocab_rows + 16 * max_nt * c.n_embd + 4 * n_slot * hists(c).1
+            2 * max_nt * rb + 4 * VERIFY_MAX * vocab_rows + if dspark { 16 * max_nt * c.n_embd } else { 256 } + 4 * n_slot * hists(c).1
                 + 4 * n_slot * VERIFY_MAX * (2 * kw + 2 * c.n_embd) + 2 * swa
         };
         lay + 4 * max_nt * c.n_embd + (40 * max_nt * c.n_used).max(1024) + extra + (16 << 20)
     }
 
     /// `light`: only what the routed experts of a layer need (GPU 1 runs nothing else): the attention logs are tiny.
-    fn alloc(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool) -> Result<Self> {
+    fn alloc(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool, dspark: bool) -> Result<Self> {
         let lay0 = PrefillLayout::at(0, c, rank, max_nt);
         let buf = be.alloc(lay0.end as usize)?;
         let p = PrefillLayout::at(buf.addr(), c, rank, max_nt);
@@ -183,7 +183,7 @@ impl PrefillScratch {
         let meta = be.alloc((40 * max_np).max(1024))?;
         let lt = |b: usize| if light { 256 } else { b };
         let logits_buf = be.alloc(lt(4 * VERIFY_MAX * vocab_rows))?;
-        let dspark_buf = be.alloc(lt(4 * 4 * max_nt * c.n_embd))?;
+        let dspark_buf = be.alloc(if dspark && !light { 4 * 4 * max_nt * c.n_embd } else { 256 })?;
         let n_slot = c.n_slot();
         let hist_bak = be.alloc(lt(4 * n_slot * hists(c).1))?;
         let conv_log = be.alloc(lt(4 * n_slot * VERIFY_MAX * (2 * kw + 2 * c.n_embd)))?;
@@ -223,6 +223,8 @@ pub(super) struct Device {
     synced: usize,
     ahead: bool,
     pub dspark_gpu: Option<super::super::dspark_gpu::GpuDspark>,
+    /// The model has a DSpark drafter (GPU or CPU): prefill scratch must keep the feature buffer.
+    has_dspark: bool,
     verify_cur: std::cell::RefCell<Vec<f32>>,
     verify_emb: std::cell::RefCell<Vec<f32>>,
 }
@@ -255,10 +257,10 @@ fn room(d: &mut dev::Dev, need: usize) {
 /// `prepare` keeps. The pool leaves this much (or `--vram-margin`, whichever is larger) free, so the K/V growth of a 16k
 /// prompt finds the room it needs instead of dropping the pool, and the prompt scratch is allocated once instead of
 /// being halved to 256 rows (`prefill_rows`).
-fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize) -> usize {
+fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize, dspark: bool) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
-    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
+    2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false, dspark)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
 }
 
@@ -416,11 +418,11 @@ impl Device {
                         .min(m.max_ctx).max(full);
                     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
                     let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
-                    let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false);
-                    let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true) } else { 0 };
+                    let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false, m.dspark.is_some());
+                    let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true, false) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
-                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank);
+                    let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank, m.dspark.is_some());
                     let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
@@ -474,7 +476,7 @@ impl Device {
                     let be1 = &*d.parts[1].be;
                     let r_scr = be1.alloc(Scratch::at(0, c, rank, 0).end as usize)?;
                     let r_s = Scratch::at(r_scr.addr(), c, rank, 0);
-                    let pf = PrefillScratch::alloc(be1, c, rank, vocab, pf_cap, true).ok();
+                    let pf = PrefillScratch::alloc(be1, c, rank, vocab, pf_cap, true, false).ok();
                     rem = Some(Remote { part: 1, scr: r_scr, s: r_s, pf });
                 }
             }
@@ -494,14 +496,14 @@ impl Device {
                     // The K/V rows to `KV_RESERVE` (or the rows it holds at load, `full`) and the full prefill chunk:
                     // a 16k prompt's growth finds its room. Past that `prepare` rebuilds the pool smaller, so a large
                     // `--ctx` does not take its whole K/V from the experts up front (#173).
-                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank)
+                    state_bytes(&*d.parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank, m.dspark.is_some())
                 };
                 super::pool::Pool::new(m, &mut dev::get().unwrap().lock().unwrap(), &need, runs, state)
             }).flatten();
             // The expert cache takes what is left of the budget as experts miss: on one card it must leave the same
             // floor, or after a few tokens the next CUDA graph (or the K/V growth) finds no room.
             if one_gpu {
-                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank);
+                let state = state_bytes(&*dev::get().unwrap().lock().unwrap().parts[0].be, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_tokens(), m.output.rows, rank, m.dspark.is_some());
                 let mut d = dev::get().unwrap().lock().unwrap();
                 let room = d.parts[0].be.mem_info().map_or(0, |m| m.0).saturating_sub(super::pool::pool_floor(384 << 20, crate::deepseek::mat::dev_margin(), state));
                 let over = d.budget_left().saturating_sub(room);
@@ -514,7 +516,7 @@ impl Device {
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
             let mut dev = Device {
-                layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full,
+                layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, has_dspark: m.dspark.is_some(),
                 rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, dspark_gpu: None,
                 verify_cur: std::cell::RefCell::new(Vec::with_capacity(VERIFY_MAX * c.n_embd)),
                 verify_emb: std::cell::RefCell::new(Vec::with_capacity(c.n_embd)),
@@ -532,7 +534,7 @@ impl Device {
     pub fn init_dspark(&mut self, max_ctx: usize, output_rows: usize, ds: &super::super::dspark::DsparkDrafter) -> Result<()> {
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
-        let full = (2 * (self.synced + 1)).clamp(4096.min(max_ctx), max_ctx).min(32768);
+        let full = max_ctx.min(32768);
         let gpu_ds = super::super::dspark_gpu::GpuDspark::new(be, ds, full, output_rows)?;
         eprintln!("inkling2: DSpark GPU drafter initialized successfully (F16 KV + full CUDA graph in VRAM)");
         self.dspark_gpu = Some(gpu_ds);
@@ -688,7 +690,7 @@ impl Device {
             // ponytail: a rebuild re-uploads the pool (a second or two); a pool that gives back part of its slots
             // would skip that.
             let cap = grown(need_pos + 1, m.max_ctx);
-            let state = state_bytes(&*d.parts[0].be, c, kw, 0, pf_tokens(), m.output.rows, self.rank);
+            let state = state_bytes(&*d.parts[0].be, c, kw, 0, pf_tokens(), m.output.rows, self.rank, m.dspark.is_some());
             let runs = run_order(c).into_iter().filter(|r| need.contains(&r.1)).collect();
             self.pool = super::pool::Pool::new(m, &mut d, &need, runs, state);
             self.all_full = self.rem.is_none() && (0..c.n_layer).all(|ip| self.layers[ip].full_exps.is_some()
@@ -1072,7 +1074,7 @@ impl Device {
         if need_nt < 256 { tries.push(need_nt.max(128)); tries.push(need_nt.max(64)); tries.push(need_nt); }
         let mut last_err = None;
         for cap in tries {
-            match PrefillScratch::alloc(be, c, self.rank, vocab_rows, cap, false) {
+            match PrefillScratch::alloc(be, c, self.rank, vocab_rows, cap, false, self.has_dspark) {
                 Ok(pf) => { self.pf = Some(pf); return Ok(()); }
                 Err(e) => last_err = Some(e),
             }
@@ -1109,7 +1111,7 @@ impl Device {
         if r.pf.as_ref().is_some_and(|pf| pf.max_nt >= need_nt) { return Ok(()); }
         let be1 = &*d.parts[r.part].be;
         if r.pf.is_some() { be1.sync()?; r.pf = None; }
-        r.pf = Some(PrefillScratch::alloc(be1, c, rank, vocab_rows, need_nt.max(pf_tokens()), true)?);
+        r.pf = Some(PrefillScratch::alloc(be1, c, rank, vocab_rows, need_nt.max(pf_tokens()), true, false)?);
         Ok(())
     }
 
@@ -1281,7 +1283,7 @@ impl Device {
                 let d = dev::get().unwrap().lock().unwrap();
                 let be = &*d.parts[0].be;
                 if let Some(ds_gpu) = &mut self.dspark_gpu {
-                    let _ = ds_gpu.inject_subset(be, pos0, nt, nt, dspark_addr);
+                    ds_gpu.inject_subset(be, pos0, nt, nt, dspark_addr)?;
                 }
                 None
             } else {

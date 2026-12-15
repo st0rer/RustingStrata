@@ -865,8 +865,10 @@ template <> struct QI<40> {  // NVFP4, 4 blocks of 36: 4 UE4M3 scales (one per 1
         int s = (sub & 7) >> 1;
         u32 sh = 4 * (sub & 1);
         d = ue4m3(p[s]);
-        uint2 qv = ldu64_cs(p + 4 + 8 * s);
-        lo = lut16h(qv.x, sh, FP4_T); hi = lut16h(qv.y, sh, FP4_T);
+        // Blocks are 36 bytes, so p + 4 + 8*s is only 4-byte aligned (even blocks are 4 mod 8): two 32-bit loads,
+        // never the 8-byte v2 load (misaligned address on half the blocks).
+        u32 lo_w = ldu32_cs(p + 4 + 8 * s), hi_w = ldu32_cs(p + 8 + 8 * s);
+        lo = lut16h(lo_w, sh, FP4_T); hi = lut16h(hi_w, sh, FP4_T);
     }
 };
 template <> __device__ __forceinline__ void deq8<40>(const u8* b, int sub, float* o) {
@@ -7862,8 +7864,9 @@ extern "C" __global__ void dspark_norm_rope(
 ) {
     int h = blockIdx.x;    // head 0..nh-1
     int t = blockIdx.y;    // token 0..nt-1
-    int d = threadIdx.x;   // dimension 0..hd-1
-    if (h >= nh || t >= nt || d >= hd) return;
+    int d = threadIdx.x;   // dimension 0..hd-1 (blockDim.x == hd, a multiple of 32)
+    if (h >= nh || t >= nt) return;
+    if (d >= hd) return;   // never taken when launched with blockDim.x == hd; keeps sh_v/block_sum safe
 
     int eff_pos0 = pos_ptr ? *pos_ptr : pos0;
     int pos = eff_pos0 + t;

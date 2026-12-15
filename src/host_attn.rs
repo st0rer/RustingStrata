@@ -76,7 +76,7 @@ fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize) -> (Vec<f
                 (@g [$($g:literal),*] $ts:tt) => { match grp { $( $g => go!(@t $g $ts), )* _ => None } };
                 (@t $g:literal [$($t:literal),*]) => { match lim.len() { $( $t => Some(unsafe { avx512::chunk_q4::<$g, $t>(a, q, lim, p0, p1) }), )* _ => None } };
             }
-            if let Some(r) = go!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
+            if let Some(r) = go!(1, 2, 3, 4, 5, 6, 7, 8; 1, 2, 3, 4) { return r; }
         }
         if a.hd % 32 == 0 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
             let grp = a.nh / a.nkv;
@@ -89,7 +89,7 @@ fn chunk(a: &HostAttn, q: &[f32], lim: &[usize], p0: usize, p1: usize) -> (Vec<f
                     _ => Some(unsafe { avx2::chunk::<2, $g, $t>(a, q, lim, p0, p1) }),
                 } };
             }
-            if let Some(r) = go2!(1, 2, 4, 6, 8; 1, 2, 3, 4) { return r; }
+            if let Some(r) = go2!(1, 2, 3, 4, 5, 6, 7, 8; 1, 2, 3, 4) { return r; }
         }
     }
     chunk_generic(a, q, lim, p0, p1)

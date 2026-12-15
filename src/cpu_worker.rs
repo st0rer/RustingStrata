@@ -29,6 +29,9 @@ pub const TMAX: usize = 17;
 /// computed, and its weight is dropped (the other weights are not rescaled), as PolyStrata's route tail skip. Experts
 /// in VRAM always run. Process-wide, like `crate::ctx_limit`: set before the model loads.
 static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
+/// Set when the expert pool is pinned one thread per core: `on_pool` must then avoid `rayon::broadcast`,
+/// which waits for every pinned thread (a preempted worker would stall the whole layer).
+pub(crate) static PINNED: AtomicBool = AtomicBool::new(false);
 /// `--tail-renorm` (`STRATA_TAIL_RENORM=1`): rescale surviving experts' weights per token when `--tail-skip`
 /// or `BMASS` drops CPU picks so pre-scale routing weight mass stays constant.
 static TAIL_RENORM: AtomicBool = AtomicBool::new(false);
@@ -85,8 +88,15 @@ pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
 static BMASS_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
 static BMASS_TAU: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static BMASS_MINK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+/// `--parallel` shares one step's expert picks across slots, so speculative BMASS pruning is not allowed there
+/// (set from main when the server resolves its slot count).
+static BMASS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Enable or disable BMASS independent of `STRATA_MOE_BMASS` (false under `--parallel`).
+pub fn set_bmass_allowed(on: bool) { BMASS_ALLOWED.store(on, std::sync::atomic::Ordering::Relaxed); }
 
 fn bmass_enabled(rank: usize) -> bool {
+    if !BMASS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) { return false; }
     let env = *BMASS_ENV.get_or_init(|| std::env::var("STRATA_MOE_BMASS").ok().map(|v| v != "0"));
     env.unwrap_or(rank > 0)
 }
@@ -213,11 +223,18 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes.
+        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes, and one
+        // more pinned core for the coordinator thread (it joins pool.install, so it must not share a worker core).
         let mut threads = rayon::current_num_threads();
-        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
-        let coord_cores = cores.clone();
-        if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        let (cores, coord_cores) = if m.w.g.moe.pin {
+            let budget = n_cores().saturating_sub(1).max(1);
+            let want = threads.min(budget.saturating_sub(1)).max(1);
+            match pin_cores(want + 1) {
+                Some(v) if v.len() >= 2 => { let coord = v[v.len() - 1]; (Some(v[..v.len() - 1].to_vec()), Some(vec![coord])) }
+                _ => (None, None),
+            }
+        } else { (None, None) };
+        if let Some(c) = &cores { threads = c.len(); pin_host(); PINNED.store(true, Ordering::Relaxed); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| {
@@ -624,11 +641,16 @@ fn skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
 }
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
+    let newer = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) > 0;
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
     loop {
         let r = req();
-        if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
+        let s = skip();
+        // A newer seq on the first MoE layer means the GPU already moved to the next forward: leave this layer
+        // even if its own REQ still carries the old seq (a failed forward raised it before dying, #370).
+        if newer(s) { return Some(if r == seq { s } else { r }); }
+        if r == seq || ahead(r) || ahead(s) { return Some(r); }
         if stop.load(Ordering::Relaxed) { return None; }
         if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
     }
@@ -639,9 +661,12 @@ fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &Atom
 /// Qwen3.8-Flash-Next Gyro file (RTX 3060, 6 threads) worker time went from ~10.4 to ~9.1 ms a token. A request
 /// already there skips the broadcast: the threads are still awake from the last layer.
 fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 + Sync, stop: &AtomicBool) -> Option<u32> {
+    let newer = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) > 0;
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let r = req();
-    if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
+    let s = skip();
+    if newer(s) { return Some(if r == seq { s } else { r }); }
+    if r == seq || ahead(r) || ahead(s) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
     let (done, out) = (AtomicBool::new(false), std::sync::Mutex::new(None));
     rayon::broadcast(|ctx| {
         if ctx.index() == 0 {

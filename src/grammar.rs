@@ -225,8 +225,32 @@ impl<'a> Schema<'a> {
             return Ok("value".into());
         }
         if let Some(r) = s.get("$ref").str() {
-            let path = r.strip_prefix('#').with_context(|| format!("response_format: only local $refs work, not {r}"))?;
-            let path = percent_decode(path).with_context(|| format!("response_format: bad percent-encoding in $ref {r}"))?;
+            let raw = r.strip_prefix('#').with_context(|| format!("response_format: only local $refs work, not {r}"))?;
+            // RFC 6901 URI fragment: percent-decode each segment FIRST, then treat '/' as a separator. A %2F inside
+            // a key is part of the key ('a%2Fb' -> key "a/b"), not a nested path; after decoding, re-escape '~' and
+            // '/' as ~0/~1 for Json::pointer, which unescapes them in turn.
+            let mut path = String::with_capacity(raw.len());
+            for (i, seg) in raw.split('/').enumerate() {
+                if i > 0 { path.push('/'); }
+                let d = percent_decode(seg).with_context(|| format!("response_format: bad percent-encoding in $ref {r}"))?;
+                // Unescape RFC 6901 tokens (~1 -> '/', ~0 -> '~') after percent-decoding, then re-escape for
+                // Json::pointer, which does the same unescape again.
+                let mut tok = String::with_capacity(d.len());
+                let mut it = d.chars();
+                while let Some(c) = it.next() {
+                    if c == '~' {
+                        match it.next() {
+                            Some('1') => tok.push('/'),
+                            Some('0') => tok.push('~'),
+                            Some(other) => { tok.push('~'); tok.push(other); }
+                            None => tok.push('~'),
+                        }
+                    } else { tok.push(c); }
+                }
+                for c in tok.chars() {
+                    match c { '~' => path.push_str("~0"), '/' => path.push_str("~1"), c => path.push(c) }
+                }
+            }
             let target = self.root.pointer(&path).with_context(|| format!("response_format: $ref {r} is not in the schema"))?;
             // Keyed by the node, so two spellings of one $ref share its rule.
             if let Some(&(_, i)) = self.refs.iter().find(|(n, _)| std::ptr::eq(*n, target)) { return Ok(format!("s{i}")); }
@@ -287,7 +311,18 @@ impl<'a> Schema<'a> {
     // ponytail: when both `properties` and `additionalProperties` are present, GBNF does not forbid a dynamic entry
     // from repeating a declared key name.
     fn object(&mut self, s: &'a Json) -> anyhow::Result<String> {
-        let req: Vec<&str> = match s.get("required") { Json::List(r) => r.iter().filter_map(Json::str).collect(), _ => vec![] };
+        let req: Vec<&str> = match s.get("required") {
+            Json::List(r) => {
+                let mut v = Vec::with_capacity(r.len());
+                for e in r {
+                    v.push(Json::str(e).with_context(|| "response_format: required entries must be strings")?);
+                }
+                v
+            }
+            Json::Leaf(Value::Null) => vec![],
+            Json::Map(_) => bail!("response_format: required must be an array of strings"),
+            _ => vec![],
+        };
         let add_prop = s.get_opt("additionalProperties").and_then(Json::opt);
         let props = match s.get("properties") {
             Json::Map(p) => p.as_slice(),
@@ -384,6 +419,9 @@ impl<'a> Schema<'a> {
         };
         let min_items = count("minItems")?.unwrap_or(0);
         let max_items = count("maxItems")?;
+        // Bounded so a hostile schema cannot ask GBNF for millions of repeats (huge rule strings / parser stack).
+        ensure!(min_items <= 1024 && max_items.is_none_or(|m| m <= 1024),
+            "response_format: minItems/maxItems above 1024 are not supported");
         if let Some(max) = max_items {
             ensure!(min_items <= max, "response_format: minItems ({min_items}) exceeds maxItems ({max})");
         }

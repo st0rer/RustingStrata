@@ -492,8 +492,9 @@ pub fn mlock_experts_on() -> bool { cfg!(target_os = "linux") && mlock_experts_a
 /// lock lasts until the process exits or `munlock` releases it. A no-op elsewhere.
 #[cfg(target_os = "linux")]
 pub fn mlock(p: usize, n: usize) -> i32 {
-    unsafe extern "C" { fn mlock(addr: *mut std::ffi::c_void, len: usize) -> i32; }
-    unsafe { mlock(p as *mut _, n) }
+    // Same signature as memory.rs's declaration, so the two extern blocks do not clash.
+    unsafe extern "C" { fn mlock(addr: *const std::ffi::c_void, len: usize) -> i32; }
+    unsafe { mlock(p as *const _, n) }
 }
 #[cfg(not(target_os = "linux"))]
 pub fn mlock(_: usize, _: usize) -> i32 { 0 }
@@ -568,7 +569,10 @@ static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
 /// `STRATA_PRELOAD=0`/`1` overrides.
 pub fn fits_ram() -> bool {
-    match std::env::var("STRATA_PRELOAD").ok().as_deref() {
+    // The env var is process-wide and set before load; cache it like the RAM probe (avoids an env lookup on every
+    // Mat::prefetch call of an expert).
+    static PRELOAD_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match PRELOAD_ENV.get_or_init(|| std::env::var("STRATA_PRELOAD").ok()).as_deref() {
         Some("0") => false,
         Some(_) => true,
         None => {

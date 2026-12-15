@@ -1691,6 +1691,16 @@ impl NgramDrafter {
         out
     }
 
+    /// The draft returned by the last `draft`/`draft_with_order` will not be verified as-is (grammar pruned it, or
+    /// another drafter took over): drop its pending statistics so `accept` does not score foreign tokens or put the
+    /// N-gram drafter on a cooldown for tokens the sampler was not allowed to pick. `accept` still records history.
+    pub fn abandon_draft(&mut self) {
+        self.apex_last.clear();
+        self.last_matched_n = 0;
+        self.last_used = None;
+        self.last_draft_len = 0;
+    }
+
     /// Record the tokens accepted in this step (`[sampled, accepted_drafts..]`) and notify the active drafter.
     pub fn accept(&mut self, accepted_tokens: &[u32]) {
         let n_accepted_drafts = accepted_tokens.len().saturating_sub(1);

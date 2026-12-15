@@ -762,7 +762,8 @@ impl Gpu {
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        let turing_i8 = !int8_mma && (maj, min) >= (7, 5) && !mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        // TU116/TU117 lack tensor cores even though mma_fma is false when STRATA_GEMM_TC forces it: keep them on dp4a.
+        let turing_i8 = !int8_mma && (maj, min) >= (7, 5) && !mma_fma && !no_tensor_cores(&name) && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         if turing_i8 { crate::detail!("cuda device {device}: Turing sm_75 INT8 tensor-core prefill GEMM (m8n8k16) enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
@@ -1044,6 +1045,7 @@ impl Gpu {
         if q8.1 == key { return Ok(Some(self.ptr(&q8.0))); }
         let need = n_x * (cols + cols / 8 + cols / 4);
         if q8.0.len() < need {
+            let capturing = self.stream.capture_status()? != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
             // Free the smaller activation cache into the stream pool before growing so short -> long prompt
             // transitions do not briefly require old + new VRAM at once (safe under CUDA graph capture: no sync).
             if q8.0.len() >= 1 << 20 {
@@ -1051,6 +1053,13 @@ impl Gpu {
                 q8.1 = None;
             }
             q8.0 = self.stream.alloc_zeros::<u8>(need)?;
+            q8.1 = None;
+            // Captured graphs keep the old q8 device address in their node arguments; drop them so a replay never
+            // reads/writes freed memory. Outside capture only (graph_clear syncs; during capture the pointer is
+            // recorded against the buffer allocated inside the capture itself).
+            if !capturing {
+                self.graph_clear()?;
+            }
         }
         let xq = self.ptr(&q8.0);
         launch!(self, "quant_q8", cfg((n_x as u32, 1), 256, 0), x, x_stride as i32, xq, cols as i32);
@@ -1147,6 +1156,8 @@ impl Gpu {
                 return Ok(None);
             }
             *buf = self.stream.alloc_zeros::<u8>(need.next_power_of_two())?;
+            // Captured graphs hold the old gemv_xq address in their node arguments: drop them before replay.
+            self.graph_clear()?;
         }
         let ptr = self.ptr(&buf);
         launch!(self, "quant_xq", cfg((nt as u32, 1), 256, 0), x, x_stride as i32, cols as i32, ptr);
@@ -1429,7 +1440,7 @@ impl Backend for Gpu {
     fn mmq(&self, ty: GgmlType) -> bool { (self.i8_gemm || self.dp4a_gemm || self.turing_i8) && self.mmq_on(ty) }
     /// sm_70 runs `mma16816` on CUDA cores (the `__CUDA_ARCH__ < 800` branch in kernels.cu): the same f16 products
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
-    fn volta(&self) -> bool { !self.i8_gemm }
+    fn volta(&self) -> bool { !self.i8_gemm && !self.turing_i8 }
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
         let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
         Ok(Buf::new(self.ptr(&s), s.len(), s))
@@ -1848,20 +1859,29 @@ impl Backend for Gpu {
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
         let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        let (c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         let xq = if xq == 0 && per > 0 && per * nt.min(4) as u32 > self.max_smem {
             self.ensure_gemv_xq(x, x_stride, w.cols, nt)?.unwrap_or(0)
         } else {
             xq
         };
+        if xq == 0 && per > self.max_smem {
+            bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, per);
+        }
         for t0 in (0..nt).step_by(4) {
-            let n = (nt - t0).min(4);
-            let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * n_rows) as u64);
-            let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
-            c.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
-            if c.shared_mem_bytes > self.max_smem { bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, c.shared_mem_bytes); }
-            launch!(self, &kn, c, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+            let chunk = (nt - t0).min(4);
+            // Shared-memory headroom: launch at most max_smem/per tokens per kernel instead of failing the batch.
+            let step = if xq == 0 && per > 0 { ((self.max_smem / per) as usize).max(1).min(chunk) } else { chunk };
+            for sub in (0..chunk).step_by(step) {
+                let n = (chunk - sub).min(step);
+                let t = t0 + sub;
+                let (xt, yt) = (x + 4 * (t * x_stride) as u64, y + 4 * (t * n_rows) as u64);
+                let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t * w.cols) as u64, ((nt - t) * w.cols + t * w.cols / 8) as i64) };
+                let mut cc = c;
+                cc.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
+                launch!(self, &kn, cc, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+            }
         }
         Ok(())
     }
@@ -2181,7 +2201,10 @@ impl Backend for Gpu {
     }
 
     fn dspark_norm_rope(&self, x: u64, norm_w: u64, out: u64, hd: usize, nh: usize, pos0: usize, nt: usize, eps: f32, theta: f32, pos_ptr: u64) -> anyhow::Result<()> {
-        launch!(self, "dspark_norm_rope", cfg((nh as u32, nt as u32), 128, 0), x, norm_w, out, hd as i32, nh as i32, pos0 as i32, nt as i32, eps, theta, pos_ptr);
+        // One thread per head_dim element and block_sum over the whole block: blockDim MUST equal hd (a multiple
+        // of 32), otherwise warps return before __syncthreads or the RMS sums only part of the vector.
+        anyhow::ensure!(hd > 0 && hd <= 256 && hd % 32 == 0, "dspark_norm_rope: head_dim {hd} must be a multiple of 32 and <= 256");
+        launch!(self, "dspark_norm_rope", cfg((nh as u32, nt as u32), hd as u32, 0), x, norm_w, out, hd as i32, nh as i32, pos0 as i32, nt as i32, eps, theta, pos_ptr);
         Ok(())
     }
 

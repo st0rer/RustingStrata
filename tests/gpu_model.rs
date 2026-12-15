@@ -503,7 +503,7 @@ fn hybrid_spec_matches_greedy() {
         let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
         let (mut hybrid, mut row) = (vec![], 0);
         while hybrid.len() < n {
-            let (toks, nx, r) = gm.hybrid_spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
+            let (toks, nx, r) = gm.hybrid_spec_step(t, row, usize::MAX, &mut ops::Sampler::greedy()).unwrap();
             (t, row) = (nx, r);
             hybrid.extend(toks);
         }

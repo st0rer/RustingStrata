@@ -3841,15 +3841,41 @@ impl AsAtomic for PaddedAtomic {
     fn as_atomic(&self) -> &std::sync::atomic::AtomicUsize { &self.0 }
 }
 
+/// One panicking lane marks the dispatch aborted so peers stuck in `claim_down` (waiting for a gate/up task that
+/// will never decrement `left`) leave instead of spinning forever; the first panic is resumed after `on_pool`.
+struct LaneAbort { flag: std::sync::atomic::AtomicBool, payload: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>> }
+impl LaneAbort {
+    fn new() -> Self { Self { flag: std::sync::atomic::AtomicBool::new(false), payload: std::sync::Mutex::new(None) } }
+    fn aborted(&self) -> bool { self.flag.load(std::sync::atomic::Ordering::Acquire) }
+    fn trip(&self, e: Box<dyn std::any::Any + Send>) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        let mut g = self.payload.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() { *g = Some(e); }
+    }
+    fn resume(&self) {
+        if let Some(e) = self.payload.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            std::panic::resume_unwind(e);
+        }
+    }
+}
+
+#[inline]
+fn lane_guard(abort: &LaneAbort, f: impl FnOnce()) {
+    if abort.aborted() { return; }
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) { abort.trip(e); }
+}
+
 /// Claim a chunk from any ready expert, favoring the last expert this worker visited for locality.
 fn claim_down<A: AsAtomic>(
     chunks: &[A],
     cursor: &mut usize,
     per_expert: usize,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> Option<(usize, usize)> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let mut spins = 0u32;
     loop {
+        if abort.load(Acquire) { return None; }
         let mut pending = false;
         for expert in (*cursor..chunks.len()).chain(0..*cursor) {
             let count = chunks[expert].as_atomic();
@@ -3865,7 +3891,7 @@ fn claim_down<A: AsAtomic>(
             }
             pending |= left == usize::MAX;
         }
-        if !pending { return None; }
+        if !pending || abort.load(Acquire) { return None; }
         // The thread finishing that expert's gate/up may have lost its core (more pool threads than free cores):
         // spin ~25us on Haswell (~3ns per pause) before yielding to avoid multi-ms OS preemptions when nearly ready.
         spins += 1;
@@ -3881,7 +3907,8 @@ fn claim_down<A: AsAtomic>(
 fn on_pool(f: impl Fn() + Sync) {
     static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
     let n = rayon::current_num_threads();
-    if n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
+    let pinned = crate::cpu_worker::PINNED.load(std::sync::atomic::Ordering::Relaxed);
+    if !pinned && n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
 }
 
 /// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up row chunks in
@@ -3947,9 +3974,10 @@ impl DecodeExpertScratch {
         let gu_lanes = make_work_lanes(k * ga, n_threads);
         let gu_fallback = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
+        let abort = LaneAbort::new();
         on_pool(|| {
             let (ap, op, aq) = (ap, op, aq);
-            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| {
+            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| lane_guard(&abort, || {
                 let (j, ch) = (i / ga, i % ga);
                 let e = sel[j].0;
                 let (ge, ue) = (gate.expert(e, n), up.expert(e, n));
@@ -3977,9 +4005,9 @@ impl DecodeExpertScratch {
                     }
                     down_chunks[j].store(da, Release);
                 }
-            });
+            }));
             let mut cursor = 0;
-            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((j, ch)) = claim_down(down_chunks, &mut cursor, da, &abort.flag) {
                 let de = down.expert(sel[j].0, n);
                 let x = unsafe { std::slice::from_raw_parts(aq.0.add(j * blocks), blocks) };
                 let s_d = ch * down_rows;
@@ -3987,6 +4015,7 @@ impl DecodeExpertScratch {
                 unsafe { dot_row_range(&de.data, rbd, de.scale, s_d, e_d, x, op.0.add(j * ne), dd, dd2); }
             }
         });
+        abort.resume();
         if !m.loras.is_empty() {
             let name = format!("blk.{il}.ffn_down_exps.weight");
             for (j, &(e, _)) in sel.iter().enumerate() {
@@ -4182,11 +4211,12 @@ impl VerifyExpertScratch {
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         let (toks_all, starts, glens, eids) = (&self.toks[..], &self.starts[..], &self.glens[..], &self.eids[..]);
         let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
+        let abort = LaneAbort::new();
         on_pool(|| {
             let (tp, dp, aqp) = (tp, dp, aqp);
             let mut idx_buf: Vec<usize> = Vec::new();
             let mut xs_buf: Vec<&[Q8K]> = Vec::new();
-            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| {
+            run_work_lanes(&gu_lanes, &gu_fallback, (), |_, i| lane_guard(&abort, || {
                 let (gi, c_idx) = (i / ga, i % ga);
                 let (e, gl, at) = (eids[gi], glens[gi], starts[gi]);
                 let gtoks = &toks_all[at..at + gl];
@@ -4228,9 +4258,9 @@ impl VerifyExpertScratch {
                     }
                     down_chunks[gi].store(da, Release);
                 }
-            });
+            }));
             let mut cursor = 0;
-            while let Some((gi, c_idx)) = claim_down(down_chunks, &mut cursor, da) {
+            while let Some((gi, c_idx)) = claim_down(down_chunks, &mut cursor, da, &abort.flag) {
                 let (e, gl, at) = (eids[gi], glens[gi], starts[gi]);
                 let de = down.expert(e, n);
                 let s_d = c_idx * ch;
@@ -4254,6 +4284,7 @@ impl VerifyExpertScratch {
                 }
             }
         });
+        abort.resume();
         let dtmp = &self.dtmp[..k * ne];
         let out_p = SendPtr(self.out.as_mut_ptr());
         let loc = &self.loc[..k];
@@ -4830,13 +4861,16 @@ mod tests {
 
         let chunks = [AtomicUsize::new(usize::MAX), AtomicUsize::new(2)];
         let mut cursor = 0;
-        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((1, 0)));
-        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((1, 1)));
+        let go = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &go), Some((1, 0)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &go), Some((1, 1)));
 
         chunks[0].store(2, Release);
-        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((0, 0)));
-        assert_eq!(claim_down(&chunks, &mut cursor, 2), Some((0, 1)));
-        assert_eq!(claim_down(&chunks, &mut cursor, 2), None);
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &go), Some((0, 0)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &go), Some((0, 1)));
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &go), None);
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(claim_down(&chunks, &mut cursor, 2, &stop), None);
     }
 
     /// The full offset batches and each tail length give the bits of individual dots.

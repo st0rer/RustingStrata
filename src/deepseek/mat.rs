@@ -1696,6 +1696,12 @@ impl<'a> Mat<'a> {
         m
     }
 
+    /// Whether expert `e` is resident in VRAM right now, without uploading, evicting or touching LRU counts.
+    pub fn expert_resident(&self, e: usize, n_expert: usize) -> bool {
+        let m = self.expert_host(e, n_expert);
+        dev::get().is_some_and(|d| d.lock().unwrap().resident(m.data))
+    }
+
     /// This matrix copied to the GPU for each use (no VRAM cache slot). Unchanged without a GPU.
     pub fn staged(mut self) -> Self {
         if dev::get().is_some() { self.gpu = Some(dev::STAGED); }

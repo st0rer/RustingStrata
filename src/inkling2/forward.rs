@@ -1064,7 +1064,6 @@ impl<'a> Inkling2Model<'a> {
             let tau: f32 = std::env::var("STRATA_BMASS_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20);
             let min_k = std::env::var("STRATA_BMASS_MINK").ok().and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| crate::cpu_worker::tail_skip_rank().max(4));
-            let (share, _) = self.share(&self.cpu_share);
             let mut cnt = vec![0u16; ne];
             let mut bm = vec![0.0f32; ne];
             let mut ws = 1.0f32;
@@ -1083,7 +1082,8 @@ impl<'a> Inkling2Model<'a> {
                     let keep = kept.len() < min_k
                         || cnt[e] >= 2
                         || bm[e] >= tau
-                        || l.gate_up.expert_opt_in(e, ne, share == 0.0, &l.gate_up, l.down.data.len()).gpu.is_some();
+                        // Read-only residency check: expert_opt_in here used to upload/LRU-touch inside BMASS.
+                        || l.gate_up.expert_resident(e, ne);
                     if keep || j < min_k {
                         kept.push((e, w));
                     }

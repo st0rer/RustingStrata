@@ -694,6 +694,7 @@ impl Engine {
         let mb = vram_margins(&self.vram_margin, &self.device)?;
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
+        rusting_strata::cpu_worker::set_bmass_allowed(true);
         rusting_strata::cpu_worker::set_tail_renorm(self.eff_tail_renorm());
         Ok(())
     }
@@ -905,6 +906,7 @@ impl Engine {
             say!("--tail-skip {} and --parallel {parallel}: not supported together, running every expert", self.tail_skip);
         }
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
+        rusting_strata::cpu_worker::set_bmass_allowed(parallel <= 1);
         rusting_strata::cpu_worker::set_tail_renorm(parallel == 1 && self.eff_tail_renorm());
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
@@ -2823,6 +2825,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None => ModelPresets::default(),
             };
             rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
+            rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
             rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
             let base_ctx_explicit = rusting_strata::CTX.load(Relaxed) != 0;
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
@@ -3221,6 +3224,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let eff_ctx_explicit = s.base_ctx_explicit || sticky_has_ctx || preset_has_ctx || one_has_ctx;
                     rusting_strata::CTX.store(if eff_ctx_explicit { load_engine.ctx } else { 0 }, Relaxed);
                     rusting_strata::cpu_worker::set_tail_skip(load_engine.tail_skip);
+                    rusting_strata::cpu_worker::set_bmass_allowed(load_engine.parallel <= 1);
                     rusting_strata::cpu_worker::set_tail_renorm(load_engine.eff_tail_renorm());
                     if !o["device"].is_null() {
                         // SAFETY: between loads, before the next model opens its GPUs.
@@ -4515,13 +4519,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         }
         let toks = match r {
             Runner::Gpu(g) if mtp && g.ngram.is_some() => {
-                let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
+                let cap = g.k.min(n.saturating_sub(out.len() + 1));
+                let (toks, nx, rw) = g.hybrid_spec_step(next, row, cap, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
             Runner::Gpu(g) if mtp => {
                 // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n.saturating_sub(out.len() + 1)) };
+                let cap = g.k.min(n.saturating_sub(out.len() + 1));
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -4539,7 +4544,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 toks
             }
             Runner::Gpu(g) if g.ngram.is_some() => {
-                let (toks, nx) = g.ngram_spec_step(next, smp)?;
+                let cap = g.k.min(n.saturating_sub(out.len() + 1));
+                let (toks, nx) = g.ngram_spec_step(next, cap, smp)?;
                 ahead = Some(nx);
                 toks
             }

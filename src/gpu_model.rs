@@ -1641,8 +1641,12 @@ impl<'a> GpuModel<'a> {
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
-        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), ..Default::default() }).collect();
+        // at its first `save_state`). Slot draft policies start with the same STRATA_MTP_ADAPT state as the model's,
+        // otherwise `use_slot` swaps in a default-enabled policy and the env flag stops applying after slot 1.
+        let draft_enabled = std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0");
+        let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq { ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]),
+            mtp: SeqMtp { policy: DraftPolicy::new(draft_enabled), ..Default::default() },
+            draft_policy: DraftPolicy::new(draft_enabled), ..Default::default() }).collect();
         if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
@@ -1778,7 +1782,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        let draft_policy = DraftPolicy::new(std::env::var_os("STRATA_MTP_ADAPT").is_none_or(|v| v != "0"));
+        let draft_policy = DraftPolicy::new(draft_enabled);
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, sys_mtp_dirty: false, mtp_dirty: false, saved_mtp_dirty: false, cache_ram: 0, cache_eviction_value: std::env::var("STRATA_CACHE_EVICTION").map_or(true, |v| !v.eq_ignore_ascii_case("lru")), park_tick: 0, saved_hits: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, draft_policy, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
@@ -1877,19 +1881,19 @@ impl<'a> GpuModel<'a> {
     pub fn solo_spec_step(&mut self, t: u32, row: usize, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let (has_head, has_ngram) = (self.has_spec_head(), self.ngram.is_some());
         let res = if has_head && has_ngram {
-            let eff = if self.has_dflash() || self.has_ext_draft() { self.k } else { self.k.min(cap) };
+            let eff = self.k.min(cap);
             let saved_k = std::mem::replace(&mut self.k, eff);
-            let r = self.hybrid_spec_step(t, row, smp);
+            let r = self.hybrid_spec_step(t, row, cap, smp);
             self.k = saved_k;
             r?
         } else if has_head {
-            let eff = if self.has_dflash() || self.has_ext_draft() { self.k } else { self.k.min(cap) };
+            let eff = self.k.min(cap);
             let saved_k = std::mem::replace(&mut self.k, eff);
             let r = self.spec_step(t, row, smp);
             self.k = saved_k;
             r?
         } else if has_ngram {
-            let (toks, nx) = self.ngram_spec_step(t, smp)?;
+            let (toks, nx) = self.ngram_spec_step(t, cap, smp)?;
             (toks, nx, 0)
         } else {
             let next = self.step_for_sampler(t, smp)?;
@@ -2900,7 +2904,12 @@ impl<'a> GpuModel<'a> {
         self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram {
-            let Some(victim) = select_parked_victim(&self.parked, self.cache_eviction_value) else { break };
+            // Never pick the entry just parked (index 0) while older entries exist: with hits == 0 it was always the
+            // lowest value score, so a fresh conversation evicted itself in the same call.
+            let victim = if self.parked.len() > 1 {
+                select_parked_victim(&self.parked[1..], self.cache_eviction_value).map(|i| i + 1)
+            } else { Some(0) };
+            let Some(victim) = victim else { break };
             self.parked.remove(victim);
         }
     }
@@ -3745,7 +3754,7 @@ impl<'a> GpuModel<'a> {
     /// Parallel block-diffusion speculative step using DFlash: generates `b_len - 1` draft tokens in one forward pass
     /// over `6` DFlash layers, verifies all `b_len` tokens `[t, d_1..]` on the target model in parallel, and
     /// preserves lossless output (`--temp 0` greedy / `--temp > 0` Leviathan residual rejection sampling).
-    pub fn dflash_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+    pub fn dflash_spec_step(&mut self, t: u32, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         static DFLASH_BLOCK_OV: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
             std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|s| s.parse::<usize>().ok())
         });
@@ -3760,7 +3769,7 @@ impl<'a> GpuModel<'a> {
                 None => df.cur_block.get().min(self.k + 1),
             };
             blk.clamp(2, df.cfg.block_size) - 1
-        }).min(cap_delta).min(self.tmax() - 1);
+        }).min(cap_delta).min(self.tmax() - 1).min(cap);
         let k_eff = self.ctx.saturating_sub(self.pos + 1).min(max_k);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().dflash.is_none() {
             let t_step = std::time::Instant::now();
@@ -3896,7 +3905,9 @@ impl<'a> GpuModel<'a> {
             }).collect()
         };
         let mut k_keep = smp.prune_drafts(&toks[1..]);
-        if ov.is_none() && !q_dists.is_empty() && k_keep > 0 {
+        if ov.is_none() && k_keep > 0 {
+            // Greedy (temp 0) has no distributions: plan_parallel_keep falls back to the positional acceptance
+            // curve, so the verification width still adapts to the measured verify slope.
             k_keep = k_keep.min(self.draft_policy.plan_parallel_keep(&confs[..k_keep]));
         }
         let t_ver = std::time::Instant::now();
@@ -3993,9 +4004,9 @@ impl<'a> GpuModel<'a> {
     /// Speculative decode using a standalone external causal LM draft model (`--draft-model <model.gguf>`,
     /// e.g. `nvidia/Qwen3.5-4B-Qwen3.8-27B-Draft`). Preserves exact lossless output for both `--temp 0` (greedy)
     /// and `--temp > 0` (Leviathan residual rejection sampling).
-    pub fn ext_draft_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+    pub fn ext_draft_spec_step(&mut self, t: u32, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         let cap_delta = if self.has_delta() { self.nsnap } else { self.tmax() - 1 };
-        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1);
+        let k_eff = self.ctx.saturating_sub(self.pos + 1).min(self.k).min(cap_delta).min(self.tmax() - 1).min(cap);
         if k_eff == 0 || self.rope_offset != 0 || self.tail().ext_draft.is_none() {
             let next = self.step_for_sampler(t, smp)?;
             return Ok((vec![t], next, 0));
@@ -4060,11 +4071,10 @@ impl<'a> GpuModel<'a> {
             ed.saved_ids.extend_from_slice(&pend);
             ed.save_state()?;
             for i in 1..k_plan {
-                if policy.should_continue(i, None, p_exp, p_surv, true).is_none() { break; }
                 let prev_d = toks[i];
                 if greedy {
-                    let di = ed.step_greedy(prev_d)?;
                     let Some((ne, ns)) = policy.should_continue(i, None, p_exp, p_surv, true) else { break; };
+                    let di = ed.step_greedy(prev_d)?;
                     (p_exp, p_surv) = (ne, ns);
                     toks.push(di);
                     confs.push(None);
@@ -4133,10 +4143,10 @@ impl<'a> GpuModel<'a> {
     /// main model rejects (`rollback`). Greedy equals plain `step` decoding; sampling keeps the exact target distribution.
     pub fn spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
         if self.tail().dflash.is_some() {
-            return self.dflash_spec_step(t, smp);
+            return self.dflash_spec_step(t, usize::MAX, smp);
         }
         if self.tail().ext_draft.is_some() {
-            return self.ext_draft_spec_step(t, smp);
+            return self.ext_draft_spec_step(t, usize::MAX, smp);
         }
         let k = self.k;
         // No usable draft head (image prompt dropped it, or concurrent `step_rows` desynced this slot's head): plain steps.
@@ -4226,21 +4236,25 @@ impl<'a> GpuModel<'a> {
     /// Hybrid speculative decode combining context suffix/N-gram bursts (`NgramDrafter`) with DFlash / MTP / EAGLE3 drafting:
     /// uses zero-cost high-confidence suffix bursts when matched, falls back to `dflash_spec_step` / `spec_step` on misses,
     /// keeps DFlash KV / `MtpHead` synchronized across N-gram steps, and feeds verified tokens back into `NgramDrafter`.
-    pub fn hybrid_spec_step(&mut self, t: u32, row: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
-        let max_draft = if self.has_delta() {
+    pub fn hybrid_spec_step(&mut self, t: u32, row: usize, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32, usize)> {
+        let max_draft = (if self.has_delta() {
             self.nsnap
         } else {
-            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max).min(self.tmax() - 1)
-        };
+            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max)
+        }).min(self.tmax() - 1).min(cap);
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         if self.tail().dflash.is_some() {
             let (mut draft, order) = match self.ngram.as_mut() {
                 Some(ng) if room > 0 => ng.draft_with_order(t, room),
                 _ => (Vec::new(), 0),
             };
-            draft.truncate(smp.prune_drafts(&draft));
+            let pruned = smp.prune_drafts(&draft);
+            if pruned < draft.len() || draft.is_empty() {
+                if let Some(ng) = self.ngram.as_mut() { ng.abandon_draft(); }
+            }
+            draft.truncate(pruned);
             // Only bypass DFlash when suffix/ngram has a full-block match (`len >= 14 && order >= 8`).
-            let strong = draft.len() >= 14 && order >= 8;
+            let strong = draft.len() >= 14 && order >= 8 && pruned == draft.len();
             if strong {
                 self.dflash_commit_ctx()?;
                 let m = draft.len();
@@ -4262,7 +4276,10 @@ impl<'a> GpuModel<'a> {
                 }
                 return Ok((toks, next, n));
             }
-            let (toks, next, rw) = self.dflash_spec_step(t, smp)?;
+            // DFlash takes over: drop the N-gram draft's pending statistics so its accept() does not score
+            // DFlash's tokens against apex_last or move the N-gram adaptive table.
+            if let Some(ng) = self.ngram.as_mut() { ng.abandon_draft(); }
+            let (toks, next, rw) = self.dflash_spec_step(t, cap, smp)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
@@ -4270,7 +4287,11 @@ impl<'a> GpuModel<'a> {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
         };
-        draft.truncate(smp.prune_drafts(&draft));
+        let pruned = smp.prune_drafts(&draft);
+        if pruned < draft.len() || draft.is_empty() {
+            if let Some(ng) = self.ngram.as_mut() { ng.abandon_draft(); }
+        }
+        draft.truncate(pruned);
         if draft.is_empty() {
             let (toks, next, rw) = self.spec_step(t, row, smp)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
@@ -4297,7 +4318,7 @@ impl<'a> GpuModel<'a> {
             }
             return Ok((toks, next, n));
         }
-        if self.tail().mtp.is_none() || self.tail().mtp_dirty { let (toks, next) = self.ngram_spec_step(t, smp)?; return Ok((toks, next, 0)); }
+        if self.tail().mtp.is_none() || self.tail().mtp_dirty { let (toks, next) = self.ngram_spec_step(t, cap, smp)?; return Ok((toks, next, 0)); }
         // Advance the draft head over [pend.., t] using previous main hidden states before `verify` overwrites them.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         let mut first = std::mem::take(&mut h.pend);
@@ -4323,7 +4344,9 @@ impl<'a> GpuModel<'a> {
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
-        h.policy.observe_round(nt_ver, ver_ms, n, m, &[]);
+        // The verified draft came from the N-gram drafter, not from the MTP head: record only the verification
+        // cost for the MTP policy, never its positional acceptance (different distribution) or confidence bins.
+        h.policy.observe_round(nt_ver, ver_ms, 0, 0, &[]);
         toks.truncate(n + 1);
         if let Some(ng) = self.ngram.as_mut() {
             ng.observe_verify_cost(nt_ver, ver_ms);
@@ -4336,18 +4359,22 @@ impl<'a> GpuModel<'a> {
     /// When no N-gram match is found (`draft.is_empty()`), executes a normal 1-token decode step (`step_greedy` or `step`)
     /// with zero GPU overhead. When `m > 0` draft tokens are proposed, verifies `[t, draft..]` in a single pass and
     /// rolls back any rejected suffix via `rollback_tokens`.
-    pub fn ngram_spec_step(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32)> {
+    pub fn ngram_spec_step(&mut self, t: u32, cap: usize, smp: &mut Sampler) -> anyhow::Result<(Vec<u32>, u32)> {
         let max_draft = if self.has_delta() && self.nsnap == 0 {
             0
         } else {
-            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1)
+            self.ngram.as_ref().map_or(self.k, |ng| ng.cfg.draft_max.max(self.k)).min(self.tmax() - 1).min(cap)
         };
         let room = self.ctx.saturating_sub(self.pos + 1).min(max_draft);
         let mut draft = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft(t, room),
             _ => Vec::new(),
         };
-        draft.truncate(smp.prune_drafts(&draft));
+        let pruned = smp.prune_drafts(&draft);
+        if pruned < draft.len() {
+            if let Some(ng) = self.ngram.as_mut() { ng.abandon_draft(); }
+        }
+        draft.truncate(pruned);
         if draft.is_empty() {
             let t_step = std::time::Instant::now();
             let next = self.step_for_sampler(t, smp)?;
