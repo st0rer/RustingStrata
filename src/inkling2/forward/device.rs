@@ -158,7 +158,7 @@ impl PrefillScratch {
     /// Bytes `alloc` takes (plus a little for the allocator).
     fn bytes(be: &dyn Backend, c: &Inkling2Config, rank: usize, vocab_rows: usize, max_nt: usize, light: bool, dspark: bool) -> usize {
         let (kw, n_slot) = (c.n_head_kv * c.head_dim, c.n_slot());
-        let rb = 2 * be.kv_words(kw).max(be.kv_words_v(kw));
+        let rb = 2 * be.kv_words(kw, c.head_dim).max(be.kv_words_v(kw, c.head_dim));
         let lay = PrefillLayout::at(0, c, rank, max_nt).end as usize;
         let swa = (n_slot * VERIFY_MAX * rb).max(1024);
         let extra = if light { 0 } else {
@@ -176,7 +176,7 @@ impl PrefillScratch {
         let acc_buf = be.alloc(4 * max_nt * c.n_embd)?;
         let kw = c.n_head_kv * c.head_dim;
         // Row bytes of the wider side: the scratch holds K rows or V rows, each at its own stride.
-        let rb = 2 * be.kv_words(kw).max(be.kv_words_v(kw));
+        let rb = 2 * be.kv_words(kw, c.head_dim).max(be.kv_words_v(kw, c.head_dim));
         let kv_bytes = if light { 256 } else { max_nt * rb };
         let (kc_tmp, vc_tmp) = (be.alloc(kv_bytes)?, be.alloc(kv_bytes)?);
         let max_np = max_nt * c.n_used;
@@ -244,8 +244,13 @@ const KV_RESERVE: usize = 16384;
 
 fn grown(need: usize, max_ctx: usize) -> usize { (need + need / 4).next_multiple_of(1024).min(max_ctx) }
 
-/// Free expert slots until `need` bytes of VRAM are free.
+/// The `--vram-margin` the backend holds free on GPU 0, which what the forward allocates later has to leave alone:
+/// 0 when the flag was not given (the margin only sized the pool then).
+fn margin_held() -> usize { if crate::backend::margin_floor() { crate::deepseek::mat::dev_margin() } else { 0 } }
+
+/// Frees expert cache entries until `need` bytes are free on GPU 0 above the margin the backend holds.
 fn room(d: &mut dev::Dev, need: usize) {
+    let need = need + margin_held();
     let free = d.parts[0].be.mem_info().map_or(0, |m| m.0);
     if free < need { d.release(0, need - free); }
 }
@@ -259,7 +264,7 @@ fn room(d: &mut dev::Dev, need: usize) {
 /// being halved to 256 rows (`prefill_rows`).
 fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt: usize, vocab_rows: usize, rank: usize, dspark: bool) -> usize {
     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-    let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
+    let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw, c.head_dim);
     2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false, dspark)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
 }
@@ -344,21 +349,32 @@ impl Device {
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
         let (c, pos) = (&m.cfg, m.toks.len());
         let off = std::env::var("STRATA_DS_DEVICE").is_ok_and(|v| v == "0") || m.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
-        if off || c.n_conv > 8 || 128 % c.head_dim != 0 || m.loops.is_empty() { return None; }
+        let decline = |why: &str| crate::detail!("inkling2: device path declined ({why}); the tokens run as prompt chunks do");
+        if off { return None; }
+        if c.n_conv > 8 { decline(&format!("n_conv {}", c.n_conv)); return None; }
+        if 128 % c.head_dim != 0 { decline(&format!("head_dim {}", c.head_dim)); return None; }
+        if m.loops.is_empty() { decline("no core loop"); return None; }
         let rank = m.loops[0].down[0].len() / (2 * c.n_embd);
-        if !shapes_fit(m, rank) { return None; }
+        if !shapes_fit(m, rank) { decline("shapes the kernels do not take"); return None; }
         let (kw, nr, ext) = (c.n_head_kv * c.head_dim, c.n_rel, c.rel_extent);
         let full = (2 * (pos + 1)).clamp(4096.min(m.max_ctx), m.max_ctx);
         {
-            let mut d = dev::get()?.lock().unwrap();
+            let Some(g) = dev::get() else { decline("no GPU pool (STRATA_DS_GPU=0?)"); return None };
+            let mut d = g.lock().unwrap();
             // Local patch: several GPUs are fine as long as the plain weights are on GPU 0 (see STRATA_DS_PLAIN_FIRST); the
             // experts that live on another GPU run as a third share in `layer`.
             let dense = |x: &Mat| !x.host_only() && d.on_first(x);
-            if !dense(&m.output) || !m.layers.iter().all(|l| {
-                [l.wq, l.wk, l.wv, l.wo, l.gate, l.rel, l.sink].iter().chain(l.conv_proj.iter().flatten()).all(dense)
-            }) { return None; }
+            if !dense(&m.output) { decline("the output head is not in VRAM"); return None; }
+            if let Some((ip, name)) = m.layers.iter().enumerate().find_map(|(ip, l)| {
+                let bad = [("wq", &l.wq), ("wk", &l.wk), ("wv", &l.wv), ("wo", &l.wo), ("gate", &l.gate), ("rel", &l.rel), ("sink", &l.sink)]
+                    .into_iter().find(|(_, x)| !dense(x)).map(|(n, _)| n)
+                    .or(l.conv_proj.iter().flatten().find(|x| !dense(x)).map(|_| "conv_proj"));
+                bad.map(|n| (ip, n))
+            }) {
+                decline(&format!("layer {ip} weight {name} is not in VRAM")); return None;
+            }
             let rows: usize = (0..c.n_slot()).map(|il| if c.swa[layer_of(c, il)] { c.n_swa } else { full }).sum();
-            let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw);
+            let kv_bytes = 2 * rows * d.parts[0].be.kv_row_words(kw, c.head_dim);
             room(&mut d, kv_bytes + sc_bytes(c, full) + Scratch::at(0, c, rank, m.output.rows).end as usize + (512 << 20));
         }
         let made = (|| -> Result<Self> {
@@ -381,7 +397,7 @@ impl Device {
                 let loops = m.loops.iter().map(|l| {
                     Ok(DLoop { msg_query: up(be, &l.msg_query)?, down: half(&l.down)?, gain: half(&l.gain)?, forget: half(&l.forget)? })
                 }).collect::<Result<Vec<_>>>()?;
-                let (kwk, kwv) = (be.kv_words(kw), be.kv_words_v(kw));
+                let (kwk, kwv) = (be.kv_words(kw, c.head_dim), be.kv_words_v(kw, c.head_dim));
                 let slots = (0..c.n_slot()).map(|il| {
                     let rows = if c.swa[layer_of(c, il)] { c.n_swa } else { full };
                     Ok(DSlot { k: be.alloc(2 * rows * kwk)?, v: be.alloc(2 * rows * kwv)?, hist: be.zeros::<f32>(hists(c).1)?, cap: rows })
@@ -417,13 +433,13 @@ impl Device {
                     let kv_rows = std::env::var("STRATA_DS_KV_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(m.max_ctx)
                         .min(m.max_ctx).max(full);
                     let n_att = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
-                    let kv = 4 * n_att * kv_rows * be0.kv_words(kw) + sc_bytes(c, kv_rows);
+                    let kv = 4 * n_att * kv_rows * be0.kv_words(kw, c.head_dim) + sc_bytes(c, kv_rows);
                     let pf0 = PrefillScratch::bytes(be0, c, rank, vocab, pf_cap, false, m.dspark.is_some());
                     let pf1 = if n_parts > 1 { PrefillScratch::bytes(&*d.parts[1].be, c, rank, vocab, pf_cap, true, false) } else { 0 };
                     // One card keeps the floor the pool keeps (`pool_floor` of `state_bytes`): with 384 MB the decode
                     // graph ran out of memory under --fixed-experts on 12 GB. The KV/prefill reserve is for the two-card plan.
                     let state = state_bytes(be0, c, kw, m.max_ctx.min(full.max(KV_RESERVE)), pf_cap, vocab, rank, m.dspark.is_some());
-                    let res0 = if n_parts > 1 { f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
+                    let res0 = if n_parts > 1 { margin_held() + f_res + pf0 + kv } else { super::pool::pool_floor(f_res, crate::deepseek::mat::dev_margin(), state) };
                     (res0, (192 << 20) + pf1 + Scratch::at(0, c, rank, 0).end as usize)
                 };
                 let key = |s: &[u8]| Some((s.as_ptr() as usize, s.len()));
@@ -510,6 +526,7 @@ impl Device {
                 d.parts[0].budget = d.parts[0].budget.saturating_sub(over);
             }
             let all_full = rem.is_none() && (0..c.n_layer).all(|ip| layers[ip].full_exps.is_some() || pool.as_ref().is_some_and(|p| p.layer(ip).is_some()));
+            crate::detail!("inkling2: device path on: expert slabs {n_full}/{}, pool {}, everything on device: {}", n_full, pool.is_some(), all_full);
             let core = c.loop_end - c.loop_start;
             let seg_graph = rem.is_some() && std::env::var_os("STRATA_DS_NO_SEG_GRAPH").is_none()
                 && layers.iter().all(|l| l.full_exps.is_some())
@@ -541,6 +558,7 @@ impl Device {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn dspark_draft(
         &mut self,
         output_gpu: u32,
@@ -578,7 +596,7 @@ impl Device {
         let be = &*d.parts[0].be;
         let len = hists(c).1;
         let kw = c.n_head_kv * c.head_dim;
-        let (swa_k, swa_v) = (c.n_swa * be.kv_words(kw), c.n_swa * be.kv_words_v(kw));
+        let (swa_k, swa_v) = (c.n_swa * be.kv_words(kw, c.head_dim), c.n_swa * be.kv_words_v(kw, c.head_dim));
         let mut dev_hist = Vec::with_capacity(self.slots.len());
         let mut dev_swa = Vec::with_capacity(self.slots.len());
         for (il, ds) in self.slots.iter().enumerate() {
@@ -623,7 +641,7 @@ impl Device {
         let mut d = dev::get().unwrap().lock().unwrap();
         // The pooled layers, when the pool went for the K/V rows: it comes back smaller once they are in.
         let mut rebuild: Option<Vec<usize>> = None;
-        let (kwk, kwv) = (d.parts[0].be.kv_words(kw), d.parts[0].be.kv_words_v(kw));
+        let (kwk, kwv) = (d.parts[0].be.kv_words(kw, c.head_dim), d.parts[0].be.kv_words_v(kw, c.head_dim));
         let full_cap = self.slots.iter().enumerate().find(|&(il, _)| !c.swa[layer_of(c, il)]).map(|(_, s)| s.cap);
         if let Some(cap) = full_cap && need > cap {
             let new_cap = grown(need, m.max_ctx);
@@ -631,6 +649,8 @@ impl Device {
             // The margin is the one of `new`: the prompt scratch and the graphs of the reply come after this.
             let bytes = 2 * n * new_cap * (kwk + kwv) + sc_bytes(c, new_cap) + (512 << 20);
             room(&mut d, bytes);
+            // Free above the margin, as `room` counts it: the backend refuses what would cut into the margin.
+            let bytes = bytes + margin_held();
             // The expert cache was not enough: whole layers of experts go, the last loaded first. Their experts
             // then run through the expert cache or on the CPU, which costs less than a model without its device state.
             let free = |d: &dev::Dev| d.parts[0].be.mem_info().map_or(0, |m| m.0);
@@ -732,7 +752,7 @@ impl Device {
     pub(super) fn to_host(&mut self, c: &Inkling2Config, layers: &[Layer], slots: &mut [Slot], pos: usize, max_ctx: usize) {
         if !self.ahead { return; }
         assert!(crate::cuda::kv_mode() == 0 || self.synced == pos,
-            "the card has no room for the K/V cache, and a quantized KV cache (--kv q8/q4/q2) cannot move to the CPU: run with a smaller --ctx");
+            "the GPU prefill failed (no room for the K/V cache, or the device was lost), and a quantized KV cache (--kv q8/q4/q2) cannot move to the CPU: if there was no room, run with a smaller --ctx");
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
         let (hd, (at, len)) = (c.head_dim, hists(c));
@@ -779,11 +799,16 @@ impl Device {
             if last != 0 && last != key { be.graph_drop(last)?; }
             if !self.seg_graph {
                 be.graph(key, &mut || {
+                    let prof = std::env::var_os("STRATA_DS_PROF").is_some() && !be.capturing();
+                    let mut tt = std::time::Instant::now();
                     let mut nb = 0usize;
                     for il in 0..c.loop_start {
                         self.layer_attn(be, &d, m, il, il, false, pos, true, &mut nb)?;
+                        if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                         self.layer_ffn_gpu(be, m, il, il)?;
+                        if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                     }
+                    if prof { be.sync()?; m.lap(0, tt); tt = std::time::Instant::now(); }
                     be.dtod(&self.scr, (self.s.cur - o) as usize, &self.scr, (self.s.prelude - o) as usize, 4 * n)?;
                     let n_pre = nb;
                     for pass in 0..c.loop_count {
@@ -797,6 +822,7 @@ impl Device {
                             be.dtod(&self.scr, (s.prelude - o) as usize, &self.scr, (s.cur - o) as usize, 4 * n)?;
                             nb = n_pre;
                         }
+                        let pt = tt;
                         for ip in c.loop_start..c.loop_end {
                             let il = if pass == 0 { ip } else { c.n_layer + (pass - 1) * core + ip - c.loop_start };
                             if pass > 0 {
@@ -804,17 +830,24 @@ impl Device {
                                 be.ink_mix(s.bank, n_bank, s.outb, self.loops[ip - c.loop_start].msg_query.addr(), 4, s.msg, n)?;
                             }
                             self.layer_attn(be, &d, m, il, ip, pass > 0, pos, true, &mut nb)?;
+                            if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                             self.layer_ffn_gpu(be, m, il, ip)?;
+                            if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                         }
+                        if prof { m.lap(1 + pass, pt); }
                     }
                     for il in c.loop_end..c.n_layer {
                         self.layer_attn(be, &d, m, il, il, false, pos, true, &mut nb)?;
+                        if prof { be.sync()?; m.lap(8, tt); tt = std::time::Instant::now(); }
                         self.layer_ffn_gpu(be, m, il, il)?;
+                        if prof { be.sync()?; m.lap(9, tt); tt = std::time::Instant::now(); }
                     }
-                    self.finish_logits(be, &d, m, nb, !argmax)?;
+                    if prof { be.sync()?; m.lap(4, tt); tt = std::time::Instant::now(); }
+                    self.finish_logits(be, &d, m, nb, false)?;
                     if argmax {
                         be.argmax_rows(self.s.logits, c.n_vocab, 1, self.s.amax)?;
                     }
+                    if prof { be.sync()?; m.lap(7, tt); }
                     Ok(())
                 })?;
             } else {
@@ -1019,7 +1052,7 @@ impl Device {
         if self.all_full || self.seg_graph {
             let t = std::time::Instant::now();
             let (logits, _) = self.step_fast(m, tok, false);
-            m.lap(7, t);
+            m.lap(10, t);
             return logits;
         }
         let nb = self.step_layers(m, tok);
@@ -1043,7 +1076,7 @@ impl Device {
         if self.all_full || self.seg_graph {
             let t = std::time::Instant::now();
             let (_, id) = self.step_fast(m, tok, true);
-            m.lap(7, t);
+            m.lap(10, t);
             return id;
         }
         let nb = self.step_layers(m, tok);
@@ -1084,6 +1117,7 @@ impl Device {
 
     /// Determine and pre-allocate the largest GPU prefill scratch capacity that fits in VRAM,
     /// up to `want_chunk` (clamped to `seq_len`). Falls back gracefully down to 256.
+    #[allow(dead_code)]
     pub(super) fn ensure_pf_chunk(&mut self, m: &Inkling2Model, want_chunk: usize, seq_len: usize) -> usize {
         let d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
@@ -1331,6 +1365,7 @@ impl Device {
         Ok((logits, feats))
     }
 
+    #[allow(dead_code)]
     pub(super) fn verify_forward_argmax(
         &mut self,
         m: &Inkling2Model,
@@ -1490,7 +1525,7 @@ impl Device {
         }
         let c = &m.cfg;
         let (n, kw, hm) = (c.n_embd, c.n_head_kv * c.head_dim, c.n_conv - 1);
-        let (rk, rv) = (2 * be.kv_words(kw), 2 * be.kv_words_v(kw));
+        let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
         // Commit the accepted SWA keys/values from swa_log into the ring buffers:
         if keep > 0 {
             for (il, ds) in self.slots.iter().enumerate() {
@@ -1513,6 +1548,9 @@ impl Device {
         let conv_widths = [kw, kw, n, n];
         let log_slot_bytes = 4 * VERIFY_MAX * (2 * kw + 2 * n);
         let log_offs = [0, 4 * VERIFY_MAX * kw, 4 * VERIFY_MAX * 2 * kw, 4 * VERIFY_MAX * (2 * kw + n)];
+        let d = dev::get().unwrap().lock().unwrap();
+        let be = &*d.parts[0].be;
+        let pf = self.pf.as_ref().unwrap();
         for (il, ds) in self.slots.iter().enumerate() {
             let bak_base = il * 4 * h_total;
             let log_base = il * log_slot_bytes;
@@ -1644,7 +1682,7 @@ impl Device {
             be.ink_conv_batch(p.k, l.convs[0].addr(), taps[0], hist(0), p.k2, kw, nc, hd, nt)?;
             be.ink_conv_batch(p.v, l.convs[1].addr(), taps[1], hist(1), p.v2, kw, nc, hd, nt)?;
             let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
-            let (rk, rv) = (2 * be.kv_words(kw), 2 * be.kv_words_v(kw));
+            let (rk, rv) = (2 * be.kv_words(kw, c.head_dim), 2 * be.kv_words_v(kw, c.head_dim));
             be.ink_clip_n(p.q, l.q_clip.addr(), hd, nh, nt, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             be.ink_clip_n(p.r, l.rel_clip.addr(), nr, nh, nt, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos0, log_alpha, c.log_floor)?;
             if verify_mode {

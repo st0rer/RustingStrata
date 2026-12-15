@@ -8,6 +8,7 @@ use super::Inkling2Config;
 use crate::deepseek::mat::{Mat, matvec_many, matvec_many_cpu, matvec_many_opt, matvec_rows, matvec_rows_many, matvec_rows_sets, situ_chunk, situ_experts};
 use crate::deepseek::ops::{rms_norm, rms_norm_w};
 use crate::gguf::Gguf;
+use crate::gpu_model::DraftGate;
 use crate::quant::GgmlType;
 use crate::weights::dot;
 use anyhow::{Context, Result, ensure};
@@ -121,100 +122,8 @@ pub struct Inkling2Model<'a> {
     pub spec_draft_max: usize,
     /// Speculative decoding stats: `(drafts_proposed, drafts_accepted)`.
     pub drafts: (usize, usize),
-    emb_scratch: std::cell::RefCell<Vec<f32>>,
     /// DSpark's draft length, following its acceptance.
     ds_gate: DraftGate,
-}
-
-/// Adaptive DSpark draft horizon: combines fast per-verify step feedback with online EMA acceptance &
-/// verify-cost ratios (`E[accepted] / t(T)` calibrated online per machine/model, inspired by Veltra ApexCalib).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DraftGate {
-    len: usize,
-    pause: usize,
-    obs: u32,
-    acc: [f64; 16],
-    cost: [f64; 17],
-    ms1: f64,
-}
-
-impl Default for DraftGate {
-    fn default() -> Self {
-        Self {
-            len: 0,
-            pause: 0,
-            obs: 0,
-            acc: [0.90; 16],
-            cost: [
-                0.0, 1.00, 1.37, 1.69, 2.06, 2.46, 2.91, 3.37, 3.64,
-                4.08, 4.46, 4.95, 5.28, 5.75, 6.06, 6.66, 7.10,
-            ],
-            ms1: 0.0,
-        }
-    }
-}
-
-impl DraftGate {
-    const PAUSE: usize = 16;
-
-    /// Tokens to draft this step, at most `max` (0: step without a draft).
-    fn take(&mut self, max: usize) -> usize {
-        if self.pause > 0 { self.pause -= 1; return 0; }
-        if self.len == 0 { self.len = max; }
-        self.len.min(max)
-    }
-
-    /// Observe wall-clock duration of a `T`-token verify pass to calibrate `cost[T] = t(T) / t(1)`.
-    fn observe_cost(&mut self, nt: usize, ms: f64) {
-        if ms <= 0.0 || nt == 0 || nt >= self.cost.len() { return; }
-        if nt == 1 {
-            self.ms1 = if self.ms1 > 0.0 { 0.9 * self.ms1 + 0.1 * ms } else { ms };
-            return;
-        }
-        if self.ms1 <= 0.0 { return; }
-        let ratio = (ms / self.ms1).clamp(0.7 * self.cost[nt], 1.4 * self.cost[nt]);
-        self.cost[nt] = (0.92 * self.cost[nt] + 0.08 * ratio).max(1.0);
-    }
-
-    /// `accepted` of `drafted` draft tokens were taken.
-    fn feedback(&mut self, drafted: usize, accepted: usize, max: usize) {
-        if drafted == 0 { return; }
-        self.obs = self.obs.saturating_add(1);
-        for step in 0..drafted.min(self.acc.len()) {
-            let hit = if step < accepted { 1.0 } else { 0.0 };
-            self.acc[step] = 0.85 * self.acc[step] + 0.15 * hit;
-            if step >= accepted { break; }
-        }
-        if self.obs < 12 {
-            if accepted == drafted { self.len = (drafted + 1).min(max); }
-            else if accepted == 0 && drafted == 1 { (self.len, self.pause) = (1, Self::PAUSE); }
-            else if accepted == 0 { self.len = drafted - 1; }
-            return;
-        }
-        // After warmup: maximize expected accepted tokens (+1 bonus) per unit of relative verify cost.
-        let mut prod = 1.0;
-        let mut expected = 1.0;
-        let base_gain = 1.0 / self.cost[1];
-        let mut best_gain = base_gain;
-        let mut best_k = 0usize;
-        let hi = max.min(self.cost.len() - 2).min(self.acc.len());
-        for k in 1..=hi {
-            prod *= self.acc[k - 1];
-            expected += prod;
-            let gain = expected / self.cost[k + 1];
-            if gain > best_gain * 1.02 {
-                best_gain = gain;
-                best_k = k;
-            }
-        }
-        if best_k == 0 && accepted == 0 && drafted == 1 {
-            (self.len, self.pause) = (1, Self::PAUSE);
-        } else if accepted == drafted {
-            self.len = (drafted + 1).min(max).max(best_k);
-        } else {
-            self.len = best_k.max(1).min(max);
-        }
-    }
 }
 
 /// A token of `device` counts all the device work before the router as "mix": the queue runs while the host waits
@@ -223,7 +132,7 @@ impl DraftGate {
 /// use, GPU experts; and the experts `Dev::admit` moved into VRAM.
 static ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HYB: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-const PROF: [&str; 8] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits"];
+const PROF: [&str; 11] = ["mix", "proj", "scores", "out-proj", "route", "experts-gpu", "experts-cpu", "logits", "attn", "ffn", "step"];
 
 /// A tensor read from the mapped file only: never uploaded.
 fn host_mat<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
@@ -568,6 +477,9 @@ impl<'a> Inkling2Model<'a> {
             unsafe { std::env::set_var("STRATA_DS_GPU_FRACTION", "0.6,0.9"); }
         }
         let cfg = Inkling2Config::from_gguf(g)?;
+        crate::detail!("inkling2: {} layers (core {}..{} x{}), n_embd {}, n_head {} @ head_dim {}, n_head_kv {}, n_expert {}, used {}, n_ff_exp {}, n_conv {}, window {}",
+            cfg.n_layer, cfg.loop_start, cfg.loop_end, cfg.loop_count, cfg.n_embd, cfg.n_head, cfg.head_dim,
+            cfg.n_head_kv, cfg.n_expert, cfg.n_used, cfg.n_ff_exp, cfg.n_conv, cfg.n_swa);
         let has = |n: &str| g.tensors.contains_key(n);
         let mut layers = vec![];
         for il in 0..cfg.n_layer {
@@ -661,7 +573,6 @@ impl<'a> Inkling2Model<'a> {
             dspark: None,
             spec_draft_max: 3,
             drafts: (0, 0),
-            emb_scratch: std::cell::RefCell::new(vec![0.0f32; cfg.n_embd]),
             ds_gate: DraftGate::default(),
             cfg,
         };
@@ -690,14 +601,6 @@ impl<'a> Inkling2Model<'a> {
         self.ngram.as_ref().is_some_and(|ng| ng.cfg.is_enabled()) || self.dspark.is_some()
     }
 
-    pub fn init_dspark_gpu(&mut self) {
-        if let (Some(d), Some(ds)) = (&mut self.device, &self.dspark) {
-            if let Err(e) = d.init_dspark(self.max_ctx, self.output.rows, ds) {
-                eprintln!("inkling2: GPU DSpark init failed ({e:#}), will use CPU DSpark");
-            }
-        }
-    }
-
     /// Look up `tok` in `tok_embd`, writing the row to `out` (`[n_embd]`) with no norm.
     pub fn embed_raw(&self, tok: u32, out: &mut [f32]) {
         assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
@@ -707,8 +610,9 @@ impl<'a> Inkling2Model<'a> {
     /// Look up `tok` in `tok_embd` and RMS-normalize with `tok_norm` (`cfg.eps`), writing `out` (`[n_embd]`).
     pub fn embed_normed(&self, tok: u32, out: &mut [f32]) {
         assert!((tok as usize) < self.tok_embd.rows, "token {tok} is outside the vocabulary");
-        self.tok_embd.row_into(tok as usize, out);
-        crate::deepseek::ops::rms_norm_w_inplace(out, &self.tok_norm, self.cfg.eps);
+        let mut emb = vec![0.0f32; self.cfg.n_embd];
+        self.tok_embd.row_into(tok as usize, &mut emb);
+        rms_norm_w(&emb, &self.tok_norm, self.cfg.eps, out);
     }
 
     /// Project `nt` hidden states (`[nt, n_embd]`) through the target LM head on GPU, keeping the logits on device.
@@ -1056,48 +960,7 @@ impl<'a> Inkling2Model<'a> {
         let (cfg, l) = (&self.cfg, &self.layers[ip]);
         let (ne, nf, nl) = (cfg.n_expert, cfg.n_ff_exp, cfg.n_embd);
         let t = std::time::Instant::now();
-        let mut sels: Vec<Vec<(usize, f32)>> = xs.par_iter().map(|x| route(l, x, cfg)).collect();
-        // Veltra MOE_BMASS: in speculative verify batches (2..=VERIFY_MAX), keep anchor t=0, boundary layers,
-        // GPU-resident experts, and shared experts (cnt >= 2), pruning only low-mass CPU-missed singletons on t >= 1.
-        let bmass_on = std::env::var("STRATA_MOE_BMASS").map(|v| v != "0").unwrap_or_else(|_| crate::cpu_worker::tail_skip_rank() > 0);
-        if bmass_on && sels.len() >= 2 && sels.len() <= device::VERIFY_MAX && ip >= 2 && ip + 2 < cfg.n_layer {
-            let tau: f32 = std::env::var("STRATA_BMASS_TAU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.20);
-            let min_k = std::env::var("STRATA_BMASS_MINK").ok().and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| crate::cpu_worker::tail_skip_rank().max(4));
-            let mut cnt = vec![0u16; ne];
-            let mut bm = vec![0.0f32; ne];
-            let mut ws = 1.0f32;
-            for sel in &sels {
-                for &(e, w) in sel {
-                    cnt[e] += 1;
-                    bm[e] += ws * w;
-                }
-                ws *= 0.85;
-            }
-            for sel in sels.iter_mut().skip(1) {
-                if sel.len() <= min_k { continue; }
-                let s_before: f32 = sel.iter().map(|&(_, w)| w).sum();
-                let mut kept = Vec::with_capacity(sel.len());
-                for (j, &(e, w)) in sel.iter().enumerate() {
-                    let keep = kept.len() < min_k
-                        || cnt[e] >= 2
-                        || bm[e] >= tau
-                        // Read-only residency check: expert_opt_in here used to upload/LRU-touch inside BMASS.
-                        || l.gate_up.expert_resident(e, ne);
-                    if keep || j < min_k {
-                        kept.push((e, w));
-                    }
-                }
-                if kept.len() < sel.len() {
-                    let s_after: f32 = kept.iter().map(|&(_, w)| w).sum();
-                    if s_after > 0.0 {
-                        let scale = s_before / s_after;
-                        for (_, w) in &mut kept { *w *= scale; }
-                    }
-                    *sel = kept;
-                }
-            }
-        }
+        let sels: Vec<Vec<(usize, f32)>> = xs.par_iter().map(|x| route(l, x, cfg)).collect();
         // Per expert: the (token, rank in the token's selection) pairs that use it.
         let mut by_e: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
         for (t, sel) in sels.iter().enumerate() {
@@ -1331,42 +1194,12 @@ impl<'a> Inkling2Model<'a> {
         self.host_verify_forward(cand, capture_dspark)
     }
 
-    fn verify_batch_argmax(&mut self, cand: &[u32], capture_dspark: bool) -> (Vec<u32>, Option<Vec<f32>>) {
-        let pos0 = self.toks.len();
-        if self.device.is_none() && !self.no_device {
-            self.device = device::Device::new(self).map(Box::new);
-            self.no_device = self.device.is_none();
-        }
-        if let Some(mut d) = self.device.take() {
-            match d.prepare(self, pos0 + cand.len() - 1) {
-                Ok(()) => match d.verify_forward_argmax(self, cand, capture_dspark) {
-                    Ok(res) => {
-                        self.device = Some(d);
-                        return res;
-                    }
-                    Err(e) => {
-                        eprintln!("inkling2: GPU verify failed ({e:#}); falling back to host");
-                        d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
-                        self.no_device = true;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("inkling2: no room in VRAM for verify ({e:#}); falling back to host");
-                    d.to_host(&self.cfg, &self.layers, &mut self.slots, pos0, self.max_ctx);
-                    self.no_device = true;
-                }
-            }
-        }
-        let (logits, feats) = self.host_verify_forward(cand, capture_dspark);
-        let toks = logits.into_iter().map(|l| crate::ops::argmax(&l) as u32).collect();
-        (toks, feats)
-    }
-
     fn commit_batch(&mut self, pos0: usize, keep: usize, nt: usize, cand: &[u32], feats: Option<&[f32]>) {
         if let Some(mut d) = self.device.take() {
-            d.commit_verify(self, pos0, keep, nt).expect("inkling2 commit_verify");
-            self.toks.extend_from_slice(&cand[..keep]);
+            let r = d.commit_verify(self, pos0, keep, nt);
             self.device = Some(d);
+            r.expect("inkling2 commit_verify");
+            self.toks.extend_from_slice(&cand[..keep]);
         }
         if let Some(ng) = &mut self.ngram {
             ng.accept(&cand[..keep]);
@@ -1391,24 +1224,9 @@ impl<'a> Inkling2Model<'a> {
             let n = self.ds_gate.take(cap_ds);
             if n > 0 {
                 let pos0 = self.toks.len();
-                if self.device.as_ref().is_some_and(|d| d.dspark_gpu.is_some()) && self.output.gpu.is_some() {
-                    let mut emb = self.emb_scratch.borrow_mut();
-                    if let Some(norm_w) = self.dspark.as_ref().and_then(|ds| ds.token_embd_norm()) {
-                        let eps = self.dspark.as_ref().map_or(self.cfg.eps, |ds| ds.eps);
-                        self.embed_raw(anchor_tok, &mut emb);
-                        crate::deepseek::ops::rms_norm_w_inplace(&mut emb, norm_w, eps);
-                    } else {
-                        self.embed_normed(anchor_tok, &mut emb);
-                    }
-                    let (output_gpu, n_vocab, softcap) = (self.output.gpu.unwrap(), self.cfg.n_vocab, self.cfg.softcap);
-                    if let Some(d) = &mut self.device {
-                        draft = d.dspark_draft(output_gpu, n_vocab, softcap, &emb, anchor_tok, pos0, n);
-                    }
-                } else {
-                    let ds = self.dspark.take().unwrap();
-                    draft = ds.draft(self, anchor_tok, pos0, n);
-                    self.dspark = Some(ds);
-                }
+                let ds = self.dspark.take().unwrap();
+                draft = ds.draft(self, anchor_tok, pos0, n);
+                self.dspark = Some(ds);
             }
         }
         if let Some(p) = draft.iter().position(|t| eos.contains(t)) {
@@ -1424,31 +1242,22 @@ impl<'a> Inkling2Model<'a> {
     pub fn spec_step_argmax(&mut self, anchor_tok: u32, max_draft: usize, eos: &[u32]) -> Vec<u32> {
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
-            let t1 = std::time::Instant::now();
-            let next = self.step_argmax(anchor_tok);
-            let ms = t1.elapsed().as_secs_f64() * 1e3;
-            self.ds_gate.observe_cost(1, ms);
-            if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(1, ms); }
-            return vec![next];
+            return vec![self.step_argmax(anchor_tok)];
         }
         let pos0 = self.toks.len();
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
-        let t_ver = std::time::Instant::now();
-        let (argmax_toks, feats) = self.verify_batch_argmax(&cand, self.dspark.is_some());
-        let ver_ms = t_ver.elapsed().as_secs_f64() * 1e3;
+        let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
         // The host fallback verifies the anchor only.
-        cand.truncate(argmax_toks.len());
+        cand.truncate(logits.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
-        self.ds_gate.observe_cost(nt, ver_ms);
-        if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(nt, ver_ms); }
         let mut out = Vec::with_capacity(nt);
         let mut accepted = 0usize;
         let mut hit_eos = false;
         let mut bonus = None;
         for (j, &d_tok) in draft.iter().enumerate() {
-            let want = argmax_toks[j];
+            let want = crate::ops::argmax(&logits[j]) as u32;
             if want == d_tok {
                 accepted += 1;
                 out.push(d_tok);
@@ -1462,7 +1271,7 @@ impl<'a> Inkling2Model<'a> {
             }
         }
         if !hit_eos {
-            let b = bonus.unwrap_or(argmax_toks[accepted]);
+            let b = bonus.unwrap_or_else(|| crate::ops::argmax(&logits[accepted]) as u32);
             out.push(b);
         }
         let keep = 1 + accepted;
@@ -1487,11 +1296,7 @@ impl<'a> Inkling2Model<'a> {
         }
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
-            let t1 = std::time::Instant::now();
             let l = self.step(anchor_tok);
-            let ms = t1.elapsed().as_secs_f64() * 1e3;
-            self.ds_gate.observe_cost(1, ms);
-            if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(1, ms); }
             let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
             return vec![next];
         }
@@ -1499,14 +1304,10 @@ impl<'a> Inkling2Model<'a> {
         let mut cand = Vec::with_capacity(1 + draft.len());
         cand.push(anchor_tok);
         cand.extend_from_slice(&draft);
-        let t_ver = std::time::Instant::now();
         let (logits, feats) = self.verify_batch(&cand, self.dspark.is_some());
-        let ver_ms = t_ver.elapsed().as_secs_f64() * 1e3;
         // The host fallback verifies the anchor only.
         cand.truncate(logits.len());
         let (draft, nt) = (&draft[..cand.len() - 1], cand.len());
-        self.ds_gate.observe_cost(nt, ver_ms);
-        if let Some(ng) = &mut self.ngram { ng.observe_verify_cost(nt, ver_ms); }
         let mut out = Vec::with_capacity(nt);
         let mut accepted = 0usize;
         let mut hit_eos = false;
@@ -1580,9 +1381,6 @@ impl<'a> Inkling2Model<'a> {
         self.slots.clone_from(&ckpt.slots);
         if let Some(d) = &mut self.device {
             d.restore_checkpoint(&ckpt.dev_hist, &ckpt.dev_swa, ckpt.dev_synced, ckpt.dev_ahead);
-            if let Some(ds) = &mut d.dspark_gpu {
-                ds.truncate(self.toks.len());
-            }
         }
         if let Some(ng) = &mut self.ngram {
             ng.begin(&self.toks);
@@ -1615,8 +1413,8 @@ impl<'a> Inkling2Model<'a> {
                 let target_end = self.toks.len() + seq.len() - 1;
                 match d.prepare(self, target_end) {
                     Ok(()) => {
-                        let req_chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, 65536);
-                        let chunk = d.ensure_pf_chunk(self, req_chunk, seq.len());
+                        let chunk = env_chunk.unwrap_or(device::pf_tokens()).clamp(1, device::pf_tokens());
+                        let chunk = d.prefill_rows(self, chunk.min(seq.len()).max(1));
                         let mut logits = vec![];
                         let mut done = 0usize;
                         let mut failed = None;
@@ -1661,7 +1459,7 @@ impl<'a> Inkling2Model<'a> {
                 }
             }
         }
-        let mut chunk = env_chunk.unwrap_or(2048).clamp(1, 65536);
+        let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
         for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
@@ -1753,20 +1551,6 @@ impl<'a> Inkling2Model<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::DraftGate;
-
-    #[test]
-    fn draft_gate_adapts_to_verify_cost() {
-        let mut g = DraftGate::default();
-        g.observe_cost(1, 20.0);
-        // Simulate 16 rounds where step 0 & 1 always accept (90%+) while step 2 & 3 reject
-        for _ in 0..16 {
-            g.feedback(4, 2, 4);
-        }
-        let chosen = g.take(4);
-        assert!((2..=3).contains(&chosen), "expected trimmed horizon 2..=3, got {chosen}");
-    }
-
     /// #154: low acceptance shortens DSpark's drafts and then pauses them; full acceptance lengthens them to the cap.
     #[test]
     fn draft_gate_follows_acceptance() {

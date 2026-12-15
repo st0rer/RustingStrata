@@ -1,84 +1,144 @@
-# Зрение (Vision): ввод изображений
+# Vision: image input
 
-Команды `generate`, `chat` и `serve` принимают изображения на CPU и GPU. Для этого модели требуется файл проектора (`mmproj` в формате GGUF). Общий справочник флагов находится в [USAGE.md](USAGE.md).
+`generate`, `chat` and `serve` take images, on the CPU and on the GPU. The model needs its projector file (an mmproj
+GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 
-## Модели с поддержкой изображений
+## Models that take images
 
-| Модель | Проверено с |
+| Model | Checked with |
 |---|---|
-| Проекторы Qwen3-VL (`qwen3vl_merger`) | `qwen3.5-2b` с `qwen3.5-2b-mmproj.gguf`, а также `mmproj` для Qwen3.6-35B-A3B |
-| Qwen3.8 Flash-Next (`qwen4exp`, тот же проектор, `projection_dim` 2560) | UD-IQ2_XS от unsloth с `mmproj-F16.gguf` |
-| Gemma 4 (`gemma4v`) | `gemma-4-26B-A4B` mmproj-F16 |
-| Gemma 4 unified (`gemma4uv`) | `gemma-4-unified-0.8B-tiny` mmproj-f16 с текстовым GGUF Q2_K |
-| Inkling 2 | Inkling 2 mmproj-F16 |
+| Qwen3-VL projectors (`qwen3vl_merger`) | `qwen3.5-2b` with `qwen3.5-2b-mmproj.gguf`, and the Qwen3.6-35B-A3B mmproj |
+| Qwen3.8 Flash-Next (`qwen4exp`, same projector, `projection_dim` 2560) | unsloth's UD-IQ2_XS with `mmproj-F16.gguf` |
+| Gemma 4 (`gemma4v`) | the `gemma-4-26B-A4B` mmproj-F16 |
+| Gemma 4 unified (`gemma4uv`) | the `gemma-4-unified-0.8B-tiny` mmproj-f16 with its Q2_K text GGUF |
+| Inkling 2 | the Inkling 2 mmproj-F16 |
 
-Поддерживается вся линейка Qwen: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
+The target is the whole Qwen family: `qwen35`, `qwen35moe`, `qwen4exp`, `qwen3next`, `qwen3`, `qwen3moe`.
 
-## Команды
+## Commands
 
 ```bash
-# Автоматически подхватывается первый mmproj*.gguf рядом с моделью
-rustingstrata generate --model model.gguf --image photo.png --prompt "Опиши эту картинку: <image>"
+# The first mmproj*.gguf next to the model is used
+rustingstrata generate --model model.gguf --image photo.png --prompt "Describe this picture: <image>"
 
 rustingstrata chat --model model.gguf --mmproj mmproj.gguf --image photo.png
 
 rustingstrata serve --model model.gguf --mmproj mmproj.gguf --gpu
 ```
 
-| Флаг | По умолчанию | Назначение |
+| Flag | Default | Meaning |
 |---|---|---|
-| `--image SRC` | нет | Путь к файлу, data URL или `http(s)` URL. Можно указывать несколько раз. |
-| `--mmproj FILE` | первый `mmproj*.gguf` рядом с моделью | Файл проектора. Значение `none` отключает загрузку проектора. |
+| `--image SRC` | none | A file path, a data URL or an `http(s)` URL. Repeatable. |
+| `--mmproj FILE` | the first `mmproj*.gguf` next to the model | The projector file. `none` loads no projector. |
 
-- В `generate` каждое изображение подставляется на место `<image>` в промпте; если тегов нет, все изображения помещаются перед промптом.
-- `generate` работает с сырым текстом (completion): для чат-версии Gemma 4 нужно либо передать шаблон в `--prompt`, либо использовать `chat`.
-- `chat` и `serve` используют `tokenizer.chat_template` из модели. `--think` включает режим размышлений в Gemma 4.
-- Поддерживаемые форматы: `png`, `jpeg` и `webp`.
+- In `generate`, each image goes where the prompt has `<image>`. Without `<image>`, all images go before the prompt.
+- `generate` is raw completion. A chat-tuned Gemma 4 needs its template in `--prompt`, or use `chat`.
+- `chat` and `serve` use the model's `tokenizer.chat_template`. `--think` turns Gemma 4 thinking on.
+- Image files are png, jpeg or webp.
 
-## Запросы к серверу
+## Server requests
 
-`serve` читает части OpenAI `image_url` и блоки Anthropic `image` (base64 или URL):
+`serve` reads OpenAI `image_url` parts and Anthropic `image` blocks (base64 or URL):
 
 ```json
 {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}
 ```
 
-На веб-странице чата есть кнопка прикрепления, вставка из буфера (`Ctrl+V`) и предпросмотр — она отправляет части `image_url` вместе с сообщением.
+The chat page has an attach button, paste and previews. It sends `image_url` parts with the message.
 
-`serve` хранит закодированные изображения в LRU-кэше объёмом 512 МиБ, пропускает повторное кодирование картинок, уже покрытых кэшем KV-префикса, и на `POST /v1/messages/count_tokens` читает только заголовки изображений без запуска vision-энкодера.
+`serve` keeps encoded images in a 512 MiB LRU cache, skips encoding images already covered by the KV prefix cache, and
+reads only image headers on `POST /v1/messages/count_tokens` without running the vision encoder.
 
-Загрузка по `http(s)` разрешена только с публичных адресов:
+An `http(s)` image is fetched only from a public address:
 
-- Запрещены loopback, локальные подсети, link-local, `100.64.0.0/10` и зарезервированные диапазоны. То же действует для IPv4-mapped, NAT64, 6to4 IPv6-адресов и для каждого редиректа.
-- Если заданы `HTTP(S)_PROXY` или `ALL_PROXY`, загрузка идёт через прокси (с учётом `NO_PROXY`); редиректы при этом не отслеживаются.
-- Прокси сам разрешает DNS-имя повторно (смена DNS после первоначальной проверки не отслеживается).
+- Loopback, private, link-local, 100.64.0.0/10 and reserved addresses are refused. This also holds for IPv4-mapped,
+  NAT64 and 6to4 IPv6 addresses, and for every redirect.
+- With `HTTP(S)_PROXY` or `ALL_PROXY` set, the download goes through the proxy (`NO_PROXY` applies). Redirects are not
+  followed then.
+- The proxy resolves the host again. A DNS answer that changes after the check is not caught.
 
 ## GPU
 
-С `--gpu` энкодеры (Qwen3-VL, Gemma 4, Inkling 2) выполняются на GPU через CUDA или Vulkan. На HIP на GPU работает проектор Qwen3-VL (проектор Qwen4), остальные там не проверялись.
+With `--gpu` the encoders (Qwen3-VL, Gemma 4, Inkling 2) run on the GPU, with CUDA or Vulkan. HIP runs Qwen3-VL's (Qwen4's projector) on the GPU, and the others were not run there.
 
-- Изображение 1024×768 через `mmproj-BF16` Qwen3.6-35B-A3B на RTX 3060 кодируется за 4.1–4.5 с на CUDA и 3.8–4.7 с на Vulkan против 24 с на CPU (12 потоков).
-- Если на GPU 0 свободно меньше VRAM, чем требуется энкодеру (например, при `--vram-margin 0`), кэш экспертов MoE временно сжимается на время кодирования и восстанавливается после.
-- Операция, не поддержанная ядром или формой на GPU, выводит сообщение один раз и далее остаётся на CPU. Временный OOM по VRAM откатывает данное изображение на CPU и повторяет попытку на GPU, когда память освободится.
-- GPU-энкодер округляет иначе, поэтому эмбеддинги могут слегка отличаться от расчёта на CPU.
+- A 1024x768 image with the Qwen3.6-35B-A3B mmproj-BF16 on the RTX 3060 encodes in 4.1 to 4.5 s with CUDA and 3.8 to
+  4.7 s with Vulkan, against 24 s on the CPU (12 threads).
+- When GPU 0 has less free VRAM than the encoder needs (for example with `--vram-margin 0`), an MoE model's expert
+  cache is temporarily shrunk while images encode and restored afterward.
+- An operation that fails on the GPU for an unsupported shape or kernel is reported once and stays on the CPU for the
+  rest of the run. A transient out-of-VRAM failure falls back to the CPU for that image and retries the GPU once VRAM
+  is free.
+- The GPU encoder rounds differently, so its embeddings differ slightly from the CPU ones.
 
-## Ограничения и ошибки
+## Video input (prototype)
 
-- Без загруженного проектора `serve` отвечает на запрос с изображением кодом `400`, указывая на `--mmproj`.
-- Gemma 4 в `chat` и `serve` декодирует жадно (greedy); для неё `serve` отклоняет `tools` и отвечает только на `/v1/chat/completions`.
-- Изображение Qwen3-VL масштабируется с сохранением пропорций до числа пикселей в диапазоне `[8*32*32, 4096*32*32]`.
-- Изображение Gemma 4 занимает минимум 40 токенов: картинка 64×64 увеличивается до 336×336.
+`generate` and `chat` take one video per run with `--video FILE` (a local file, not together with `--image`). The
+video goes where the prompt has `<video>`, else before it; `chat` attaches it to the first turn. Only
+`qwen3vl_merger` projectors are supported. `serve` takes video in requests, see below.
 
-## Не поддерживается / не планируется
+- `ffmpeg` and `ffprobe` must be on `PATH`. The file is read through the `file`/`pipe` protocols only.
+- Frames are sampled at 2 fps, clamped to 4..768 frames, and resized with the Qwen3-VL video rule (keep the aspect
+  ratio, align to 32, shortest edge 4096 pixels).
+- Every group of two frames is encoded as one image token group: `v.patch_embd.weight` on the first frame,
+  `v.patch_embd.weight.1` on the second. A lone last frame is encoded like a still image.
+- Each group is preceded by its timestamp, `<%.1f seconds>`, the midpoint of its two source-frame times; the text
+  around the video is tokenized separately.
+- Token cost follows 2 fps and the resize: 10 s of 720p is about 8800 tokens.
 
-- Проекторы GLM-4V и DeepSeek-OCR отклоняются: для них в движке нет соответствующих текстовых проходов.
-- DeepSeek V4.1-Flash и GLM-5.3 изначально только текстовые и не принимают изображения.
-- Аудиопроекторы не входят в область задач проекта.
+### Video in `serve`
 
-## Переменные окружения
+`serve` reads the content parts llama.cpp's server does, on `/v1/chat/completions`:
 
-| Переменная | Назначение |
+```json
+{"type": "video_url",   "video_url":   {"url": "data:video/mp4;base64,..."}}
+{"type": "input_video", "input_video": {"url": "https://example.com/clip.mp4"}}
+{"type": "input_video", "input_video": {"data": "<raw base64>"}}
+```
+
+- A source is a `data:` URL, an `http(s)` URL or, in `input_video.data`, raw base64. A file path or `file://` is
+  refused with a `400`. llama.cpp's `--media-path` is not implemented.
+- An `http(s)` video is fetched only from a public address (the image rule), at most 128 MiB;
+  `STRATA_VIDEO_MAX_BYTES` changes the cap. A download that takes over 30 s is cut off.
+- A `data:` video travels in the request body, which `--max-body` limits (8 MiB by default, so about 6 MB of video):
+  raise it, or send a URL. Decoding has no time limit of its own; it holds the request's slot until it is done.
+- The prompt layout, sampling (2 fps, 4..768 frames) and frame sizing are llama.cpp's for Qwen3-VL, so the token
+  count matches. A video and images may share a request. The Anthropic `/v1/messages` route has no video block.
+- Each group of the video is cached under its own key, so a repeated video is not decoded or encoded again and
+  the KV prefix cache covers it like an image. The size and stamps of a video are probed once and kept for 32 videos.
+- `POST /v1/messages/count_tokens` probes the video with ffprobe but does not decode its frames.
+- Gemma 4 takes the same request parts, with llama.cpp's generic layout for a projector that has no video template:
+  ffmpeg resamples to `STRATA_VIDEO_FPS` (4 by default) at the video's own size, `Video:` comes first, each frame is
+  its own image, and a `[XmY.YYs]` mark follows the first frame at or past each 5 s. The frames of one video may
+  take at most `STRATA_VIDEO_MAX_TOKENS` (half the context by default): a longer video gets a lower rate, and a
+  frame that alone is over the limit gets a `400`. The limit depends only on the server, so a video in the history
+  gives the same tokens every turn. Frames are encoded on every request; Gemma 4's `serve` has no image cache.
+- Not done: video in `generate` and `chat` for Gemma 4, `--video-fps` as a flag (an environment variable for now),
+  the `video` entry in the models' input modalities, and a video button on the chat page. Qwen3-VL stays at 2 fps,
+  as in llama.cpp, whatever `--video-fps` says.
+
+## Limits and errors
+
+- Without a projector, `serve` answers an image request with a `400` that names `--mmproj`.
+- Gemma 4 in `chat` and `serve` decodes greedily. Its `serve` rejects tools and answers on `/v1/chat/completions`
+  only.
+- A Qwen3-VL image is resized with its aspect ratio kept, to a pixel count in `[8*32*32, 4096*32*32]`.
+  A 1920x1080 screenshot is not scaled down; it takes about 2000 tokens. `STRATA_IMAGE_MIN_TOKENS` and
+  `STRATA_IMAGE_MAX_TOKENS` change the range: more tokens show small text better but cost prefill time and context.
+- A Gemma 4 image takes at least 40 tokens: a 64x64 image grows to 336x336.
+
+## Not working or planned
+
+- GLM-4V and DeepSeek-OCR projectors are rejected. RustingStrata has no matching text forward for them.
+- DeepSeek V4.1-Flash and GLM-5.3 are text-only upstream, so they take no images.
+- Audio projectors are out of scope.
+
+## Environment variables
+
+| Variable | Meaning |
 |---|---|
-| `STRATA_VISION_CPU=1` | Принудительно выполнять весь vision-энкодер на CPU. |
-| `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` | Отключить проверку локальных адресов (для доверенной локальной сети). |
+| `STRATA_VISION_CPU=1` | Keep the whole image encoder on the CPU. |
+| `STRATA_ALLOW_PRIVATE_IMAGE_URLS=1` | Turn the address check off, for a trusted local setup. |
+| `STRATA_VIDEO_MAX_BYTES` | Largest video a `serve` request may carry, in bytes. Default 134217728. |
+| `STRATA_VIDEO_FPS` | Gemma 4 `serve`: frames a second taken from a video. Default 4. |
+| `STRATA_VIDEO_MAX_TOKENS` | Gemma 4 `serve`: most tokens one video may take. Default half the context. |

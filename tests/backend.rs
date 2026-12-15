@@ -14,9 +14,30 @@ fn memory_ops_round_trip() {
         assert_eq!(g.get::<f32>(&b, 0, 4).unwrap(), [0.0, 1.0, 2.0, 3.0]);
         g.memset(&a).unwrap();
         assert_eq!(g.get::<f32>(&a, 0, 8).unwrap(), [0.0; 8]);
+        // A slice clears only its own bytes (issue 348: Vulkan cleared the whole buffer and wiped the experts).
+        g.put(&[1u8; 32], &a, 0).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 8, 14, a.clone())).unwrap();
+        let mut want = [1u8; 32];
+        want[8..22].fill(0);
+        assert_eq!(g.get::<u8>(&a, 0, 32).unwrap(), want, "{bk}");
         assert!(g.put(&[0f32; 9], &a, 0).is_err(), "a copy past the end must fail");
         let (free, total) = g.mem_info().unwrap();
         assert!(free > 0 && free <= total);
+    }
+}
+
+/// `alloc_host_gpu_reads`: host memory the GPU reads over PCIe (HIP: non-coherent) has a device address and
+/// round-trips through `htod`/`dtoh`.
+#[test]
+fn host_cache_gpu_reads_round_trip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20;
+        let Ok(b) = g.alloc_host_gpu_reads(len) else { eprintln!("{bk}: no host allocation"); continue };
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        g.htod(&src, &b, 0).unwrap();
+        let mut dst = vec![0u8; len];
+        g.dtoh(&b, 0, &mut dst).unwrap();
+        assert_eq!(dst, src, "{bk}");
     }
 }
 
@@ -230,6 +251,74 @@ fn gemm_speed() {
                     let us = t0.elapsed().as_secs_f64() * 1e6 / it as f64;
                     println!("gemm_speed {bk} {rows}x{cols} n {n:2} {}: {us:7.1} us, {:5.0} GB/s", if flag == 0 { "plain  " } else { "batched" }, data.len() as f64 / us / 1e3);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn pin_host_rw_dtoh_async_and_beside_active_roundtrip() {
+    for (bk, g) in common::backends() {
+        let len = 1 << 20; // 1 MiB (> RING_MIN so htod exercises host_is_pinned)
+        let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(31) ^ (i >> 8)) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let pinned = g.pin_host_rw(&dst).unwrap();
+        if bk == "cuda" {
+            assert!(pinned, "cuda pin_host_rw must succeed on host Vec");
+            // Re-pinning the same range must hit the existing (addr, len) record without overflow or error.
+            assert!(g.pin_host_rw(&dst).unwrap());
+        }
+        let dev = g.alloc(len).unwrap();
+        // Exercise htod from the pinned rw buffer too (checks host_is_pinned on self.pinned).
+        g.htod(&dst, &dev, 0).unwrap();
+        g.htod(&src, &dev, 0).unwrap();
+        g.dtoh_async(&dev, 0, &mut dst).unwrap();
+        g.sync().unwrap();
+        assert_eq!(dst, src, "{bk} dtoh_async roundtrip mismatch");
+        g.unpin_host(&dst);
+
+        assert!(!g.beside_active(), "{bk} beside_active outside beside");
+        if g.beside_overlaps() {
+            g.beside(&mut || {
+                assert!(g.beside_active(), "{bk} beside_active in outer beside");
+                g.beside(&mut || {
+                    assert!(g.beside_active(), "{bk} beside_active in nested beside");
+                    Ok(())
+                })?;
+                assert!(g.beside_active(), "{bk} beside_active restored after nested beside");
+                Ok(())
+            }).unwrap();
+            g.beside_join().unwrap();
+            assert!(!g.beside_active(), "{bk} beside_active cleared after outer beside");
+        }
+    }
+}
+
+#[test]
+fn dflash_capture_interleaves_layers_across_tiles() {
+    for (bk, g) in common::backends() {
+        let (n, nt, tile, layers) = (259, 11, 3, 5);
+        for hc in [0usize, 4] {
+            let count = nt * n * hc.max(1);
+            let input: Vec<f32> = (0..count).map(|i| (i % 79) as f32 - 40.).collect();
+            let x = g.zeros::<f32>(count).unwrap();
+            g.put(&input, &x, 0).unwrap();
+            let gate = g.zeros::<f32>(tile * n * hc.max(1)).unwrap();
+            g.put(&vec![12f32; tile * n * hc.max(1)], &gate, 0).unwrap();
+            let scratch = g.zeros::<f32>(tile * n).unwrap();
+            let dst = g.zeros::<f32>(nt * layers * n).unwrap();
+            g.dflash_capture(&x, &dst, &gate, &scratch, n, hc, nt, 3, layers).unwrap();
+            let got = g.get::<f32>(&dst, 0, nt * layers * n).unwrap();
+            let mut want = vec![0f32; got.len()];
+            for t in 0..nt {
+                for i in 0..n {
+                    want[(t * layers + 3) * n + i] = if hc == 0 { input[t * n + i] } else {
+                        (0..hc).map(|c| input[(t * hc + c) * n + i] / (1. + (-12f32).exp()) / hc as f32).sum()
+                    };
+                }
+            }
+            for (j, (&a, b)) in got.iter().zip(want).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{bk} hc={hc} at {j}: {a} vs {b}");
             }
         }
     }

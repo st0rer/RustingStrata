@@ -9,7 +9,7 @@ pub fn enable_ftz_daz() {
         let mut mxcsr = 0u32;
         std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
         mxcsr |= (1 << 15) | (1 << 6);
-        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly, preserves_flags));
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
     }
 }
 
@@ -111,42 +111,17 @@ pub fn rope_mrope(x: &mut [f32], n_rot: usize, pos: [i32; 4], sections: [usize; 
     }
 }
 
-#[inline(always)]
-fn f32_total_key(v: f32) -> i32 {
-    let b = v.to_bits() as i32;
-    b ^ (((b >> 31) as u32) >> 1) as i32
-}
-
 /// Indices of the `k` largest values, descending; ties go to the lower index.
 pub fn top_k(p: &[f32], k: usize) -> Vec<usize> {
-    if k == 0 || p.is_empty() { return Vec::new(); }
     let mut idx: Vec<usize> = (0..p.len()).collect();
-    let cmp = |&a: &usize, &b: &usize| p[b].total_cmp(&p[a]).then(a.cmp(&b));
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k, cmp);
-        idx.truncate(k);
-    }
-    idx.sort_unstable_by(cmp);
+    idx.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+    idx.truncate(k);
     idx
 }
 
 /// Index of the largest value; the first one on ties (same order as `top_k`).
 pub fn argmax(x: &[f32]) -> usize {
-    if x.len() <= 32 {
-        return (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b });
-    }
-    let ch = x.chunks_exact(16);
-    let tail = ch.remainder().iter().fold(i32::MIN, |a, &v| a.max(f32_total_key(v)));
-    let best = ch
-        .fold([i32::MIN; 16], |mut a, c| {
-            for j in 0..16 {
-                a[j] = a[j].max(f32_total_key(c[j]));
-            }
-            a
-        })
-        .into_iter()
-        .fold(tail, i32::max);
-    x.iter().position(|&v| f32_total_key(v) == best).unwrap_or(0)
+    (1..x.len()).fold(0, |b, i| if x[i].total_cmp(&x[b]).is_gt() { i } else { b })
 }
 
 const NON_FINITE: &str = "the forward pass produced NaN or infinite logits";
@@ -267,6 +242,11 @@ pub struct Sampler {
     pub in_tool: bool,
     /// The request's `logit_bias` and grammar, applied after the penalties.
     pub limit: Option<crate::grammar::Constraint>,
+    /// Temperature while inside `<think>` and after `</think>`; `None` keeps `temp` for that phase.
+    #[doc(hidden)]
+    pub think_temp: Option<f32>,
+    #[doc(hidden)]
+    pub answer_temp: Option<f32>,
     /// Lightweight O(1) guard preventing premature EOS inside an open `<think>` block without slowing speculation.
     pub think_guard: Option<ThinkGuard>,
 }
@@ -279,7 +259,7 @@ impl Sampler {
     pub fn greedy() -> Self {
         Sampler { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, rng: 1, presence: 0.0, frequency: 0.0, repeat: 1.0, last_n: 64,
             dry_mult: 0.0, dry_base: 1.75, dry_allowed: 2, dry_breakers: Default::default(), tool_tags: None,
-            hist: Vec::new(), in_tool: false, limit: None, think_guard: None }
+            hist: Vec::new(), in_tool: false, limit: None, think_temp: None, answer_temp: None, think_guard: None }
     }
 
     pub fn set_think_guard(&mut self, stop_ids: Vec<u32>, exit_ids: Vec<u32>) {
@@ -295,19 +275,6 @@ impl Sampler {
         self.think_guard.as_ref().is_some_and(ThinkGuard::is_active)
     }
 
-    pub fn has_logit_bias(&self) -> bool {
-        self.limit.as_ref().is_some_and(|c| c.has_bias())
-    }
-
-    /// True when penalties or per-token `logit_bias` alter target logits relative to GPU raw argmax.
-    pub fn has_logit_modifiers(&self) -> bool {
-        self.repeat != 1.0
-            || self.presence != 0.0
-            || self.frequency != 0.0
-            || self.dry_mult > 0.0
-            || self.has_logit_bias()
-    }
-
     /// Keep only the prefix of `drafts` accepted by an active grammar before running target verification.
     pub fn prune_drafts(&self, drafts: &[u32]) -> usize {
         self.limit.as_ref().map_or(drafts.len(), |c| c.prune_drafts(drafts))
@@ -319,10 +286,142 @@ impl Sampler {
         }
     }
 
-    fn apply_guard(&self, logits: &[f32], out: &mut Option<Vec<f32>>) {
-        if let Some(g) = &self.think_guard && g.is_active() {
-            g.mask(out.get_or_insert_with(|| logits.to_vec()));
+    /// The temperature for the current phase: the phase's own value, else `base` (the request's or the server's).
+    pub fn phase_temp(&self, in_think: bool, base: f32) -> f32 {
+        if in_think { self.think_temp.unwrap_or(base) } else { self.answer_temp.unwrap_or(base) }
+    }
+
+    /// Applies repeat, presence, frequency, DRY, and `limit` penalties in place (zero logit-vector clone).
+    pub fn apply_penalties_mut(&self, logits: &mut [f32]) {
+        if !self.in_tool {
+            let dry = self.dry_penalties();
+            let n = usize::try_from(self.last_n).unwrap_or(usize::MAX);
+            let rep = self.repeat != 1.0;
+            let pf = self.presence != 0.0 || self.frequency != 0.0;
+            if rep || pf {
+                let mut last = self.hist[self.hist.len().saturating_sub(n)..].to_vec();
+                last.sort_unstable();
+                for c in last.chunk_by(|a, b| a == b) {
+                    let Some(x) = logits.get_mut(c[0]) else { continue };
+                    if rep { *x = if *x > 0.0 { *x / self.repeat } else { *x * self.repeat }; }
+                    if pf { *x -= self.presence + self.frequency * c.len() as f32; }
+                }
+            }
+            for (t, p) in dry {
+                if let Some(x) = logits.get_mut(t) { *x -= p; }
+            }
         }
+        if let Some(c) = &self.limit { c.apply(logits, self.temp <= 0.0); }
+        if let Some(g) = &self.think_guard { g.mask(logits); }
+    }
+
+    /// In-place `pick` (zero logit-vector clone; identical math to `pick`).
+    pub fn pick_mut(&mut self, logits: &mut [f32]) -> anyhow::Result<usize> {
+        let i = if self.temp <= 0.0 {
+            self.apply_penalties_mut(logits);
+            let i = argmax(logits);
+            anyhow::ensure!(logits[i].is_finite(), NON_FINITE);
+            i
+        } else if let Some(c) = self.limit.take() {
+            self.apply_penalties_mut(logits);
+            c.add_bias(logits);
+            let mut i = self.draw(&self.cands(logits));
+            if !matches!(i, Ok(t) if c.allows(t as u32)) {
+                c.mask(logits);
+                i = self.draw(&self.cands(logits));
+            }
+            self.limit = Some(c);
+            i?
+        } else {
+            self.apply_penalties_mut(logits);
+            let c = self.cands(logits);
+            self.draw(&c)?
+        };
+        self.note(i);
+        Ok(i)
+    }
+
+    /// True when GPU top-`k_gpu` logits are mathematically guaranteed to be bit-exact (modulo dynamic DRY count check).
+    pub fn can_use_topk(&self, k_gpu: usize) -> bool {
+        self.temp > 0.0
+            && self.limit.is_none()
+            && self.think_guard.as_ref().is_none_or(|g| !g.is_active())
+            && self.top_k > 0
+            && self.top_k <= k_gpu
+            && self.repeat == 1.0
+            && self.presence == 0.0
+            && self.frequency == 0.0
+    }
+
+    /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
+    /// Returns `None` if DRY penalized more tokens *inside* `topk` than the `k_gpu - top_k` headroom or a logit is
+    /// non-finite (caller falls back to full logits).
+    fn cands_from_topk(&self, topk: &[(u32, f32)]) -> Option<Vec<(usize, f32)>> {
+        if !self.can_use_topk(topk.len()) { return None; }
+        if !topk.iter().all(|&(_, l)| l.is_finite()) { return None; }
+        let dry = if self.in_tool { Vec::new() } else { self.dry_penalties() };
+        if dry.iter().any(|&(_, p)| !p.is_finite() || p < 0.0) { return None; }
+        let mut hits = 0usize;
+        let mut adj: Vec<(usize, f32)> = topk.iter().map(|&(id, mut l)| {
+            let iu = id as usize;
+            for &(dt, dp) in &dry {
+                if dt == iu { l -= dp; hits += 1; break; }
+            }
+            (iu, l)
+        }).collect();
+        // DRY penalties on tokens outside `topk` only lower logits already below `topk.last()`; only `hits` tokens
+        // inside `topk` are lowered, leaving `topk.len() - hits` unlowered tokens that strictly beat every outside token.
+        if self.top_k + hits > topk.len() { return None; }
+        let m = adj.iter().fold(f32::NEG_INFINITY, |a, &(_, x)| a.max(x));
+        let lo = m - 21.0 * self.temp;
+        let mut c: Vec<(usize, f32)> = adj.drain(..).filter(|x| x.1 >= lo)
+            .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if self.top_k > 0 { c.truncate(self.top_k); }
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut n) = (0.0, c.len());
+        for (j, x) in c.iter().enumerate() {
+            acc += x.1;
+            if acc >= self.top_p * total { n = j + 1; break; }
+        }
+        c.truncate(n);
+        if self.min_p > 0.0 {
+            let w = self.min_p.powf(1.0 / self.temp);
+            c.retain(|x| x.1 >= w);
+        }
+        Some(c)
+    }
+
+    /// Exact `pick` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits).
+    pub fn pick_topk(&mut self, topk: &[(u32, f32)]) -> anyhow::Result<Option<usize>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        let i = self.draw(&c)?;
+        self.note(i);
+        Ok(Some(i))
+    }
+
+    /// Exact speculative `accept` from GPU top-k pairs (`Ok(None)` = caller should fall back to full logits;
+    /// `Ok(Some(None))` = draft accepted; `Ok(Some(Some(x)))` = rejected, draw `x`).
+    pub fn accept_topk(&mut self, topk: &[(u32, f32)], d: usize) -> anyhow::Result<Option<Option<usize>>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(Some(None)); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(Some(x)))
+    }
+
+    /// In-place speculative sampling `accept` (zero logit-vector clone; identical math to `accept`).
+    pub fn accept_mut(&mut self, logits: &mut [f32], d: usize) -> anyhow::Result<Option<usize>> {
+        self.apply_penalties_mut(logits);
+        let c = self.cands(logits);
+        anyhow::ensure!(!c.is_empty(), NON_FINITE);
+        let q = c.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
+        if self.rand() * c.iter().map(|x| x.1).sum::<f32>() < q { self.note(d); return Ok(None); }
+        let x = self.draw(&c.into_iter().filter(|x| x.0 != d).collect::<Vec<_>>())?;
+        self.note(x);
+        Ok(Some(x))
     }
 
     /// The logits with the repeat, presence, frequency and DRY penalties applied, or None when there is nothing to change.
@@ -348,11 +447,14 @@ impl Sampler {
         Some(l)
     }
 
-    /// `penalized`, then the bias, grammar of `limit`, and active `think_guard`.
+    /// `penalized`, then the bias and grammar of `limit`.
+    /// `penalized`, then the bias and grammar of `limit`, and the active `think_guard`.
     fn adjusted(&self, logits: &[f32]) -> Option<Vec<f32>> {
         let mut l = self.penalized(logits);
-        self.apply_guard(logits, &mut l);
         if let Some(c) = &self.limit { c.apply(l.get_or_insert_with(|| logits.to_vec()), self.temp <= 0.0); }
+        if let Some(g) = &self.think_guard && g.is_active() {
+            g.mask(l.get_or_insert_with(|| logits.to_vec()));
+        }
         l
     }
 
@@ -365,16 +467,19 @@ impl Sampler {
         let brk = |t: usize| self.dry_breakers.get(t).copied().unwrap_or(false);
         let last = h[n - 1];
         if brk(last) { return vec![]; }
+        let min_len = self.dry_allowed.max(1);
         let mut best: std::collections::HashMap<usize, usize> = Default::default();
         for i in 0..n - 1 {
             if h[i] != last { continue; }
             let mut len = 1;
             while len < DRY_MAX_MATCH && len <= i && !brk(h[i - len]) && h[i - len] == h[n - 1 - len] { len += 1; }
-            let e = best.entry(h[i + 1]).or_insert(0);
-            *e = (*e).max(len);
+            if len >= min_len {
+                let e = best.entry(h[i + 1]).or_insert(0);
+                *e = (*e).max(len);
+            }
         }
-        best.into_iter().filter(|&(_, len)| len >= self.dry_allowed.max(1))
-            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - self.dry_allowed.max(1)) as i32))).collect()
+        best.into_iter()
+            .map(|(t, len)| (t, self.dry_mult * self.dry_base.powi((len - min_len) as i32))).collect()
     }
 
     /// Records a token the reply now has (done by `pick` and `accept` for the tokens they return).
@@ -411,7 +516,9 @@ impl Sampler {
             i?
         } else {
             let mut pen = self.penalized(logits);
-            self.apply_guard(logits, &mut pen);
+            if let Some(g) = &self.think_guard && g.is_active() {
+                g.mask(pen.get_or_insert_with(|| logits.to_vec()));
+            }
             let c = self.cands(pen.as_deref().unwrap_or(logits));
             self.draw(&c)?
         };
@@ -470,22 +577,14 @@ impl Sampler {
         // 248K vocabulary, with the logits that are below e^-21 of the best skipped before the divide.
         let ch = logits.chunks_exact(16);
         let tail = ch.remainder().iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
-        let mut m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
+        let m = ch.fold([f32::NEG_INFINITY; 16], |mut a, c| { for j in 0..16 { a[j] = a[j].max(c[j]) } a })
             .into_iter().fold(tail, f32::max);
-        if !m.is_finite() {
-            m = logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
-            if !m.is_finite() { return vec![]; }
-        }
         let lo = m - 21.0 * self.temp;
         // Tokens below e^-20 of the best one are dropped first so only a few are sorted, not the whole vocabulary.
-        let inv_temp = 1.0 / self.temp;
-        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo && x.1.is_finite())
-            .map(|(i, &l)| (i, ((l - m) * inv_temp).exp())).collect();
-        if self.top_k > 0 && c.len() > self.top_k {
-            c.select_nth_unstable_by(self.top_k, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-            c.truncate(self.top_k);
-        }
-        c.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut c: Vec<(usize, f32)> = logits.iter().enumerate().filter(|x| *x.1 >= lo)
+            .map(|(i, &l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if self.top_k > 0 { c.truncate(self.top_k); }
         let total: f32 = c.iter().map(|x| x.1).sum();
         let (mut acc, mut n) = (0.0, c.len());
         for (j, x) in c.iter().enumerate() {
@@ -545,6 +644,20 @@ mod tests {
     }
 
     #[test]
+    fn phase_temperature_follows_the_think_state() {
+        let mut s = Sampler::greedy();
+        s.temp = 0.2;
+        assert_eq!(s.phase_temp(true, 0.2), 0.2);
+        assert_eq!(s.phase_temp(false, 0.2), 0.2);
+        s.think_temp = Some(0.9);
+        s.answer_temp = Some(0.6);
+        assert_eq!(s.phase_temp(true, 0.2), 0.9);
+        assert_eq!(s.phase_temp(false, 0.2), 0.6);
+        s.think_temp = None;
+        assert_eq!(s.phase_temp(true, 0.2), 0.2);
+    }
+
+    #[test]
     fn mrope_matches_neox_for_text_positions() {
         let (n_rot, base, sections) = (64, 1e7f32, [11, 11, 10, 0]);
         for pos in [0usize, 1, 7, 123] {
@@ -559,20 +672,77 @@ mod tests {
     }
 
     #[test]
-    fn argmax_and_top_k_match_total_cmp_ties_and_extremes() {
-        let mut v = vec![-12.5f32; 131];
-        v[17] = 3.25;
-        v[88] = 3.25; // tie -> must pick first (17)
-        assert_eq!(argmax(&v), 17);
-        assert_eq!(top_k(&v, 3), vec![17, 88, 0]);
+    fn topk_sampling_matches_full_vocab() {
+        let n = 4096usize;
+        let k_gpu = 32usize;
+        let mut logits = vec![0f32; n];
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for v in &mut logits {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            *v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 16.0 - 8.0;
+        }
+        // Inject deliberate ties near the top.
+        logits[50] = 11.5; logits[12] = 11.5; logits[900] = 11.5;
+        let mut ranked: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let topk = &ranked[..k_gpu];
 
-        let zeros = [-0.0f32; 65];
-        let mut z = zeros;
-        z[40] = 0.0; // +0.0 > -0.0 in total_cmp
-        assert_eq!(argmax(&z), 40);
+        // History with 3 DRY hits on top tokens (20 + 3 <= 32, well inside headroom).
+        let hist = vec![100, 101, 102, 50, 200, 100, 101, 102, 12, 201, 100, 101, 102, 900, 202, 100, 101, 102];
+        for (temp, top_k, top_p, min_p) in [(0.6, 20, 0.95, 0.0), (0.8, 20, 0.9, 0.05), (1.0, 28, 1.0, 0.01)] {
+            let make = || Sampler {
+                temp, top_k, top_p, min_p, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+                hist: hist.clone(), ..Sampler::greedy()
+            };
+            let mut s_full = make();
+            let mut s_mut = make();
+            let mut s_topk = make();
+            let mut l_mut = logits.clone();
+            assert_eq!(s_topk.pick_topk(topk).unwrap(), Some(s_full.pick(&logits).unwrap()));
+            assert_eq!(s_mut.pick_mut(&mut l_mut).unwrap(), s_topk.hist.last().copied().unwrap());
 
-        let mut with_nan = vec![1e9f32; 70];
-        with_nan[51] = f32::NAN;
-        assert_eq!(argmax(&with_nan), 51);
+            // Also verify speculative `accept_topk` == `accept` == `accept_mut` on both hit and miss drafts.
+            for draft in [12usize, 50, 999] {
+                let mut a_full = make();
+                let mut a_mut = make();
+                let mut a_topk = make();
+                let mut lm = logits.clone();
+                let want = a_full.accept(&logits, draft).unwrap();
+                assert_eq!(a_topk.accept_topk(topk, draft).unwrap(), Some(want));
+                assert_eq!(a_mut.accept_mut(&mut lm, draft).unwrap(), want);
+            }
+        }
+
+        // DRY penalties on tokens outside `topk` must NOT trigger fallback even when total `dry.len() > k_gpu - top_k`.
+        let topk_ids: std::collections::HashSet<usize> = topk.iter().map(|&(id, _)| id as usize).collect();
+        let outside: Vec<usize> = (0..n).filter(|id| !topk_ids.contains(id)).take(18).collect();
+        let mut hist_many = Vec::new();
+        for &tok in &outside {
+            hist_many.extend_from_slice(&[3000, 3001, 3002, tok, 3009]);
+        }
+        hist_many.extend_from_slice(&[3000, 3001, 3002, 50, 3009, 3000, 3001, 3002, 12, 3009, 3000, 3001, 3002]);
+        let mut s_many_full = Sampler {
+            temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist: hist_many.clone(), ..Sampler::greedy()
+        };
+        let mut s_many_topk = Sampler {
+            temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist: hist_many, ..Sampler::greedy()
+        };
+        assert_eq!(s_many_topk.dry_penalties().len(), 20); // > 12 total, but only 2 inside top-32!
+        assert_eq!(s_many_topk.pick_topk(topk).unwrap(), Some(s_many_full.pick(&logits).unwrap()));
+
+        // Exceeding headroom (`top_k + hits_in_topk > k_gpu`) must return `Ok(None)` for clean CPU fallback.
+        let mut s_tight = Sampler {
+            temp: 0.6, top_k: 31, top_p: 0.95, rng: 42, dry_mult: 0.8, dry_base: 1.75, dry_allowed: 3,
+            hist, ..Sampler::greedy()
+        };
+        assert_eq!(s_tight.pick_topk(topk).unwrap(), None);
+
+        // Non-finite entry must also fall back to full logits (`Ok(None)`).
+        let mut bad_topk = topk.to_vec();
+        bad_topk[0].1 = f32::NAN;
+        let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
+        assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
     }
 }

@@ -7,9 +7,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::GpuModel};
+use rusting_strata::{backend, gpu_model::{GpuModel, rpc::Remote}};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
-use rusting_strata::chat::{Hold, Msg, Template, Think};
+use rusting_strata::chat::{Hold, Jinja, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,6 +32,25 @@ fn range(lo: f32, hi: f32, open: bool) -> impl Fn(&str) -> Result<f32, String> +
         let ok = f.is_finite() && (if open { f > lo } else { f >= lo }) && f <= hi;
         if ok { Ok(f) } else if hi == f32::MAX { Err(format!("must be a number >= {lo}")) } else { Err(format!("must be a number in {}{lo}, {hi}]", if open { "(" } else { "[" })) }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkArg { Dynamic, Fixed(usize) }
+
+impl std::str::FromStr for ChunkArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("dynamic") { return Ok(ChunkArg::Dynamic); }
+        s.parse::<usize>().map(ChunkArg::Fixed).map_err(|_| format!("`{s}`: expected a token count or `dynamic`"))
+    }
+}
+
+fn auto_min_chunk(ctx: usize) -> usize {
+    std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
+}
+
+fn auto_max_chunk() -> usize {
+    std::env::var("STRATA_CHUNK_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(16384)
 }
 
 #[derive(Args, Clone)]
@@ -73,14 +92,16 @@ struct Engine {
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
-    /// Prefill chunk in tokens (GPU; 0 = token by token) [default: calibrated, else 4096].
+    /// Prefill chunk in tokens (GPU; 0 = token by token; `dynamic` = the prompt's own buffer in the expert arena)
+    /// [default: calibrated, else 4096].
     #[arg(long)]
-    chunk: Option<usize>,
-    /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
-    /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
-    #[arg(long, default_value = "512", value_delimiter = ',')]
+    chunk: Option<ChunkArg>,
+    /// VRAM left free on each device, in MB [default: 512 for the expert slots]. Given, it is also a floor every later
+    /// allocation keeps; not given, the engine sizes its buffers as before. One value applies to every device; `512,256`
+    /// gives one per device in `--device` order, and `0:512,1:256` gives one per GPU index.
+    #[arg(long, value_delimiter = ',')]
     vram_margin: Vec<String>,
-    /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; greedy output unchanged, sampling keeps its distribution)
+    /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; sampling keeps its distribution, greedy output can differ at a near tie)
     /// [default: calibrated, else 0].
     #[arg(long, value_name = "N", default_missing_value = "1", num_args = 0..=1)]
     mtp: Option<usize>,
@@ -112,20 +133,30 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
     #[arg(long)]
     lookup_cache_dynamic: Option<PathBuf>,
-    /// Persistent disk cache file for KV and recurrent prefix states (Warm Start across requests and restarts).
-    #[arg(long)]
+    /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
+    /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
+    /// directory path must end with `/`.
+    #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
-    /// Sampling temperature; 0 is greedy.
-    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
-    temp: f32,
-    /// Sample only from the K most likely tokens (0 = all).
-    #[arg(long, default_value_t = 0)]
-    top_k: usize,
-    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 1.0, true))]
-    top_p: f32,
-    /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off).
-    #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 1.0, false))]
-    min_p: f32,
+    /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    temp: Option<f32>,
+    /// Sampling temperature while the model is inside `<think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    think_temp: Option<f32>,
+    /// Sampling temperature after `</think>` (unset: `--temp`). A request may override it.
+    #[arg(long, value_parser = range(0.0, f32::MAX, false))]
+    answer_temp: Option<f32>,
+    /// Sample only from the K most likely tokens (0 = all) [default: the GGUF's `general.sampling.top_k`, else 0].
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Top-p [default: the GGUF's `general.sampling.top_p`, else 1].
+    #[arg(long, value_parser = range(0.0, 1.0, true))]
+    top_p: Option<f32>,
+    /// Drop the tokens whose probability is below this times the best one's (llama.cpp min-p; 0 = off)
+    /// [default: the GGUF's `general.sampling.min_p`, else 0].
+    #[arg(long, value_parser = range(0.0, 1.0, false))]
+    min_p: Option<f32>,
     /// Default presence penalty (OpenAI `presence_penalty`); needs --temp > 0. Qwen recommends 1.5 against loops.
     #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     presence_penalty: f32,
@@ -133,12 +164,13 @@ struct Engine {
     #[arg(long, default_value_t = 0.0, value_parser = range(-2.0, 2.0, false), allow_negative_numbers = true)]
     frequency_penalty: f32,
     /// Repeat penalty (llama.cpp `repeat_penalty`; 1 = off, 1.1 is a usual value) on the tokens among the last
-    /// --penalty-last-n of the reply. Needs --temp > 0.
-    #[arg(long, default_value_t = 1.0, value_parser = range(0.0, 5.0, true))]
-    repeat_penalty: f32,
-    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply).
-    #[arg(long, default_value_t = 64, allow_negative_numbers = true)]
-    penalty_last_n: i32,
+    /// --penalty-last-n of the reply. Needs --temp > 0 [default: the GGUF's `general.sampling.penalty_repeat`, else 1].
+    #[arg(long, value_parser = range(0.0, 5.0, true))]
+    repeat_penalty: Option<f32>,
+    /// How many of the reply's last tokens the repeat, presence and frequency penalties look at (0 = off, -1 = the whole reply)
+    /// [default: the GGUF's `general.sampling.penalty_last_n`, else 64].
+    #[arg(long, allow_negative_numbers = true)]
+    penalty_last_n: Option<i32>,
     /// DRY multiplier (0 = off; 0.8 is the usual value): penalizes a token that would repeat a sequence the reply
     /// already wrote, more the longer the repeat. Stops paragraph loops that a presence penalty does not. Needs --temp > 0.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, 5.0, false))]
@@ -173,10 +205,6 @@ struct Engine {
     /// with `--fixed-experts`), not with `--parallel`.
     #[arg(long, default_value_t = 0, value_name = "R")]
     tail_skip: usize,
-    /// Rescale the surviving experts' weights per token when `--tail-skip` or `BMASS` drops CPU experts, preserving
-    /// total pre-scale routing weight mass (`STRATA_TAIL_RENORM=1`). Reduces tool-call / quality drift under tail-skip.
-    #[arg(long)]
-    tail_renorm: bool,
     /// Qwen3.8 Flash-Next: the GGUF that holds the n-gram table (`per_layer_token_embd`), for a model file without it
     /// (`-noPLE`) or to use another quant of the table. Without it, a model with no table takes the one file next to
     /// it whose name has "PLE" in it (`STRATA_PLE`). Also the shard of a split model that is in another folder. With
@@ -194,10 +222,6 @@ struct Engine {
     /// that continues one of them takes it back instead of prefilling it again. 0 keeps none.
     #[arg(long, default_value_t = 4096)]
     cache_ram: usize,
-    /// Eviction policy for `--cache-ram` parked states (`value`: fewest prefill tokens per MiB leave first, protecting
-    /// long agent sessions and pinned system prompts against short subagents; `lru`: oldest non-system state first).
-    #[arg(long, default_value = "value", value_parser = ["value", "lru"])]
-    cache_ram_eviction: String,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -211,7 +235,15 @@ struct Engine {
     /// Let the model think before answering (chat and `serve`); `--think false` turns it off. A request's `chat_template_kwargs.enable_thinking` overrides it in `serve`.
     #[arg(long = "think", default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     think_default: bool,
-    /// Cap tokens inside `<think>` in `chat` and `serve`, then inject `</think>\n\n` so the model answers immediately (0 = unlimited). A request's `thinking_budget` overrides it.
+    /// A Jinja chat template file to build the prompt with instead of the model's (chat and `serve`), as llama.cpp's
+    /// `--chat-template-file`. Tool calls and thinking still follow the model's own format.
+    #[arg(long, value_name = "FILE")]
+    chat_template: Option<PathBuf>,
+    /// Build the prompt with the model's own chat template as written, through the Jinja engine, instead of the
+    /// built-in renderer (chat and `serve`).
+    #[arg(long)]
+    jinja: bool,
+    /// Cap tokens inside `<think>` in `chat` and `serve`, then insert the template’s closing `</think>` tag (0 = unlimited). A request's `thinking_budget` overrides it.
     #[arg(long, default_value_t = 0)]
     thinking_budget: usize,
     /// `serve`: the reasoning effort of a request that names none, as its `reasoning_effort`: none, off, minimal,
@@ -219,8 +251,9 @@ struct Engine {
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
     /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16).
-    #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
+    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
+    /// cache types independently.
+    #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
     /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
@@ -239,6 +272,9 @@ struct Engine {
     /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
     #[arg(long)]
     split: Option<String>,
+    /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
+    #[arg(long, value_delimiter = ',')]
+    rpc: Vec<String>,
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
@@ -258,16 +294,25 @@ struct Engine {
     /// `serve`: the projector and n-gram table the page chose for a model, by model file (`Engine::set_aux`).
     #[arg(skip)]
     aux: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
+    /// The sampling values the loaded GGUF's `general.sampling.*` supplied (`Sampling`, set before its sampler is
+    /// built); empty for a model that has none or a command with no GGUF.
+    #[arg(skip)]
+    sampling: rusting_strata::sampling::Sampling,
 }
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
+fn parse_kv_arg(s: &str) -> Result<String, String> {
+    let valid = |x: &str| matches!(x, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
+    if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
+    else { Err(format!("unsupported --kv {s} (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+}
+
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
     let base = match kv {
-        "turbo4-3" => ("turbo4", "turbo3"),
-        "turbo4-2" => ("turbo4", "turbo2"),
-        "turbo3-2" => ("turbo3", "turbo2"),
-        other => (other, other),
+        // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
+        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
     };
     let (k, v) = match (k, v) {
         (None, None) => base,
@@ -416,12 +461,6 @@ struct Hosting {
     /// `--kv`. Without it the endpoints answer 501.
     #[arg(long, value_name = "DIR")]
     slot_save_path: Option<PathBuf>,
-    /// INI/TOML file with per-model overrides (`[model-id]` sections with `model`, `alias`, `ctx`, `kv`,
-    /// `vram_margin`, `chunk`, `mtp`, `threads`, `parallel`, `device`, `mmproj`, `ple`, `reasoning_effort`,
-    /// `thinking_budget`, `max_tokens`, `tail_skip`, `cache_ram`, `think`, `preserve_thinking`), applied when
-    /// switching models and reported in `/v1/models`.
-    #[arg(long, value_name = "FILE")]
-    models_preset: Option<PathBuf>,
 }
 
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
@@ -445,8 +484,15 @@ impl Runner<'_> {
     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
     /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
     fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
-        let keep = if ids.starts_with(h) { h.len() } else { 0 };
-        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else { 0 };
+        let keep = if ids.starts_with(h) { h.len() } else {
+            let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
+            crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
+            0
+        };
+        let sys = if ids.starts_with(s) && s.len() <= keep { s.len() } else {
+            if keep > 0 { crate::detail!("chat: no system prefix ({} system ids, {keep} history ids)", s.len()); }
+            0
+        };
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
@@ -461,12 +507,12 @@ impl Runner<'_> {
     /// Feed a prompt that contains image embeddings as a fresh sequence; on the GPU it reuses the earlier request's
     /// state as `chat` does, by `p`'s rows and each image's hash (`hashes`), and keeps the state after `keep` rows.
     /// Returns the logits and the rows reused.
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
-            Runner::Gpu(g) => g.prefill_image_with(p, embs, hashes, keep, &mut |_| Ok(())),
-            Runner::Slot(c) => c.chat_image(p, embs, hashes, keep),
+            Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
+            Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
             Runner::Own(_) => anyhow::bail!("image input on a model outside the main engine"),
         }?;
         live.prefill_cached(reused);
@@ -533,10 +579,11 @@ impl Runner<'_> {
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
     }
-    fn finish(&self) -> anyhow::Result<()> {
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let st = self.expert_stats();
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
-            let st = self.expert_stats().expect("Runner::Gpu has expert stats");
+            let st = st.expect("Runner::Gpu has expert stats");
             if g.drafts.0 > 0 {
                 term::quality(None, Some(g.drafts));
                 let kind = gpu_draft_kind(g);
@@ -555,6 +602,9 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Err(e) = g.sync_saved_to_prompt_cache() {
+                say!("warning: could not save prompt cache: {e:#}");
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -610,10 +660,18 @@ impl Engine {
     }
 
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
+        self.open_model_with_defer(path, false)
+    }
+
+    fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
+            defer_preload,
         })?;
+        if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
+            anyhow::bail!("--rpc needs a Qwen-family model");
+        }
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
@@ -638,6 +696,11 @@ impl Engine {
             .or_else(|| if memory_bound { physical_cores() } else { None })
     }
 
+    /// The n-gram table for `model`: the page's choice for it, else `--ple` (a `--router` section's `ple`).
+    fn ple_for(&self, model: &Path) -> Option<&Path> {
+        self.aux.get(model).and_then(|a| a.1.as_deref()).or(self.ple.as_deref())
+    }
+
     /// The projector for `model`: the page's choice for it, else `--mmproj`, else an `mmproj*.gguf` next to it, else
     /// the model itself when it embeds the vision tower; `none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
@@ -648,30 +711,49 @@ impl Engine {
         }
     }
 
-    /// Update the vision encoder's GPU target (`device` and `backend`). Called at startup (`ds_env`) and in `serve`.
-    fn vision_gpu(&self) {
-        if self.gpu { vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0)); }
+    /// Whether `--vram-margin` was given (or sent by `/api/load`). The floor and the reserves only apply then; a run
+    /// without it keeps the 512 MB of slot margin and budgets it had before them.
+    fn margin_given(&self) -> bool { !self.vram_margin.is_empty() }
+
+    /// The `--vram-margin` value as the engine reads it: the 512 MB default when the flag was not given.
+    fn margin_spec(&self) -> Vec<String> {
+        if self.margin_given() { self.vram_margin.clone() } else { vec!["512".into()] }
     }
 
-    /// Hand `--backend`, `--device`, and `--kv` to the DeepSeek, GLM, Gemma 4 and Inkling 2 paths.
-    fn ds_env(&self) -> anyhow::Result<()> {
-        self.vision_gpu();
-        // SAFETY: called at the start of a command, before any thread reads these variables.
-        if self.gpu && std::env::var_os("STRATA_DS_GPU").is_none() {
-            unsafe { std::env::set_var("STRATA_DS_GPU", "1"); }
-        }
-        if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
-        // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
-        let given = std::env::args().any(|a| a == "--device" || a.starts_with("--device="));
-        if self.device != [0] || given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
-        if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
-        // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
-        // mixed layout silently degrades to plain f16. Always write when explicit flags were given so no prior
-        // `STRATA_KV_*` leaks across in-process loads, while still respecting user env vars when `--kv` is default.
-        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) || std::env::var_os("STRATA_KV_K").is_none() {
-            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+    /// Update the vision encoder's GPU target and VRAM margin (the first `--device` and its margin, or 0 when
+    /// `--vram-margin` was not given). Called at startup (`ds_env`) and before each `/api/load` (`serve_model`).
+    fn vision_gpu(&self) -> anyhow::Result<()> {
+        if self.gpu {
+            // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
+            // backend instance, which nothing else sets the margin on.
+            let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![0] };
+            vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0), mb.first().copied().unwrap_or(0) << 20);
         }
         Ok(())
+    }
+
+    /// Hand `--backend`, `--device`, `--kv` and `--vram-margin` (the vision encoder's and the `deepseek::mat` models')
+    /// to the DeepSeek, GLM, Gemma 4, Inkling 2 and the other own-forward paths.
+    fn ds_env(&self) -> anyhow::Result<()> {
+        let given = DEVICE_GIVEN.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::args().any(|a| a == "--device" || a.starts_with("--device="));
+        self.ds_env_with(given)
+    }
+
+    /// As `ds_env`, with whether `--device` was explicitly set for this engine (e.g. from `--preset` or `--router`).
+    fn ds_env_with(&self, device_given: bool) -> anyhow::Result<()> {
+        self.vision_gpu()?;
+        // SAFETY: called at the start of a command or between loads, before any thread reads these variables.
+        if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
+        // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
+        if self.device != [0] || device_given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
+        if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
+        // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
+        // mixed layout silently degrades to plain f16.
+        if (self.kv != "f16" || self.k.is_some() || self.v.is_some()) && std::env::var_os("STRATA_KV_K").is_none() {
+            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        }
+        self.own_margin()
     }
 
     /// DeepSeek's rayon pool: `--threads`, else one thread a physical core. The CPU computes the experts VRAM
@@ -680,30 +762,44 @@ impl Engine {
         if let Some(n) = self.threads.or_else(physical_cores) { global_pool(n); }
     }
 
-    /// `--vram-margin` for Inkling 2, whose forward keeps its own VRAM state outside the `dev` budget: the weights
-    /// leave that much of every device free and the expert pool leaves what the K/V growth to the context still needs.
-    /// Effective `--tail-renorm` (CLI flag or `STRATA_TAIL_RENORM` != 0).
-    fn eff_tail_renorm(&self) -> bool {
-        self.tail_renorm || std::env::var("STRATA_TAIL_RENORM").is_ok_and(|v| v != "0")
-    }
-
-    /// Before the model opens the GPUs, so the weight budget is computed with it. The other model families never call
-    /// this and keep the budget their fraction of free VRAM gives. Also sets `--tail-skip`, which Inkling 2's CPU
-    /// worker reads (it answers one request at a time).
-    fn inkling_margin(&self) -> anyhow::Result<()> {
-        let mb = vram_margins(&self.vram_margin, &self.device)?;
+    /// `--vram-margin` for the models that keep their VRAM state in `deepseek::mat` (DeepSeek, GLM, Gemma 4, Hy4,
+    /// Kolibri, GigaChat 4, Raon and Inkling 2). Given: the weight budget leaves that much of every device free and
+    /// every later allocation keeps it free (`Backend::set_vram_margin`). Not given: no margin and no floor, and
+    /// `own_reserve` hands Inkling 2 and GigaChat 4, the two that always took it, the 512 MB default. Before the model
+    /// opens the GPUs, so the budget is computed with it. The main engine's `GpuModel` takes the flag through
+    /// `load_split_margins`. Also sets `--tail-skip`, which Inkling 2's CPU worker reads (it answers one request at a
+    /// time).
+    fn own_margin(&self) -> anyhow::Result<()> {
+        rusting_strata::backend::set_margin_floor(self.margin_given());
+        let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![] };
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
-        rusting_strata::cpu_worker::set_bmass_allowed(true);
-        rusting_strata::cpu_worker::set_tail_renorm(self.eff_tail_renorm());
+        rusting_strata::cpu_worker::set_bmass_allowed(self.parallel <= 1);
+        rusting_strata::cpu_worker::set_tail_renorm(std::env::var("STRATA_TAIL_RENORM").ok().as_deref() == Some("1"));
         Ok(())
     }
 
-    /// The per-device `--vram-margin` (MB) a model of its own forward gets: Some for Inkling 2 and GigaChat 4, None for the others.
-    fn own_margin(&self, g: &Gguf) -> anyhow::Result<Option<Vec<usize>>> {
-        let ink = g.get("general.architecture").ok().and_then(|v| v.as_str())
-            .is_some_and(|a| rusting_strata::inkling2::is_arch(a) || a == rusting_strata::gigachat4::ARCH);
-        Ok(ink.then(|| vram_margins(&self.vram_margin, &self.device)).transpose()?)
+    /// The VRAM a model's own forward needs beyond its weight budget and `--vram-margin`: the K/V cache, the state and
+    /// the prompt scratch, which are allocated after the budget fills. `deepseek::mat::reserve_for` turns `--ctx` and
+    /// the prefill chunk into a size; 0 for the architectures without a measurement. Only when `--vram-margin` was
+    /// given: without it the budget is the fraction's, as before the floor. Called where the architecture is known,
+    /// before its forward opens the GPUs.
+    fn own_reserve(&self, g: &Gguf) {
+        let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
+        if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if !self.margin_given() {
+            // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
+            if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+            }
+            return;
+        }
+        // What the engines read: `--ctx` through `crate::ctx_limit`, else the trained context (Hy4 and Raon default to
+        // 32768 when the file does not say).
+        let trained = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64()).map(|v| v as usize)
+            .unwrap_or(if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::raon::ARCH { 32768 } else { self.ctx });
+        let ctx = rusting_strata::ctx_limit(trained);
+        rusting_strata::deepseek::mat::dev_set_reserve(rusting_strata::deepseek::mat::reserve_for(arch, ctx, own_chunk(arch)));
     }
 
     /// Models on their own code path never call `Engine::runner`, the only place that reads a calibration file.
@@ -738,7 +834,8 @@ impl Engine {
     /// Fills settings not given on the command line from the model's calibration file, else built-in defaults.
     fn ram_cap(&self) -> Option<u64> { memory::ram_cap((self.ram_margin as u64) << 20, (self.max_ram as u64) << 20) }
     /// A copy with the load options of an `/api/load` body applied (`ctx`, `kv`, `cache_ram`, `vram_margin`, `mtp`,
-    /// `chunk`); a field that is absent or null keeps its value.
+    /// `chunk`); a field that is absent or null keeps its value. `vram_margin` takes a number of MB for every device,
+    /// as before, or the flag's per-device string (`512,256`, `0:512,1:256`).
     fn with(&self, v: &serde_json::Value) -> anyhow::Result<Engine> {
         let num = |k: &str, lo: u64, hi: u64| -> anyhow::Result<Option<usize>> {
             if v[k].is_null() { return Ok(None); }
@@ -748,36 +845,28 @@ impl Engine {
         let mut e = self.clone();
         if let Some(n) = num("ctx", 256, 1 << 20)? { e.ctx = n; }
         if let Some(n) = num("cache_ram", 0, 1 << 20)? { e.cache_ram = n; }
-        let margin_given = !v["vram_margin"].is_null();
-        if let Some(s) = v["vram_margin"].as_str() {
-            let spec: Vec<String> = s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-            anyhow::ensure!(!spec.is_empty(), "vram_margin must not be empty");
-            e.vram_margin = spec;
-        } else if let Some(n) = num("vram_margin", 0, 1 << 20)? {
-            e.vram_margin = vec![n.to_string()];
-        }
         if let Some(n) = num("mtp", 0, 8)? { e.mtp = Some(n); }
-        if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(n); }
+        if v["chunk"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("dynamic")) { e.chunk = Some(ChunkArg::Dynamic); } else if let Some(n) = num("chunk", 0, 1 << 20)? { e.chunk = Some(ChunkArg::Fixed(n)); }
         // 0 is the server's own; `serve` puts `--threads` back for it.
         if let Some(n) = num("threads", 0, 1024)? { e.threads = (n > 0).then_some(n); }
         if let Some(n) = num("parallel", 1, 255)? {
-            if e.parallel > 1 && n == 1 && v["mtp"].is_null() && e.mtp == Some(0) { e.mtp = None; }
+            // A load with several slots turned MTP off (`resolve_flags`); with one slot again it takes its default back.
+            if e.parallel > 1 && n == 1 && v["mtp"].is_null() { e.mtp = None; }
             e.parallel = n;
         }
         if !v["device"].is_null() {
             // As `--device` takes it: `0` or `0,1`.
             e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
                 .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
-            anyhow::ensure!(!e.device.is_empty(), "device must not be empty");
         }
-        // Validate carried or updated per-device `vram_margin` and `--split` against the effective `device` list
-        // before unloading the running model so invalid combinations fail with HTTP 400.
-        if margin_given || !v["device"].is_null() {
+        // After `device`: a per-device margin is checked against the devices this load will use, whether it came from
+        // this request or was carried over from an earlier one; a carried `--split` is checked against the new count.
+        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? {
+            e.vram_margin = spec;
+        } else if !v["device"].is_null() && e.margin_given() {
             vram_margins(&e.vram_margin, &e.device)?;
         }
-        if !v["device"].is_null() {
-            let _ = split_arg(e.split.as_deref(), e.device.len())?;
-        }
+        if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
             // The values of `--kv`. A new `kv` replaces a `--k`/`--v` pair of the command line.
             e.kv = v["kv"].as_str().filter(|k| effective_kv(k, None, None).is_ok()).context("kv must be one of the --kv values, such as f16, q8, q4, q2 or turbo4")?.into();
@@ -787,7 +876,6 @@ impl Engine {
             e.status_interval = Some(parse_status_interval(v["status_interval"].as_str().context("status_interval must be a duration string")?).map_err(anyhow::Error::msg)?);
         }
         if !v["pretty"].is_null() { e.pretty = v["pretty"].as_bool().context("pretty must be true or false")?; }
-        if !v["tail_renorm"].is_null() { e.tail_renorm = v["tail_renorm"].as_bool().context("tail_renorm must be true or false")?; }
         if !v["graph"].is_null() {
             e.graph = v["graph"].as_bool().context("graph must be true or false")?;
         } else if !v["status_graph"].is_null() {
@@ -847,10 +935,20 @@ impl Engine {
         }
         let mut ngram_cfg = self.ngram_config()?;
         ngram_cfg.n_vocab = m.cfg.n_vocab;
-        let auto_chunk = self.chunk.is_none();
+        if m.cfg.arch == "minicpm5_moe" {
+            anyhow::ensure!(
+                self.mtp_model.is_none()
+                    && (m.cfg.dflash.is_some() || self.draft_model.is_none()),
+                "MiniCPM5 speculative decoding supports only a DFlash draft model (--draft-model with a DFlash file); MTP and standalone draft models are not implemented for it");
+        }
+        let auto_given = self.chunk == Some(ChunkArg::Dynamic);
+        let auto_chunk = self.chunk.is_none() || self.chunk == Some(ChunkArg::Dynamic);
         let (mtp_given, short_given, threads_given) = (self.mtp.is_some(), self.short.is_some(), self.threads.is_some());
         let mut mtp_cal = false;
-        self.chunk.get_or_insert(get("chunk").unwrap_or(4096));
+        self.chunk = Some(match self.chunk {
+            Some(c) => c,
+            None => ChunkArg::Fixed(get("chunk").unwrap_or(4096)),
+        });
         // The draft count was measured with this draft file (`calibrate --mtp-model/--draft-model`), or with none.
         let aux = self.aux_model_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let cal_mtp = get("mtp").filter(|_| v["aux"].as_str() == aux.as_deref());
@@ -885,7 +983,7 @@ impl Engine {
                 Err(_) => e.kv.clone(),
             };
             say!("settings: ctx {}, kv {}, chunk {chunk} ({}), mtp {mtp} ({}), short {short} ({}), threads {} ({}), cache-ram {} MB",
-            e.ctx, kv, setting_source("chunk", !auto_chunk, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
+            e.ctx, kv, setting_source("chunk", !auto_chunk || auto_given, get("chunk").is_some()), setting_source("mtp", mtp_given, mtp_cal),
             setting_source("short", short_given, get("short").is_some()),
             threads.map_or("all".into(), |n| n.to_string()), setting_source("threads", threads_given, get("threads").is_some()), e.cache_ram);
         };
@@ -907,7 +1005,7 @@ impl Engine {
         }
         rusting_strata::cpu_worker::set_tail_skip(if parallel > 1 { 0 } else { self.tail_skip });
         rusting_strata::cpu_worker::set_bmass_allowed(parallel <= 1);
-        rusting_strata::cpu_worker::set_tail_renorm(parallel == 1 && self.eff_tail_renorm());
+        rusting_strata::cpu_worker::set_tail_renorm(std::env::var("STRATA_TAIL_RENORM").ok().as_deref() == Some("1"));
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // read by ExpertCache::new
         // Before the first weight is uploaded: fail if a pipeline these weight types need does not fit the device's
         // shared memory (Vulkan; a no-op elsewhere). No pipeline or model buffer exists yet.
@@ -920,54 +1018,131 @@ impl Engine {
             }
         }
         for b in &bk { b.preflight(&types, false)?; }
-        let margins = vram_margins(&self.vram_margin, &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
-        if ngram_cfg.is_enabled() || ((m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1) {
+        rusting_strata::backend::set_margin_floor(self.margin_given());
+        let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
+        if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
         } else {
             unsafe { std::env::remove_var("STRATA_SPEC_SNAP") };
         }
-        // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
-        let split = match split_arg(self.split.as_deref(), self.device.len())? {
-            Some(s) => Some(s),
-            None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
+        let mut mtp = mtp;
+        let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
+        // `--rpc`: the workers load the first layers, this machine the rest. Once: a local retry below keeps them.
+        let (remotes, start, split) = if self.rpc.is_empty() {
+            // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
+            let split = match split_arg(self.split.as_deref(), self.device.len())? {
+                Some(s) => Some(s),
+                None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
+            };
+            (vec![], 0, split)
+        } else {
+            anyhow::ensure!(self.parallel <= 1, "--parallel does not work with --rpc");
+            anyhow::ensure!(!auto_given, "--chunk dynamic does not work with --rpc");
+            anyhow::ensure!(self.prompt_cache.is_none(), "--prompt-cache does not work with --rpc");
+            self.rpc_load(m, &bk, k)?
         };
-        let (ns, k) = (self.parallel, mtp);
+        let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_margins(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns) {
+            match GpuModel::load_split_from(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto, start) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
-                Err(e) if auto_chunk && self.chunk() > 512 && vram_short(&e) => {
-                    let half = self.chunk() / 2;
-                    say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.chunk());
-                    self.chunk = Some(half);
+                Err(e) if auto_chunk && vram_short(&e) => {
+                    let mut retried = false;
+                    if let Some((min, max)) = auto.as_mut() {
+                        let next = ((*max / 2) / 256 * 256).max(*min);
+                        if next < *max {
+                            say!("prefill buffer for {max} tokens leaves too little VRAM, loading again with {next} (STRATA_CHUNK_MAX bounds it): {e:#}");
+                            *max = next;
+                            retried = true;
+                        }
+                    }
+                    if !retried && self.load_chunk(m, ns) > 512 {
+                        let half = self.load_chunk(m, ns) / 2;
+                        say!("prefill chunk {} leaves too little VRAM, loading again with {half} (--chunk sets it)", self.load_chunk(m, ns));
+                        self.chunk = Some(ChunkArg::Fixed(half));
+                        auto = None;
+                        retried = true;
+                    }
+                    if !retried { break Err(e).context(LOAD_HINT)? }
                     bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
                 }
                 r => break r.context(LOAD_HINT)?,
             }
         };
-        if ngram_cfg.is_enabled() {
-            let tok = Tokenizer::from_gguf(&m.w.g).ok();
-            g.init_slot_ngrams(|| rusting_strata::ngram::NgramDrafter::new(ngram_cfg.clone(), tok.as_ref()))?;
+        match (auto_given, g.pf_chunk_bounds()) {
+            (true, Some((min, max))) => say!("prefill chunk: dynamic, {min} tokens at rest and up to {max} for a prompt (STRATA_CHUNK_MIN/MAX bound it)"),
+            (true, None) => say!("prefill chunk: dynamic was dropped, this load runs a {} token chunk", g.pf_chunk()),
+            _ => {}
         }
+        if !remotes.is_empty() {
+            let line = remotes.iter().map(|(r, _, _)| format!("{}-{} on {}", r.range.start, r.range.end - 1, r.addr)).collect::<Vec<_>>().join(", ");
+            say!("layers {line}, {start}-{} on this machine", m.cfg.n_layer - 1);
+            let k = g.set_rpc(remotes);
+            if k < mtp { mtp = k; self.mtp = Some(mtp); }
+        }
+        let post_capped = cap_default_mtp(mtp, mtp_given, mtp_cal, g.has_offloaded_experts());
+        if post_capped < g.k {
+            let actual = g.cap_k(post_capped);
+            say!("--mtp: capping default {mtp} to {actual} (partially offloaded MoE; pass --mtp {mtp} to override)");
+            mtp = actual;
+            self.mtp = Some(mtp);
+        }
+        if ngram_cfg.is_enabled() && self.parallel <= 1 {
+            let tok = Tokenizer::from_gguf(&m.w.g).ok();
+            g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
+        }
+        // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
+        if !self.rpc.is_empty() { self.cache_ram = 0; }
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
-        g.cache_eviction_value = match std::env::var("STRATA_CACHE_EVICTION").ok().as_deref() {
-            Some("lru") | Some("LRU") => false,
-            Some("value") | Some("VALUE") => true,
-            _ => self.cache_ram_eviction != "lru",
-        };
         if let Some(p) = &self.prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }
-            if let Err(e) = g.load_prompt_cache(p) {
-                say!("warning: could not load prompt cache {}: {e:#}", p.display());
+            let path = prompt_cache_path(p, model);
+            if let Err(e) = g.load_prompt_cache(&path) {
+                say!("warning: could not load prompt cache {}: {e:#}", path.display());
             }
         }
         Ok(Runner::Gpu(Box::new(g)))
     }
+    /// Connect to the `--rpc` workers and load the first layers on them, split with the local devices `bk` by
+    /// `--split` (workers first) or by free VRAM. Returns the workers with their rollback snapshots and draft length,
+    /// the first local layer, and the local devices' shares.
+    #[allow(clippy::type_complexity)]
+    fn rpc_load(&self, m: &Model<'_>, bk: &[Box<dyn backend::Backend>], k: usize) -> anyhow::Result<(Vec<(Remote, usize, usize)>, usize, Option<Vec<f64>>)> {
+        rusting_strata::gpu_model::rpc::refuse(m)?;
+        let hash = m.w.g.header_hash();
+        let mut conns = vec![];
+        for a in &self.rpc {
+            let mut r = Remote::connect(a)?;
+            let h = r.hello()?;
+            rusting_strata::gpu_model::rpc::check_model(a, &h, hash)?;
+            detail!("worker {a}: {} {} ({}), {} MB free", h.backend, h.device, h.n_layer, h.free_vram >> 20);
+            conns.push((r, h.free_vram as f64));
+        }
+        let n = self.rpc.len() + bk.len();
+        let share = match split_arg(self.split.as_deref(), n)? {
+            Some(s) => s,
+            None => conns.iter().map(|c| Ok(c.1)).chain(bk.iter().map(|b| Ok(b.mem_info()?.0 as f64))).collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let ends = rusting_strata::gpu_model::split_ends(&share, m.cfg.n_layer);
+        let start = ends[self.rpc.len()];
+        anyhow::ensure!(start < m.cfg.n_layer, "this machine gets no layers (see --split)");
+        let (kk, kv) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        let snap = std::env::var_os("STRATA_SPEC_SNAP").is_some();
+        let mut out = vec![];
+        for (i, (mut r, _)) in conns.into_iter().enumerate() {
+            let range = ends[i]..ends[i + 1];
+            anyhow::ensure!(!range.is_empty(), "worker {} gets no layers (see --split)", r.addr);
+            let (nsnap, rk) = r.load(range, self.ctx, self.chunk(), k, &format!("{kk}/{kv}"), self.llama_numerics, snap)?;
+            out.push((r, nsnap, rk));
+        }
+        Ok((out, start, (bk.len() > 1).then(|| share[self.rpc.len()..].to_vec())))
+    }
+
     fn ngram_config(&self) -> anyhow::Result<rusting_strata::ngram::NgramConfig> {
         let types = rusting_strata::ngram::SpecType::parse_list(&self.spec_type)?;
         anyhow::ensure!((1..=rusting_strata::cpu_worker::TMAX - 1).contains(&self.spec_draft_n_max),
@@ -986,12 +1161,39 @@ impl Engine {
         })
     }
     fn sampler(&self) -> Sampler {
-        Sampler { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p, rng: seed(self.seed),
-            presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: self.repeat_penalty,
-            last_n: self.penalty_last_n, dry_mult: self.dry_multiplier,
+        let d = self.sampling_flags().resolve(&self.sampling).defaults;
+        Sampler { temp: d.temp, top_k: d.top_k, top_p: d.top_p, min_p: d.min_p, rng: seed(self.seed), think_temp: self.think_temp, answer_temp: self.answer_temp,
+            presence: self.presence_penalty, frequency: self.frequency_penalty, repeat: d.repeat,
+            last_n: d.last_n, dry_mult: self.dry_multiplier,
             dry_base: self.dry_base, dry_allowed: self.dry_allowed_length, ..Sampler::greedy() }
     }
-    fn chunk(&self) -> usize { self.chunk.unwrap_or(4096) }
+    /// The sampling flags that were given, for `Sampling::resolve` (the ones that were not keep `None`).
+    fn sampling_flags(&self) -> rusting_strata::sampling::Sampling {
+        rusting_strata::sampling::Sampling { temp: self.temp, top_k: self.top_k, top_p: self.top_p, min_p: self.min_p,
+            repeat: self.repeat_penalty, last_n: self.penalty_last_n }
+    }
+    /// Take the sampling defaults of a loaded GGUF (`general.sampling.*`) for the samplers built from here on, and
+    /// say so once. A GGUF that sets no temperature stays greedy unless a flag says otherwise (a note with
+    /// `STRATA_VERBOSE`). Models with their own decoder (`config::OWN_ARCHS`, except Inkling 2) decode greedily and
+    /// never read the sampler, so they print neither line.
+    fn take_sampling(&mut self, g: &Gguf) {
+        self.sampling = rusting_strata::sampling::Sampling::from_meta(&g.meta);
+        let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("");
+        if rusting_strata::config::OWN_ARCHS.contains(&arch) && !rusting_strata::inkling2::is_arch(arch) { return; }
+        if let Some(line) = self.sampling.describe() { say!("{line}"); }
+        if let Some(line) = self.sampling_flags().resolve(&self.sampling).warning { rusting_strata::detail!("{line}"); }
+    }
+    fn chunk(&self) -> usize {
+        match self.chunk { Some(ChunkArg::Fixed(n)) => n, Some(ChunkArg::Dynamic) => auto_min_chunk(self.ctx), None => 4096 }
+    }
+    /// The chunk a load of `m` starts from (see `GpuModel::load_part`): `--chunk dynamic` rests at its minimum when
+    /// the model gets the arena, and loads the fixed chunk the loader substitutes when it does not.
+    fn load_chunk(&self, m: &Model, ns: usize) -> usize {
+        match self.chunk {
+            Some(ChunkArg::Dynamic) if !GpuModel::arena_possible(m, ns) => auto_min_chunk(self.ctx).max(4096.min(self.ctx)),
+            _ => self.chunk(),
+        }
+    }
     fn mtp(&self) -> usize { self.mtp.unwrap_or(0) }
     fn aux_model_path(&self) -> Option<&Path> { self.draft_model.as_deref().or(self.mtp_model.as_deref()) }
 
@@ -1022,6 +1224,7 @@ impl Engine {
     fn own_warn(&self, g: &Gguf) {
         let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) else { return };
         if !rusting_strata::config::OWN_ARCHS.contains(&arch) { return; }
+        if !self.lora.is_empty() { say!("warning: '{arch}' models do not apply LoRA adapters: --lora is ignored"); }
         let mtp = self.mtp.is_some_and(|n| n > 0) || self.mtp_model.is_some();
         // GigaChat 4 drafts one token a step with the MTP block of its own file.
         if arch == rusting_strata::gigachat4::ARCH {
@@ -1082,6 +1285,31 @@ mod status_interval_tests {
     }
 }
 
+/// `/api/load`'s `vram_margin` option as a `--vram-margin` spec: a number for every device, or one of the flag's
+/// per-device strings (`512,256`, `0:512,1:256`). `None` when absent or null, so the value stays.
+fn load_margin(v: &serde_json::Value, devices: &[usize]) -> anyhow::Result<Option<Vec<String>>> {
+    if v.is_null() { return Ok(None); }
+    let spec = match v {
+        serde_json::Value::Number(n) => {
+            let mb = n.as_u64().context("vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`")?;
+            anyhow::ensure!(mb <= 1 << 20, "vram_margin must be a whole number of MB from 0 to 1048576, or a string like `512,256` or `0:512,1:256`");
+            vec![mb.to_string()]
+        }
+        serde_json::Value::String(s) => {
+            let parts: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+            // An empty entry (`512,,256`, `512,`) is a typo; dropping it would load with other margins than were sent.
+            anyhow::ensure!(parts.iter().all(|p| !p.is_empty()), "vram_margin `{s}` has an empty entry");
+            parts
+        }
+        _ => anyhow::bail!("vram_margin must be a whole number of MB, or a string like `512,256` or `0:512,1:256`"),
+    };
+    anyhow::ensure!(!spec.is_empty(), "vram_margin: no value");
+    // The same parser the flag uses, against the server's devices, so a bad value is refused when it is sent rather
+    // than when the model loads.
+    vram_margins(&spec, devices)?;
+    Ok(Some(spec))
+}
+
 /// Per-device VRAM margins in MB from `--vram-margin`: one value for every device, one per device like `512,256`,
 /// or one per GPU index like `0:512,1:256`. The result is in the order of `devices`.
 fn vram_margins(spec: &[String], devices: &[usize]) -> anyhow::Result<Vec<usize>> {
@@ -1131,13 +1359,7 @@ struct ImageInput {
 /// Sizes rayon's global pool, which can be built once. Not from inside the pool of a `serve` load with the page's
 /// `threads`: that size is for that load only.
 fn global_pool(n: usize) {
-    rusting_strata::ops::enable_ftz_daz();
-    if rayon::current_thread_index().is_none() {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .start_handler(|_| rusting_strata::ops::enable_ftz_daz())
-            .build_global();
-    }
+    if rayon::current_thread_index().is_none() { let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global(); }
 }
 
 /// Physical cores, not SMT siblings: the CPU expert workers are memory-bound, and oversubscribing them with the
@@ -1257,17 +1479,75 @@ fn cache_grid(key: u64, grid: (usize, usize)) {
     while g.len() > GRID_CACHE_MAX { g.pop_back(); }
 }
 
-/// Compute the merged token grid `(nx, ny)` and cache hash for every image without running the vision encoder.
+/// The attachments of a request as the prompt sees them: one entry per image token span (an image is one span, a video
+/// one per pair of frames), plus per source the stamps a video puts before its spans.
+struct Media {
+    grids: Vec<(usize, usize)>,
+    hashes: Vec<u64>,
+    /// The source (index into the request's images and videos) of each span, and the span's place within it.
+    owner: Vec<usize>,
+    group: Vec<usize>,
+    /// Per source: a video's `<t seconds>` stamps, one per span; empty for an image.
+    stamps: Vec<Vec<String>>,
+    /// Per source: the bytes read while measuring it, so encoding decodes the same payload.
+    raw: Vec<Option<Vec<u8>>>,
+}
+
+impl Media {
+    /// The spans of the first `n` sources: grids and stamps for the prompt of a history.
+    fn prefix(&self, n: usize) -> (ImageInput, &[Vec<String>]) {
+        let spans = self.owner.iter().filter(|&&o| o < n).count();
+        (ImageInput { grids: self.grids[..spans].to_vec(), embeddings: vec![], hashes: vec![] }, &self.stamps[..n])
+    }
+}
+
+const VIDEO_LAYOUT_CACHE_MAX: usize = 32;
+static VIDEO_LAYOUT_CACHE: std::sync::Mutex<std::collections::VecDeque<(u64, vision::video::VideoLayout)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The cache key of group `g` of the video keyed `key`: hashing the source once, not once a group.
+fn video_group_key(key: u64, g: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (key, "video-group", g).hash(&mut h);
+    h.finish()
+}
+
+/// Compute the merged token grid `(nx, ny)` and cache hash of every span of `images` without running the vision
+/// encoder. An entry of `images` is an image, or a video (`chat::VIDEO_TAG`) that is probed, not decoded.
 /// When `keep_raw` is true, each cold miss reads the source once and returns its raw bytes so encoding decodes
 /// the exact same payload without re-fetching URLs or re-reading files.
-fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<(Vec<(usize, usize)>, Vec<u64>, Vec<Option<Vec<u8>>>)> {
+fn media_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Result<Media> {
     let mut projector = None;
-    let mut grids = Vec::with_capacity(images.len());
-    let mut hashes = Vec::with_capacity(images.len());
-    let mut raw = Vec::with_capacity(images.len());
-    for src in images {
+    let mut m = Media { grids: vec![], hashes: vec![], owner: vec![], group: vec![], stamps: vec![], raw: vec![] };
+    for (si, src) in images.iter().enumerate() {
         let key = image_key(mmproj, src);
-        hashes.push(key);
+        if let Some(url) = rusting_strata::chat::video_source(src) {
+            let cached = {
+                let mut c = VIDEO_LAYOUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                c.iter().position(|e| e.0 == key).map(|i| { let e = c.remove(i).unwrap(); c.push_front(e.clone()); e.1 })
+            };
+            let (layout, bytes) = match cached {
+                Some(l) => (l, None),
+                None => {
+                    let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+                    let bytes = vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?;
+                    let layout = vision::video::layout(projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes.as_slice())))?;
+                    let mut c = VIDEO_LAYOUT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    c.push_front((key, layout.clone()));
+                    c.truncate(VIDEO_LAYOUT_CACHE_MAX);
+                    (layout, keep_raw.then_some(bytes))
+                }
+            };
+            for g in 0..layout.stamps.len() {
+                m.grids.push(layout.grid);
+                m.hashes.push(video_group_key(key, g));
+                m.owner.push(si);
+                m.group.push(g);
+            }
+            m.stamps.push(layout.stamps);
+            m.raw.push(bytes);
+            continue;
+        }
         let hit = {
             let mut g = GRID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = g.iter().position(|e| e.0 == key) {
@@ -1278,43 +1558,48 @@ fn image_grids(mmproj: &Path, images: &[String], keep_raw: bool) -> anyhow::Resu
                 None
             }
         };
-        if let Some(grid) = hit {
-            grids.push(grid);
-            raw.push(None);
-            continue;
-        }
-        let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
-        let (w, h, bytes) = if keep_raw {
-            let bytes = vision::load_bytes(src)?;
-            let (w, h) = vision::dimensions_from_bytes(&bytes)?;
-            (w, h, Some(bytes))
-        } else {
-            let (w, h) = vision::image_dimensions(src)?;
-            (w, h, None)
+        let (grid, bytes) = match hit {
+            Some(grid) => (grid, None),
+            None => {
+                let projector = match &mut projector { Some(p) => p, None => projector.insert(VisionProjector::open(mmproj)?) };
+                let (w, h, bytes) = if keep_raw {
+                    let bytes = vision::load_bytes(src)?;
+                    let (w, h) = vision::dimensions_from_bytes(&bytes)?;
+                    (w, h, Some(bytes))
+                } else {
+                    let (w, h) = vision::image_dimensions(src)?;
+                    (w, h, None)
+                };
+                let grid = projector.count_tokens(w, h)?;
+                cache_grid(key, grid);
+                (grid, bytes)
+            }
         };
-        let grid = projector.count_tokens(w, h)?;
-        cache_grid(key, grid);
-        grids.push(grid);
-        raw.push(bytes);
+        m.grids.push(grid);
+        m.hashes.push(key);
+        m.owner.push(si);
+        m.group.push(0);
+        m.stamps.push(vec![]);
+        m.raw.push(bytes);
     }
-    Ok((grids, hashes, raw))
+    Ok(m)
 }
 
-/// Encode only the images marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
+/// Encode only the spans marked `needed` that are not already in `IMAGE_CACHE`, calling `reserve_vram` once with
 /// the peak VRAM required (when GPU vision is enabled) so `--vram-margin 0` can still run on the GPU.
+/// A video is decoded and encoded whole, once, and every one of its groups is cached.
 fn encode_images_for<F>(
     mmproj: &Path,
     images: &[String],
-    grids: &[(usize, usize)],
-    hashes: &[u64],
-    raw: &[Option<Vec<u8>>],
+    media: &Media,
     needed: &[bool],
     reserve_vram: F,
 ) -> anyhow::Result<Vec<Vec<Vec<f32>>>>
 where
     F: FnOnce(usize, &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()>,
 {
-    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); images.len()];
+    let (grids, hashes) = (&media.grids, &media.hashes);
+    let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); grids.len()];
     let mut missing: Vec<usize> = Vec::new();
     {
         let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1343,10 +1628,31 @@ where
     };
     let mut encoded: Vec<(u64, (usize, usize), std::sync::Arc<Vec<Vec<f32>>>)> = Vec::with_capacity(unique.len());
     reserve_vram(vram_need, &mut || {
+        let mut videos_done: Vec<usize> = Vec::new();
         for &i in &unique {
-            let img = match raw.get(i).and_then(|b| b.as_deref()) {
+            let si = media.owner[i];
+            if let Some(url) = rusting_strata::chat::video_source(&images[si]) {
+                if videos_done.contains(&si) { continue; }
+                videos_done.push(si);
+                let bytes = match media.raw.get(si).and_then(|b| b.as_deref()) {
+                    Some(b) => b.to_vec(),
+                    None => vision::load_remote_bytes(url, vision::video::max_video_bytes()).context("video")?,
+                };
+                let t0 = Instant::now();
+                let video = vision::encode_video(&projector, &vision::VideoSource::Bytes(std::sync::Arc::from(bytes)))?;
+                // The spans of one source are consecutive: this video's first, then one for each group.
+                let first = i - media.group[i];
+                anyhow::ensure!(video.groups.len() == media.stamps[si].len() && video.groups.iter().all(|g| (g.nx, g.ny) == grids[first]),
+                    "video changed between size check and encode ({} groups vs {})", video.groups.len(), media.stamps[si].len());
+                say!("video: {} groups of {}x{} tokens encoded in {:.1} s", video.groups.len(), grids[first].0, grids[first].1, t0.elapsed().as_secs_f64());
+                for (g, grp) in video.groups.into_iter().enumerate() {
+                    encoded.push((hashes[first + g], grids[first + g], std::sync::Arc::new(grp.embeddings)));
+                }
+                continue;
+            }
+            let img = match media.raw.get(si).and_then(|b| b.as_deref()) {
                 Some(bytes) => vision::decode_bytes(bytes)?,
-                None => vision::load_image(&images[i])?,
+                None => vision::load_image(&images[si])?,
             };
             let t0 = Instant::now();
             let (feats, nx, ny) = vision::encode_image(&projector, &img)?;
@@ -1375,29 +1681,68 @@ where
 
 /// Decode and encode every `--image` with the projector at `mmproj`. Encodings are kept in a bounded LRU cache.
 fn load_images(mmproj: &Path, images: &[String]) -> anyhow::Result<ImageInput> {
-    let (grids, hashes, raw) = image_grids(mmproj, images, true)?;
-    let needed = vec![true; images.len()];
-    let embeddings = encode_images_for(mmproj, images, &grids, &hashes, &raw, &needed, |_, f| f())?;
-    Ok(ImageInput { grids, embeddings, hashes })
+    let media = media_grids(mmproj, images, true)?;
+    let needed = vec![true; media.grids.len()];
+    let embeddings = encode_images_for(mmproj, images, &media, &needed, |_, f| f())?;
+    Ok(ImageInput { grids: media.grids, embeddings, hashes: media.hashes })
+}
+
+/// Decode and encode one `--video` with the projector at `mmproj`. Each group's embeddings become one image span
+/// (all groups reuse the `<|image_pad|>` id) and its stamp line, returned apart.
+fn load_video(mmproj: &Path, path: &Path) -> anyhow::Result<(ImageInput, Vec<String>)> {
+    let path = vision::video::check_local_path(&path.to_string_lossy())?;
+    let projector = VisionProjector::open(mmproj)?;
+    let t0 = Instant::now();
+    let video = vision::encode_video(&projector, &vision::VideoSource::Path(path.clone()))?;
+    let (nx, ny) = video.groups.first().map_or((0, 0), |g| (g.nx, g.ny));
+    let input = ImageInput {
+        grids: video.groups.iter().map(|g| (g.nx, g.ny)).collect(),
+        embeddings: video.groups.iter().map(|g| g.embeddings.clone()).collect(),
+        hashes: video.groups.iter().enumerate().map(|(g, _)| image_key(mmproj, &format!("{}#video{g}", path.display()))).collect(),
+    };
+    let stamps: Vec<String> = video.groups.iter().map(|g| g.stamp.clone()).collect();
+    say!("video: {} groups of {nx}x{ny} tokens in {:.1} s", input.grids.len(), t0.elapsed().as_secs_f64());
+    Ok((input, stamps))
+}
+
+/// Put each group's stamp and vision tokens where the prompt has `<video>` (before it without a placeholder).
+fn build_video_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    let n_mark = prompt.matches("<video>").count();
+    anyhow::ensure!(n_mark <= 1, "prompt has {n_mark} <video> placeholders for one --video");
+    let (before, after) = prompt.split_once("<video>").unwrap_or(("", prompt));
+    vision::video::video_prompt(tok, before, stamps, after, &input.grids)
 }
 
 /// Expand `<image>` placeholders into the projector's vision tokens and assign M-RoPE positions.
 fn build_image_prompt(tok: &Tokenizer, input: &ImageInput, images: &[String], prompt: &str) -> anyhow::Result<vision::Prompt> {
+    build_media_prompt(tok, input, &vec![Vec::new(); images.len()], prompt)
+}
+
+/// Like `build_image_prompt` for sources that may be videos: `stamps` has one entry per source, and a video's entry
+/// puts each group's `<t seconds>` line before its vision tokens, as llama.cpp's mtmd lays out a Qwen3-VL video.
+fn build_media_prompt(tok: &Tokenizer, input: &ImageInput, stamps: &[Vec<String>], prompt: &str) -> anyhow::Result<vision::Prompt> {
     let (start, end, pad) = (
         tok.token_id("<|vision_start|>").context("tokenizer has no <vision_start|>")?,
         tok.token_id("<|vision_end|>").context("tokenizer has no <vision_end|>")?,
         tok.token_id("<|image_pad|>").context("tokenizer has no <image_pad|>")?,
     );
     let tokens = "<|vision_start|><|image_pad|><|vision_end|>";
+    let unit = |s: &Vec<String>| if s.is_empty() { tokens.to_string() } else { s.iter().map(|t| format!("{t}{tokens}")).collect() };
     let mark = rusting_strata::chat::image_mark(prompt);
-    let n_mark = if images.is_empty() { 0 } else { prompt.matches(mark).count() };
-    let text = if n_mark == 0 {
-        format!("{}{}", tokens.repeat(images.len()), prompt)
+    let n_mark = if stamps.is_empty() { 0 } else { prompt.matches(mark).count() };
+    // The text around each attachment is tokenized apart from it, as mtmd does with its chunks: a space before a
+    // stamp must not merge with the stamp's `<`.
+    let mut ids = Vec::new();
+    if n_mark == 0 {
+        for s in stamps { ids.extend(tok.encode(&unit(s))?); }
+        ids.extend(tok.encode(prompt)?);
     } else {
-        anyhow::ensure!(n_mark == images.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", images.len());
-        prompt.replace(mark, tokens)
-    };
-    let ids = tok.encode(&text)?;
+        anyhow::ensure!(n_mark == stamps.len(), "prompt has {n_mark} <image> placeholder(s) for {} --image(s)", stamps.len());
+        for (i, part) in prompt.split(mark).enumerate() {
+            if i > 0 { ids.extend(tok.encode(&unit(&stamps[i - 1]))?); }
+            ids.extend(tok.encode(part)?);
+        }
+    }
     vision::expand_images(&ids, start, end, pad, &input.grids)
 }
 
@@ -1430,6 +1775,15 @@ fn vram_short(e: &anyhow::Error) -> bool {
 }
 const LOAD_HINT: &str = "loading the model onto the GPU failed (if VRAM ran out: lower --ctx, add --kv q8, or close programs using VRAM)";
 
+/// Default speculative draft cap when routed MoE experts are partially offloaded: verifying 4 tokens (1 + 3 drafts)
+/// avoids the ~2x host expert miss jump seen at 8 tokens (1 + 7 drafts) on CUDA while keeping explicit `--mtp` and
+/// calibrated values intact (applies to MTP, DFlash, and standalone draft models).
+const PARTIAL_MOE_DEFAULT_MTP: usize = 3;
+
+fn cap_default_mtp(mtp: usize, mtp_given: bool, mtp_cal: bool, offloaded_moe: bool) -> usize {
+    if !mtp_given && !mtp_cal && offloaded_moe { mtp.min(PARTIAL_MOE_DEFAULT_MTP) } else { mtp }
+}
+
 /// Settle the flag combinations that cannot all take effect: an invalid request (`--parallel` outside 1..=255) is an
 /// error; a feature that cannot run is turned off with one message naming the flag and the reason. `parallel` 0 means
 /// "not set" (commands other than `serve`), treated as one slot. Returns the notices, the slots in effect and the MTP
@@ -1443,16 +1797,15 @@ fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> anyh
         if mtp > 0 { notes.push(format!("--mtp {mtp}: requires --gpu: decoding without drafts")); }
         return Ok((notes, p, 0));
     }
+    if p > 1 && mtp > 0 {
+        notes.push(format!("--parallel {p} and --mtp {mtp}: not supported together, decoding without MTP drafts"));
+        return Ok((notes, p, 0));
+    }
     let why = if mtp == 0 { None }
         else if n_nextn == 0 { Some("this model has no MTP head") }
         else { None };
     let mut k = mtp;
-    if let Some(why) = why {
-        notes.push(format!("--mtp {mtp}: {why}: decoding without drafts"));
-        k = 0;
-    } else if p > 1 && mtp > 0 {
-        notes.push(format!("--parallel {p} and --mtp {mtp}: dynamic solo mode (MTP active when 1 request decodes, batched step_rows when concurrent)"));
-    }
+    if let Some(why) = why { notes.push(format!("--mtp {mtp}: {why}: decoding without drafts")); k = 0; }
     Ok((notes, p, k))
 }
 
@@ -1463,6 +1816,44 @@ fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
     if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
+}
+
+fn sanitize_cache_stem(raw: &str) -> String {
+    const MAX_BYTES: usize = 120;
+    let mut out = String::with_capacity(raw.len().min(MAX_BYTES));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            '_'
+        } else {
+            ch
+        };
+        if out.len() + safe.len_utf8() > MAX_BYTES {
+            break;
+        }
+        out.push(safe);
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve `--prompt-cache PATH` for `model`: an existing directory or a path ending in a directory separator holds one
+/// `<model>-<hash>.stratapc` file per model path (issue #327); any other path stays a single file.
+fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
+    let is_dir = cache.is_dir() || {
+        let bytes = cache.as_os_str().as_encoded_bytes();
+        bytes.ends_with(b"/") || (cfg!(windows) && bytes.ends_with(b"\\"))
+    };
+    if !is_dir {
+        return cache.to_path_buf();
+    }
+    let safe = sanitize_cache_stem(&stem(model));
+    let id_path = std::fs::canonicalize(model).unwrap_or_else(|_| model.to_path_buf());
+    let hash = rusting_strata::gguf::fnv1a64(id_path.as_os_str().as_encoded_bytes());
+    cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
@@ -1668,6 +2059,16 @@ fn json_out_path(s: &str) -> Result<PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Serve layers of a model to another machine.
+    RpcWorker {
+        #[arg(long)]
+        model: PathBuf,
+        /// Address to listen on. 0.0.0.0:50052 takes other machines.
+        #[arg(long, default_value = "127.0.0.1:50052")]
+        addr: String,
+        #[command(flatten)]
+        engine: Engine,
+    },
     /// Print model config and tensor type histogram.
     Info {
         #[arg(long)]
@@ -1683,7 +2084,8 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
-    /// Interactive chat on stdin (greedy unless --temp; on the GPU each turn prefills only what follows the previous turn's messages).
+    /// Interactive chat on stdin (samples with the GGUF's general.sampling defaults, greedy if it has none or with
+    /// --temp 0; on the GPU each turn prefills only what follows the previous turn's messages).
     Chat {
         #[arg(long)]
         model: PathBuf,
@@ -1696,6 +2098,10 @@ enum Cmd {
         /// sibling mmproj next to the model).
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
+        /// Video file (one per run, not with --image), attached to the conversation. Needs --mmproj (or a sibling
+        /// mmproj next to the model) and a qwen3vl_merger projector.
+        #[arg(long)]
+        video: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -1711,8 +2117,9 @@ enum Cmd {
         check: bool,
     },
     /// OpenAI-compatible HTTP server: POST /v1/chat/completions (streaming or not), GET /v1/models, and the Anthropic
-    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored,
-    /// greedy when left out. A request that
+    /// POST /v1/messages. One request at a time unless `--parallel`; temperature, top_k, top_p and seed are honored;
+    /// left out, the flags and then the GGUF's general.sampling defaults apply (greedy if neither sets a temperature).
+    /// A request that
     /// extends the previous one's messages prefills only the new part (usage.prompt_tokens_details.cached_tokens);
     /// one that keeps only the system prompt and tools (a compacted conversation) starts after them.
     /// GET / is a chat page that can also switch between the models in `--models-dir` (POST /api/load), so the
@@ -1724,6 +2131,19 @@ enum Cmd {
         /// %LOCALAPPDATA%\rusting_strata\models on Windows, else ~/.local/share/rusting_strata/models].
         #[arg(long)]
         models_dir: Option<PathBuf>,
+        /// Serve the models of FILE, one loaded at a time: the `name = value` lines above the first section are flags for
+        /// the server and every model (as `--preset`), each `[name]` section is a model, `model = PATH` (relative to FILE's
+        /// folder) or a Hugging Face `owner/repo/file.gguf` or `owner/repo:Q4_K_M` (downloaded into the models folder at
+        /// startup), and the model flags that replace the shared ones for it. A chat request whose `model` is a section
+        /// name loads that model; the models folder is offered too. Flags given here win over the file. A sampling flag
+        /// (`temp`, `top_k`, ...) set in the file or here also wins over the same field of a chat request, for the models
+        /// of the file.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["model", "alias"])]
+        router: Option<PathBuf>,
+        /// With `--router`: the section NAME of FILE (or a model file, as `model` in a section) that the server loads at
+        /// startup, instead of loading none until a chat request names one. Above the first section it is `default-model = NAME`.
+        #[arg(long, value_name = "NAME", requires = "router")]
+        default_model: Option<String>,
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
         /// Open the chat page in the browser (if the address is taken, open it and exit: strata already runs there).
@@ -1762,8 +2182,8 @@ enum Cmd {
         /// GPU context length used while measuring and assumed for the results.
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
-        /// VRAM left free per device, as `--vram-margin`.
-        #[arg(long, default_value = "512", value_delimiter = ',')]
+        /// VRAM left free per device, as `--vram-margin` (not given: not passed on to the runs).
+        #[arg(long, value_delimiter = ',')]
         vram_margin: Vec<String>,
         #[arg(long)]
         backend: Option<String>,
@@ -1894,7 +2314,7 @@ enum Cmd {
         #[arg(long)]
         models_dir: Option<PathBuf>,
     },
-    /// Text generation (greedy unless --temp).
+    /// Text generation (the GGUF's general.sampling defaults, greedy if it has none or with --temp 0).
     Generate {
         #[arg(long)]
         model: PathBuf,
@@ -1907,6 +2327,10 @@ enum Cmd {
         /// without placeholders all images are prepended. Needs --mmproj (or a sibling mmproj next to the model).
         #[arg(long, action = clap::ArgAction::Append)]
         image: Vec<String>,
+        /// Video file (one per run, not with --image); goes where the prompt has `<video>`, else before it. Needs
+        /// --mmproj and a qwen3vl_merger projector.
+        #[arg(long)]
+        video: Option<PathBuf>,
         #[command(flatten)]
         engine: Engine,
     },
@@ -1945,7 +2369,7 @@ enum CalibrateSub {
         device: Vec<usize>,
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
-        #[arg(long, default_value = "512")]
+        #[arg(long, value_delimiter = ',')]
         vram_margin: Vec<String>,
         #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"], default_value = "f16")]
         kv: String,
@@ -1969,7 +2393,7 @@ enum CalibrateSub {
 }
 
 fn main() {
-    let _win = no_power_throttling();
+    no_power_throttling();
     let r = start();
     if let Some(line) = rusting_strata::cpu_worker::tail_skip_report() { say!("{line}"); }
     if let Err(e) = r {
@@ -1978,39 +2402,11 @@ fn main() {
     }
 }
 
-/// Enable O(1) stop-token masking in `Sampler` while a `<think>` block is open (opt-out `STRATA_THINK_GUARD=0`).
-fn arm_think_guard(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
-    if think_open
-        && !smp.limit.as_ref().is_some_and(|c| c.waiting())
-        && std::env::var("STRATA_THINK_GUARD").ok().as_deref() != Some("0")
-    {
-        // A tokenizer may split `</think>` into several tokens: match exit markers as token sequences, not only as
-        // one id (token_id returned None for those models and disarmed the guard completely).
-        let exits: Vec<Vec<u32>> = ["</think>", "<tool_call>"].into_iter()
-            .filter_map(|t| tok.encode(t).ok()).filter(|v| !v.is_empty()).collect();
-        smp.set_think_guard_seqs(tok.eos_ids(), exits);
-    }
-}
-
 /// Windows 11 runs a process whose console window is not in front in "efficiency mode" (EcoQoS): lower clocks,
 /// efficiency cores and coarse timers, so decode slowed down whenever the terminal was in the background. Opt out
-/// of execution speed throttling, timer-resolution throttling, and request a 1 ms multimedia timer period (`winmm`).
+/// of execution speed throttling and of the timer resolution being ignored.
 #[cfg(windows)]
-struct WinTimerPeriod(bool);
-
-#[cfg(windows)]
-impl Drop for WinTimerPeriod {
-    fn drop(&mut self) {
-        if self.0 {
-            #[link(name = "winmm")]
-            unsafe extern "system" { fn timeEndPeriod(uPeriod: u32) -> u32; }
-            unsafe { timeEndPeriod(1); }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn no_power_throttling() -> WinTimerPeriod {
+fn no_power_throttling() {
     #[repr(C)]
     struct State { version: u32, control: u32, state: u32 }
     #[link(name = "kernel32")]
@@ -2018,8 +2414,6 @@ fn no_power_throttling() -> WinTimerPeriod {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
         fn SetProcessInformation(p: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, size: u32) -> i32;
     }
-    #[link(name = "winmm")]
-    unsafe extern "system" { fn timeBeginPeriod(uPeriod: u32) -> u32; }
     // ProcessPowerThrottling = 4; PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1 | IGNORE_TIMER_RESOLUTION 4, state 0 = off.
     // Fails harmlessly before Windows 10 1709 (execution speed) and Windows 11 (timer resolution).
     let mut s = State { version: 1, control: 1 | 4, state: 0 };
@@ -2027,13 +2421,54 @@ fn no_power_throttling() -> WinTimerPeriod {
         s.control = 1;
         unsafe { SetProcessInformation(GetCurrentProcess(), 4, (&raw mut s).cast(), size_of::<State>() as u32) };
     }
-    WinTimerPeriod(unsafe { timeBeginPeriod(1) } == 0)
 }
 #[cfg(not(windows))]
 fn no_power_throttling() {}
 
 /// `--preset FILE` of any command, and the flags it set that the command line did not (`settings_line`).
 static PRESET: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
+
+/// A `[name]` section of `serve --router FILE`: its alias, its `model` value, and the engine of the command line,
+/// the section and the lines above the first section, in that order of precedence.
+#[derive(Clone)]
+struct RouterEntry { alias: String, model: String, engine: Engine, ctx_given: bool, device_given: bool, forced: Vec<String> }
+
+/// `serve --router FILE`: the file and its model sections (`expand_router`).
+struct RouterFile { path: PathBuf, entries: Vec<RouterEntry> }
+
+/// The `--router` file `start` read.
+static ROUTER: std::sync::OnceLock<RouterFile> = std::sync::OnceLock::new();
+
+/// Whether `--device` was explicitly set by the command line, `--preset`, or `--router` top-level flags.
+static DEVICE_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a lower-precedence flag `id` is overridden by `higher`: either given directly, or `k`/`v` when `higher`
+/// sets `kv` (which replaces both halves unless `higher` also sets its own `k`/`v`).
+fn shadowed(id: &clap::Id, higher: &[clap::Id]) -> bool {
+    higher.iter().any(|h| h == id) || ((id == "k" || id == "v") && higher.iter().any(|h| h == "kv"))
+}
+
+/// Whether `a` and `b` refer to the same file on disk (tolerating relative paths, `.`/`..`, and symlinks).
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// The flag `--k` of `c`, by its long name or an alias.
+fn find_flag(c: &clap::Command, k: &str) -> Option<clap::Arg> {
+    c.get_arguments().find(|a| a.get_long() == Some(k) || a.get_all_aliases().is_some_and(|v| v.contains(&k))).cloned()
+}
+
+/// The ids of the flags of `c` that `args` give as `--name` or `--name=value`.
+fn given_flags(c: &clap::Command, args: &[String]) -> Vec<clap::Id> {
+    args.iter().filter_map(|a| a.strip_prefix("--")).filter_map(|a| find_flag(c, a.split('=').next().unwrap_or(a))).map(|a| a.get_id().clone()).collect()
+}
+
+/// A preset line as flags of `a`: `--key=value` per value for a flag that takes values, `--key` for `true`, none for
+/// `false`; None when a switch has another value.
+fn preset_flag(a: &clap::Arg, key: &str, vals: &[String]) -> Option<Vec<std::ffi::OsString>> {
+    if a.get_action().takes_values() { return Some(vals.iter().map(|v| format!("--{key}={v}").into()).collect()) }
+    match vals { [v] if v == "true" => Some(vec![format!("--{key}").into()]), [v] if v == "false" => Some(vec![]), _ => None }
+}
 
 /// `--preset FILE`: the preset's flags, put before the command line's own, which win over them. A preset has
 /// `name = value` lines with the names of the flags (`ctx = 32768`, `kv = "q8"`, `fixed_experts = true`,
@@ -2046,30 +2481,88 @@ fn expand_preset(args: Vec<std::ffi::OsString>) -> anyhow::Result<Vec<std::ffi::
     let root = <Cli as clap::CommandFactory>::command();
     let sub = s.get(1).and_then(|n| root.find_subcommand(n))
         .with_context(|| format!("--preset goes after a command, as in `rustingstrata serve --preset {}`", path.display()))?;
-    let find = |c: &clap::Command, k: &str| c.get_arguments().find(|a| a.get_long() == Some(k) || a.get_all_aliases().is_some_and(|v| v.contains(&k))).cloned();
-    let given: Vec<clap::Id> = s[2..].iter().filter_map(|a| a.strip_prefix("--"))
-        .filter_map(|a| find(sub, a.split('=').next().unwrap_or(a))).map(|a| a.get_id().clone()).collect();
+    let given = given_flags(sub, &s[2..]);
     let text = std::fs::read_to_string(&path).with_context(|| format!("--preset {}", path.display()))?;
     let (mut out, mut set) = (args[..2].to_vec(), vec![]);
     for (n, k, vals) in parse_preset(&text).with_context(|| path.display().to_string())? {
         let key = k.replace('_', "-");
-        let Some(a) = find(sub, &key) else {
-            anyhow::ensure!(root.get_subcommands().any(|c| find(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
+        anyhow::ensure!(key != "router", "{}:{n}: `router` cannot go in a preset: give --router on the command line", path.display());
+        let Some(a) = find_flag(sub, &key) else {
+            anyhow::ensure!(root.get_subcommands().any(|c| find_flag(c, &key).is_some()), "{}:{n}: `{k}` is not a flag of any command", path.display());
             continue
         };
-        if given.contains(a.get_id()) { continue }
-        if a.get_action().takes_values() {
-            out.extend(vals.iter().map(|v| format!("--{key}={v}").into()));
-        } else if vals == ["true"] {
-            out.push(format!("--{key}").into());
-        } else {
-            anyhow::ensure!(vals == ["false"], "{}:{n}: `{k}` is true or false", path.display());
-        }
+        if shadowed(a.get_id(), &given) { continue }
+        out.extend(preset_flag(&a, &key, &vals).with_context(|| format!("{}:{n}: `{k}` is true or false", path.display()))?);
         set.push(key);
     }
     out.extend_from_slice(&args[2..]);
     let _ = PRESET.set((path, set));
     Ok(out)
+}
+
+/// `serve --router FILE`: the command line with the flags above the first section put before its own (which win), and
+/// each model section's engine, parsed from the command line, the section and those flags (in that order of precedence).
+fn expand_router(args: Vec<std::ffi::OsString>) -> anyhow::Result<(Vec<std::ffi::OsString>, Option<RouterFile>)> {
+    let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if s.get(1).map(String::as_str) != Some("serve") { return Ok((args, None)) }
+    let Some(i) = s.iter().position(|a| a == "--router" || a.starts_with("--router=")) else { return Ok((args, None)) };
+    let path = PathBuf::from(match s[i].strip_prefix("--router=") { Some(p) => p, None => s.get(i + 1).context("--router needs a file")? });
+    anyhow::ensure!(!s.iter().any(|a| a == "--preset" || a.starts_with("--preset=")), "--router holds the flags of every model above its first section: give it without --preset");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("--router {}", path.display()))?;
+    let (top, sections) = parse_router(&text).with_context(|| path.display().to_string())?;
+    anyhow::ensure!(!sections.is_empty(), "{}: no [name] section with a model", path.display());
+    let root = <Cli as clap::CommandFactory>::command();
+    let serve = root.find_subcommand("serve").expect("serve is a command");
+    let engine_flags = <Engine as clap::Args>::augment_args(clap::Command::new("engine"));
+    let given = given_flags(serve, &s[2..]);
+    let at = |n: usize| format!("{}:{n}", path.display());
+    // Above the first section: flags of serve, for the server and every model.
+    let mut star: Vec<(clap::Id, Vec<std::ffi::OsString>)> = vec![];
+    for (n, k, vals) in &top {
+        let key = k.replace('_', "-");
+        anyhow::ensure!(key != "preset", "{}: `preset` cannot go in a --router file: it holds the flags itself", at(*n));
+        anyhow::ensure!(!["model", "alias", "router", "ple", "draft-model", "mtp-model", "mmproj", "lora"].contains(&key.as_str()), "{}: `{k}` cannot go above the first [name]: it belongs to one model, and each [name] section is a model and its alias", at(*n));
+        let a = find_flag(serve, &key).with_context(|| format!("{}: `{k}` is not a flag of serve", at(*n)))?;
+        star.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
+    }
+    let mut out = args[..2].to_vec();
+    out.extend(star.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
+    out.extend_from_slice(&args[2..]);
+    let mut entries = vec![];
+    for (line, alias, lines) in &sections {
+        let (mut model, mut own) = (None, Vec::<(clap::Id, Vec<std::ffi::OsString>)>::new());
+        for (n, k, vals) in lines {
+            let key = k.replace('_', "-");
+            anyhow::ensure!(key != "preset", "{}: `preset` cannot go in a --router file: it holds the flags itself", at(*n));
+            if key == "model" {
+                anyhow::ensure!(model.is_none() && vals.len() == 1, "{}: one `model` per section", at(*n));
+                model = Some(vals[0].clone());
+                continue;
+            }
+            // Model flags only: the status panel, the GPU, backend, pinning and VRAM margin are the server's, with the
+            // rest of serve's flags, and are set above the first section.
+            let Some(a) = find_flag(&engine_flags, &key).filter(|_| !["pretty", "status-interval", "graph", "gpu", "backend", "pin", "vram-margin"].contains(&key.as_str())) else {
+                anyhow::ensure!(find_flag(serve, &key).is_none(), "{}: `{k}` is a flag of the server: put it above the first [name]", at(*n));
+                anyhow::bail!("{}: `{k}` is not a flag of serve", at(*n));
+            };
+            own.push((a.get_id().clone(), preset_flag(&a, &key, vals).with_context(|| format!("{}: `{k}` is true or false", at(*n)))?));
+        }
+        let model = model.with_context(|| format!("{}: [{alias}] needs `model = PATH` or a Hugging Face `owner/repo/file.gguf`", at(*line)))?;
+        let own_ids: Vec<clap::Id> = own.iter().map(|o| o.0.clone()).collect();
+        let mut argv = args[..2].to_vec();
+        argv.extend(star.iter().filter(|(id, _)| !shadowed(id, &given) && !shadowed(id, &own_ids)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend(own.iter().filter(|(id, _)| !shadowed(id, &given)).flat_map(|x| x.1.iter().cloned()));
+        argv.extend_from_slice(&args[2..]);
+        let m = cli_command().try_get_matches_from(&argv).map_err(|e| anyhow::anyhow!("{}: [{alias}]: {e}", at(*line)))?;
+        let ctx_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine));
+        let device_given = m.subcommand_matches("serve").is_some_and(|sm| sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine));
+        // The sampling flags that the command line, `[name]` or the lines above it set win over a request's own fields.
+        let forced = ["temp", "think_temp", "answer_temp", "top_k", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "penalty_last_n", "dry_multiplier", "dry_base", "dry_allowed_length"]
+            .into_iter().filter(|k| m.subcommand_matches("serve").is_some_and(|sm| sm.value_source(k) == Some(clap::parser::ValueSource::CommandLine))).map(String::from).collect();
+        let Some(Cmd::Serve { engine, .. }) = <Cli as clap::FromArgMatches>::from_arg_matches(&m)?.cmd else { unreachable!("the arguments start with serve") };
+        entries.push(RouterEntry { alias: alias.clone(), model, engine, ctx_given, device_given, forced });
+    }
+    Ok((out, Some(RouterFile { path, entries })))
 }
 
 /// The lines of a preset: (line number, name, values). A value is a number, `true`/`false`, a word, a string in `"`
@@ -2078,13 +2571,44 @@ fn parse_preset(text: &str) -> anyhow::Result<Vec<(usize, String, Vec<String>)>>
     let mut out = vec![];
     for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
         if l.is_empty() || l.starts_with('#') { continue }
-        let (k, v) = l.split_once('=').with_context(|| format!("line {n}: `name = value`, not {l:?}"))?;
-        let k = k.trim();
-        anyhow::ensure!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)), "line {n}: bad name {k:?}");
-        let vals = preset_values(v.trim()).with_context(|| format!("line {n}: bad value {:?}", v.trim()))?;
-        out.push((n, k.to_string(), vals));
+        out.push(preset_line(n, l)?);
     }
     Ok(out)
+}
+
+/// One `name = value` line `l` (trimmed, line number `n`) of a preset.
+fn preset_line(n: usize, l: &str) -> anyhow::Result<(usize, String, Vec<String>)> {
+    let (k, v) = l.split_once('=').with_context(|| format!("line {n}: `name = value`, not {l:?}"))?;
+    let k = k.trim();
+    anyhow::ensure!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)), "line {n}: bad name {k:?}");
+    let vals = preset_values(v.trim()).with_context(|| format!("line {n}: bad value {:?}", v.trim()))?;
+    Ok((n, k.to_string(), vals))
+}
+
+/// The lines of a `--router` file: those above the first section, and the sections as (header line, name, its lines).
+/// A line is as `parse_preset` gives it. A header is `[name]` or `["name"]`/`['name']`, optionally followed by a `#`
+/// comment.
+fn parse_router(text: &str) -> anyhow::Result<(Vec<(usize, String, Vec<String>)>, Vec<(usize, String, Vec<(usize, String, Vec<String>)>)>)> {
+    let (mut top, mut out): (Vec<_>, Vec<(usize, String, Vec<(usize, String, Vec<String>)>)>) = (vec![], vec![]);
+    for (n, l) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
+        if l.is_empty() || l.starts_with('#') { continue }
+        // A key never starts with `[`, so a line that does is a header, even with `=` in its name or comment.
+        if l.starts_with('[') {
+            let bad = || anyhow::anyhow!("line {n}: `[name]`, not {l:?}");
+            let (name, rest) = l[1..].split_once(']').ok_or_else(bad)?;
+            let rest = rest.trim();
+            anyhow::ensure!(rest.is_empty() || rest.starts_with('#'), "line {n}: `[name]`, not {l:?}");
+            let name = name.trim();
+            let name = ['"', '\''].iter().find_map(|q| name.strip_prefix(*q).and_then(|x| x.strip_suffix(*q))).unwrap_or(name);
+            anyhow::ensure!(!name.is_empty() && !name.chars().any(char::is_control), "line {n}: bad section name {name:?}");
+            anyhow::ensure!(!out.iter().any(|x| x.1 == name), "line {n}: [{name}] is given twice");
+            out.push((n, name.to_string(), vec![]));
+            continue;
+        }
+        let line = preset_line(n, l)?;
+        match out.last_mut() { Some(s) => s.2.push(line), None => top.push(line) }
+    }
+    Ok((top, out))
 }
 
 fn preset_values(v: &str) -> Option<Vec<String>> {
@@ -2141,10 +2665,15 @@ fn cli_command() -> clap::Command {
 }
 
 fn start() -> anyhow::Result<()> {
-    let m = cli_command().get_matches_from(expand_preset(std::env::args_os().collect())?);
+    let (args, router) = expand_router(std::env::args_os().collect())?;
+    if let Some(r) = router { let _ = ROUTER.set(r); }
+    let m = cli_command().get_matches_from(expand_preset(args)?);
     if let Some((_, sm)) = m.subcommand() && let Ok(Some(&n)) = sm.try_get_one::<usize>("ctx")
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+        DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
     if let Some((_, sm)) = m.subcommand()
@@ -2154,9 +2683,9 @@ fn start() -> anyhow::Result<()> {
     }
     let Some(cmd) = <Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap_or_else(|e| e.exit()).cmd else {
         // Started without arguments, as by a double click: keep the window open on an error so it can be read.
-        let Some(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
+        let Some(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine }) = Cli::parse_from(["rustingstrata", "serve", "--gpu", "--open"]).cmd else { unreachable!() };
         engine.cpu_fallback = true;
-        let r = run(Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine });
+        let r = run(Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, engine });
         if let Err(e) = &r {
             say!("error: {e:#}\npress Enter to close");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -2183,6 +2712,38 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
         Cmd::Update { check } => rusting_strata::update::run(check)?,
+        Cmd::RpcWorker { model, addr, mut engine } => {
+            anyhow::ensure!(engine.device.len() == 1, "rpc-worker uses one GPU");
+            anyhow::ensure!(engine.rpc.is_empty(), "rpc-worker does not take --rpc");
+            engine.gpu = true;
+            let g = engine.open_model(&model)?;
+            anyhow::ensure!(g.get("general.architecture").ok().and_then(|v| v.as_str()).is_none_or(|a| !rusting_strata::config::OWN_ARCHS.contains(&a)),
+                "--rpc needs a Qwen-family model");
+            let m = engine.load_inference_model(&g, None)?;
+            rusting_strata::gpu_model::rpc::refuse(&m)?;
+            if engine.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }
+            if engine.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }
+            let (k, v) = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+            set_kv_env(&k, &v);
+            if let Some(n) = engine.threads.or_else(physical_cores) { global_pool(n); }
+            rusting_strata::backend::set_margin_floor(engine.margin_given());
+            let margin = vram_margins(&engine.margin_spec(), &engine.device)?[0] << 20;
+            let types = rusting_strata::gpu_model::gpu_weight_types(&m.w.g);
+            let (kind, dev) = (engine.backend.clone(), engine.device[0]);
+            let open = || -> anyhow::Result<Box<dyn backend::Backend>> {
+                let b = backend::open(kind.as_deref(), dev)?;
+                b.preflight(&types, false)?;
+                Ok(b)
+            };
+            let l = std::net::TcpListener::bind(&addr).with_context(|| format!("cannot listen on {addr}"))?;
+            say!("listening on {}", l.local_addr()?);
+            if !l.local_addr()?.ip().is_loopback() && rusting_strata::gpu_model::rpc::key().is_empty() {
+                say!("warning: no STRATA_RPC_KEY, so anyone who can reach this port can use the GPU. Set the same key on both machines.");
+            }
+            let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
+                fixed_experts: engine.fixed_experts, vram_margin: margin };
+            rusting_strata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
+        }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
             println!("{:#?}", ModelConfig::from_gguf(&g)?);
@@ -2213,6 +2774,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
                 engine.ds_env()?;
+                engine.own_reserve(&g);
                 chat::gpu_defaults();
                 let mut m = Fwd::new(&g)?;
                 let (mut argmax, mut top5) = (Vec::new(), Vec::new());
@@ -2250,15 +2812,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
-        Cmd::Generate { model, prompt, n, image, mut engine } => {
+        Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+            anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
             engine.own_calib(&model);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.take_sampling(&g);
+            engine.own_reserve(&g);
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
+                anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 if image.is_empty() { return rusting_strata::gemma4::generate(&g, &prompt, n); }
@@ -2269,12 +2835,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::glm::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 engine.ds_threads();
@@ -2282,30 +2850,34 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::hy4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::generate(&g, &prompt, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 return rusting_strata::raon::chat::generate(&g, &prompt, n, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
-                engine.inkling_margin()?;
+                anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };
                 let _live = term::Live::start();
                 let max_ctx = 0;
@@ -2334,13 +2906,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::io::stdin().read_to_string(&mut s)?;
                 s
             } else { prompt };
-            let vision_prompt = if image.is_empty() {
+            let vision_prompt = if image.is_empty() && video.is_none() {
                 None
             } else {
+                anyhow::ensure!(image.is_empty() || video.is_none(), "--video and --image cannot be combined");
                 let mmproj = engine.mmproj_for(&model);
-                let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
-                let input = load_images(mmproj, &image)?;
-                Some((build_image_prompt(&tok, &input, &image, &prompt)?, input))
+                let mmproj = mmproj.as_deref().context(if video.is_some() { "--video needs --mmproj" } else { "--image needs --mmproj" })?;
+                if let Some(v) = &video {
+                    let (input, stamps) = load_video(mmproj, v)?;
+                    Some((build_video_prompt(&tok, &input, &stamps, &prompt)?, input))
+                } else {
+                    let input = load_images(mmproj, &image)?;
+                    Some((build_image_prompt(&tok, &input, &image, &prompt)?, input))
+                }
             };
             let ids = tok.encode(&prompt)?;
             anyhow::ensure!(!ids.is_empty() || vision_prompt.is_some(), "empty prompt");
@@ -2353,13 +2931,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let t0 = Instant::now();
             let (logits, n_prompt) = match vision_prompt {
                 None => (r.prefill(&ids)?, ids.len()),
-                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0, p.ids.len()),
+                Some((p, input)) => (r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0, p.ids.len()),
             };
             let t1 = Instant::now();
             let (cpu0, split0) = (r.cpu_secs(), r.split_secs());
             let cap = room(&engine, n_prompt, n);
+            let tpl = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
             let think_open = prompt.trim_end().ends_with("<think>");
-            let think_cap = Some((think_open, engine.thinking_budget));
+            let think_cap = Some((think_open, engine.thinking_budget, tpl.think_close_newlines()));
             let mut smp = engine.sampler();
             arm_think_guard(&mut smp, &tok, think_open);
             let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, cap, think_cap, &mut |t| { print!("{t}"); std::io::stdout().flush()?; Ok(false) })?;
@@ -2387,7 +2966,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let mut ink = if g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(rusting_strata::inkling2::is_arch) {
                 rusting_strata::inkling2::chat::gpu_defaults();
                 engine.ds_env()?;
-                engine.inkling_margin()?;
+                engine.own_reserve(&g);
                 Some(rusting_strata::inkling2::forward::Inkling2Model::new_with_ctx(&g, n)?)
             } else {
                 None
@@ -2444,7 +3023,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     engine.ds_env()?;
                     // A --ctx below the test grows to fit it, as on the main engine.
                     if rusting_strata::CTX.load(std::sync::atomic::Ordering::Relaxed) != 0 { rusting_strata::CTX.store(engine.ctx, std::sync::atomic::Ordering::Relaxed); }
-                    return if arch == "deepseek41" {
+                    // After the context is final: the reserve is sized from the `--ctx` this run really uses.
+                    engine.own_reserve(&g);
+                    let r = if arch == "deepseek41" {
                         bench_deepseek(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     } else if arch == "gemma4" {
                         bench_gemma4(&g, &model, &pp, tg, reps, json_out, &mut engine)
@@ -2461,6 +3042,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     } else {
                         bench_glm(&g, &model, &pp, tg, reps, json_out, &mut engine)
                     };
+                    // What the weight budget holds at the end: the VRAM peak less the desktop and this is what the
+                    // engine allocated outside the budget, the reserve `deepseek::mat::reserve_for` has to leave.
+                    if let Some((_, slots, bytes)) = rusting_strata::deepseek::mat::dev_info() {
+                        say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
+                            rusting_strata::deepseek::mat::budget_left() >> 20);
+                    }
+                    return r;
                 }
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -2550,6 +3138,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             settings.kv = kv;
             settings.extra = setup.args();
             if let Some(v) = chunk_values { settings.chunk_values = v; }
+            settings.threads_values = threads_to_search(setup.threads, physical_cores());
             settings.ctx = ctx;
             settings.aux = draft_model.map(|p| ("--draft-model", p)).or_else(|| mtp_model.map(|p| ("--mtp-model", p)));
             settings.samples = samples; settings.reps = reps; settings.warmup = warmup; settings.pp = pp;
@@ -2658,7 +3247,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             #[cfg(not(unix))]
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
-        Cmd::Chat { model, system, n, image, mut engine } => {
+        Cmd::Chat { model, system, n, image, video, mut engine } => {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;
@@ -2666,8 +3255,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            engine.take_sampling(&g);
+            engine.own_reserve(&g);
             engine.own_warn(&g);
+            let (tpl, jinja) = template(&g, &engine)?;
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
+                anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
                 let input = if image.is_empty() { None } else {
                     let mmproj = engine.mmproj_for(&model);
                     let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
@@ -2681,37 +3274,43 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("glm5-next") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for glm5-next");
+                anyhow::ensure!(video.is_none(), "--video is not supported for glm5-next");
                 let _live = term::Live::start();
                 return rusting_strata::glm::chat(&g, system, n);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("deepseek41") {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for deepseek41");
+                anyhow::ensure!(video.is_none(), "--video is not supported for deepseek41");
                 let _live = term::Live::start();
                 engine.ds_threads();
                 return rusting_strata::deepseek::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::hy4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for hy_v4_flash");
+                anyhow::ensure!(video.is_none(), "--video is not supported for hy_v4_flash");
                 let _live = term::Live::start();
                 return rusting_strata::hy4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::gigachat4::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for gigachat4");
+                anyhow::ensure!(video.is_none(), "--video is not supported for gigachat4");
                 let _live = term::Live::start();
                 return rusting_strata::gigachat4::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::kolibri::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for kolibri1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for kolibri1");
                 let _live = term::Live::start();
                 return rusting_strata::kolibri::chat::chat(&g, system, n, think);
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some(rusting_strata::raon::ARCH) {
                 anyhow::ensure!(image.is_empty(), "--image is not supported for raon1");
+                anyhow::ensure!(video.is_none(), "--video is not supported for raon1");
                 let _live = term::Live::start();
                 return rusting_strata::raon::chat::chat(&g, system, n, think, engine.draft_model.as_deref());
             }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
-                engine.inkling_margin()?;
+                anyhow::ensure!(video.is_none(), "--video is not supported for inkling2");
                 let max_ctx = 0;
                 let mmproj = engine.mmproj_for(&model);
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -2743,51 +3342,86 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let mmproj = mmproj.as_deref().context("--image needs --mmproj")?;
                 Some(load_images(mmproj, &image)?)
             };
+            anyhow::ensure!(image_input.is_none() || video.is_none(), "--video and --image cannot be combined");
+            let (video_input, video_stamps) = match &video {
+                Some(v) => {
+                    let mmproj = engine.mmproj_for(&model);
+                    let mmproj = mmproj.as_deref().context("--video needs --mmproj")?;
+                    let (input, stamps) = load_video(mmproj, v)?;
+                    (Some(input), stamps)
+                }
+                None => (None, Vec::new()),
+            };
+            // The video belongs to the first user turn: `<video>` goes in front of that line.
+            let mut video_pending = video_input.is_some();
             let mut r = engine.runner(&m, &model)?;
             let mut smp = engine.sampler();
-            let tpl = template(&g);
+            // The video's vision tokens (nx * ny a group), stamps and markers sit in every prompt, so they count against --ctx.
+            let video_cost = match &video_input {
+                Some(v) => v.grids.iter().map(|&(nx, ny)| nx * ny).sum::<usize>()
+                    + video_stamps.iter().map(|t| tok.encode(t).map_or(0, |ids| ids.len())).sum::<usize>() + 2 * v.grids.len(),
+                None => 0,
+            };
+            anyhow::ensure!(video_cost + n.min(engine.ctx / 4).max(1) < engine.ctx,
+                "the video takes {video_cost} tokens of --ctx {}; raise --ctx", engine.ctx);
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
             let stdin = std::io::stdin();
-            loop {
+            'turn: loop {
                 print!("{}", rusting_strata::term::prompt());
                 std::io::stdout().flush()?;
                 let mut line = String::new();
                 if stdin.lock().read_line(&mut line)? == 0 { break; }
                 if line.trim().is_empty() { continue; }
-                msgs.push(Msg::new("user", line.trim_end()));
+                let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
+                msgs.push(Msg::new("user", &text));
                 // Keep room for a reply: drop the oldest user/assistant pairs (never the system message) while the
                 // prompt would leave less than `n` (at most a quarter of --ctx) free. ponytail: text tokens only, an
                 // image prompt can still run into "context full".
                 let (first, reserve) = (system.is_some() as usize, n.min(engine.ctx / 4).max(1));
-                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.render(m, &[], think, engine.preserve_thinking, true))?.len() + reserve > engine.ctx) };
+                let over = |m: &[Msg]| -> anyhow::Result<bool> { Ok(tok.encode(&tpl.prompt(jinja.as_ref(), m, &[], think, engine.preserve_thinking, true)?)?.len() + video_cost + reserve > engine.ctx) };
                 let alone: Vec<Msg> = msgs[..first].iter().chain(msgs.last()).cloned().collect();
                 if over(&alone)? {
                     eprintln!("(this message is too long for --ctx {}; raise --ctx)", engine.ctx);
                     msgs.pop();
                     continue;
                 }
+                // The first exchange carries the `<video>` placeholder, so it stays; the next oldest go instead.
+                let keep = first + if video_input.is_some() { 2 } else { 0 };
                 let mut dropped = 0;
                 while over(&msgs)? {
-                    msgs.drain(first..first + 2);
+                    if msgs.len() < keep + 3 {
+                        eprintln!("(the video and this message do not fit --ctx {}; raise --ctx)", engine.ctx);
+                        msgs.pop();
+                        continue 'turn;
+                    }
+                    msgs.drain(keep..keep + 2);
                     dropped += 1;
                 }
                 if dropped > 0 { eprintln!("(context: dropped the {dropped} oldest exchange(s) to stay within --ctx {})", engine.ctx); }
                 let mut _live = term::Live::start();
-                let prompt = tpl.render(&msgs, &[], think, engine.preserve_thinking, true);
+                let prompt = tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, true)?;
                 let (ids, logits) = match &image_input {
                     Some(input) => {
                         let p = build_image_prompt(&tok, input, &image, &prompt)?;
                         let ids = p.ids.clone();
-                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, &mut _live)?.0;
+                        let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
                         (ids, logits)
                     }
-                    None => {
-                        let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.render(&msgs, &[], think, engine.preserve_thinking, false))?, &[], &mut _live)?;
-                        (ids, logits)
-                    }
+                    None => match &video_input {
+                        Some(input) => {
+                            let p = build_video_prompt(&tok, input, &video_stamps, &prompt)?;
+                            let ids = p.ids.clone();
+                            let logits = r.chat_image(&p, &input.embeddings, &[], 0, 0, &mut _live)?.0;
+                            (ids, logits)
+                        }
+                        None => {
+                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live)?;
+                            (ids, logits)
+                        }
+                    },
                 };
                 let think_open = prompt.trim_end().ends_with("<think>");
-                let think_cap = Some((think_open, engine.thinking_budget));
+                let think_cap = Some((think_open, engine.thinking_budget, tpl.think_close_newlines()));
                 smp.hist.clear();  // the penalties count this reply only, not the earlier turns
                 arm_think_guard(&mut smp, &tok, think_open);
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
@@ -2813,24 +3447,40 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             r.finish()?;
         }
-        Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine } => {
+        Cmd::Serve { model, models_dir, router, default_model, addr, api_key, mcp, open, host, mut engine } => {
             rusting_strata::update::notice();
             let (interval, pretty, graph) = engine.status_options()?;
             let _server_status = term::server_status(interval, pretty, graph);
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
+            // What `ds_env` set, so a `--router` load can start from it again.
+            let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
-            let presets = match &host.models_preset {
-                Some(f) => ModelPresets::load(f).with_context(|| format!("in {}", f.display()))?,
-                None => ModelPresets::default(),
-            };
-            rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
-            rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
-            rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
-            let base_ctx_explicit = rusting_strata::CTX.load(Relaxed) != 0;
+            let dir = models_dir.unwrap_or_else(models_dir_default);
+            // `--router`: find each model's file, downloading what is not on disk, before the server listens.
+            let mut routed = Vec::new();
+            let mut load = None;
+            if router.is_some() && let Some(RouterFile { path: file, entries }) = ROUTER.get() {
+                for r in entries {
+                    let mut e = r.engine.clone();
+                    e.parallel = host.parallel;
+                    let _ = effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
+                    let path = resolve_model(&r.model, file.parent().unwrap_or(Path::new("")), &dir).with_context(|| format!("{}: [{}]", file.display(), r.alias))?;
+                    if let Some(o) = routed.iter().find(|o: &&Routed| same_file(&o.path, &path)) { anyhow::bail!("{}: [{}] and [{}] both load {}: one section per model file", file.display(), o.alias, r.alias, path.display()); }
+                    say!("router: {} = {}", r.alias, path.display());
+                    routed.push(Routed { alias: r.alias.clone(), path, engine: e, ctx_given: r.ctx_given, device_given: r.device_given, forced: r.forced.clone() });
+                }
+                if let Some(m) = &default_model {
+                    let p = default_model_path(m, &routed, file.parent().unwrap_or(Path::new("")), &dir)
+                        .with_context(|| format!("{}: default-model = {m}", file.display()))?;
+                    say!("router: default-model = {}", p.display());
+                    load = Some(p);
+                }
+            }
+            let routed = std::sync::Arc::new(routed);
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
@@ -2876,17 +3526,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
-            let (dir, extra) = (models_dir.unwrap_or_else(models_dir_default), std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default());
-            for p in presets.extra_paths() {
-                gguf_file(&p)?;
-                let mut ex = extra.lock().unwrap();
-                if !ex.iter().any(|q| same_path(q, &p)) { ex.push(p); }
-            }
-            let meta_cache = std::sync::Arc::new(std::sync::Mutex::new(ModelMetaCache::default()));
-            let presets = std::sync::Arc::new(presets);
-            let base_engine = engine.clone();
-            let sticky_opts = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), presets.clone(), meta_cache.clone(), base_engine.clone(), host.alias.clone(), base_ctx_explicit, host.max_tokens, sticky_opts.clone()));
+            let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|p| !routed.iter().any(|r| same_file(&r.path, p))).cloned().collect::<Vec<PathBuf>>()));
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -2903,7 +3544,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
                 let mut c = match conn { Ok(c) => c, Err(e) => { say!("request {i}: {e:#}"); continue } };
-                let _ = c.set_nodelay(true);
+                // The peer of a connection that fails before its request is read: a probe or a scanner, not the
+                // client, and `netstat -ano` maps the port to the process that opened it.
+                let peer = c.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| "?".into());
                 if stop.load(Relaxed) {
                     let b = json!({"error": {"message": "server is stopping, retry later", "type": "overloaded_error"}}).to_string();
                     let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
@@ -2962,11 +3605,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     }
                     // For load balancers: no key, no Host check, and an answer while a reply is generated.
                     if let Ok(r) = &q && r.method == "GET" && r.path == "/health" {
-                        let (model, loading, slots, unloaded) = { let g = st.lock().unwrap(); (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded) };
+                        let (model, loading, slots, unloaded, name, max_context) = { let g = st.lock().unwrap();
+                            (g.model.is_some() && !g.loading, g.loading, g.slots, g.unloaded,
+                             g.model.clone().unwrap_or_else(|| g.file.clone()), g.ctx) };
                         let waiting = oc.load(Relaxed) - 1;
                         // A model that `--auto-unload` freed still answers chats (after its load), so it is "ok".
-                        return if unloaded { reply(json!({"status": "ok", "unloaded": true, "waiting": waiting}), "200 OK") }
-                            else if model { reply(json!({"status": "ok", "waiting": waiting, "slots": slots}), "200 OK") }
+                        return if unloaded { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "unloaded": true, "waiting": waiting}), "200 OK") }
+                            else if model { reply(json!({"status": "ok", "service": "rustingstrata", "model": name, "max_context": max_context, "waiting": waiting, "slots": slots}), "200 OK") }
                             else { reply(json!({"status": if loading { "loading" } else { "no model" }}), "503 Service Unavailable") };
                     }
                     // The page's side panel is answered here, so it stays current while a reply is generated or a
@@ -2979,7 +3624,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             oc.fetch_sub(1, Relaxed);
                             return;
                         }
-                        let mut v = json!(*st.lock().unwrap());
+                        let mut g = st.lock().unwrap();
+                        g.refresh_live();
+                        let mut v = json!(*g);
+                        drop(g);
                         (v["system"], v["uptime_s"]) = (serve::system(), t0.elapsed().as_secs().into());
                         return reply(v, "200 OK");
                     }
@@ -3031,7 +3679,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let who = q.as_ref().ok().and_then(|r| k.read().unwrap().who(&r.auth));
                     match &q {
                         Err(e) => {
-                            say!("request {i}: {e:#}");
+                            say!("request {i} from {peer}: {e:#}");
                             let (status, cors, drain_cap) = match e.downcast_ref::<serve::BodyTooLarge>() {
                                 Some(big) => ("413 Content Too Large", serve::cors_lines(&big.origin, ""), big.limit.saturating_mul(2).clamp(serve::DRAIN_BYTES, 512 << 20)),
                                 None => ("400 Bad Request", String::new(), serve::DRAIN_BYTES),
@@ -3068,40 +3716,27 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Ok(_) if who.is_none() =>
                             return reply(json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}), "401 Unauthorized"),
                         // Clients list the models often; a model still loading is listed, as its chats wait for the load.
-                        // Supports OpenAI `/v1/models`, `/v1/models/{id}`, llama-server `/models`, `/models/{id}` with
-                        // OpenRouter + vLLM + Anthropic + llama-server metadata derived from cached GGUF headers and presets.
-                        Ok(r) if r.method == "GET" && matches!(r.path.split('?').next(), Some("/v1/models" | "/models"))
-                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let state = st.lock().unwrap().clone();
-                            let admin = who.as_ref().is_some_and(|w| w.admin);
-                            let sticky = offer.9.lock().unwrap().clone();
-                            let data = model_list_json(
-                                &state, created, admin, &offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(),
-                                &offer.3, &offer.4, &offer.5, offer.6.as_deref(), offer.7, offer.8, &sticky,
-                            );
-                            let first_id = data.first().and_then(|v| v["id"].as_str()).map(str::to_string);
-                            let last_id = data.last().and_then(|v| v["id"].as_str()).map(str::to_string);
-                            return reply(json!({"object": "list", "data": data, "has_more": false, "first_id": first_id, "last_id": last_id}), "200 OK");
-                        }
-                        Ok(r) if r.method == "GET"
-                            && r.path.split('?').next().is_some_and(|p| p.starts_with("/v1/models/") || p.starts_with("/models/"))
-                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let route = r.path.split('?').next().unwrap_or_default();
-                            let raw_id = route.strip_prefix("/v1/models/").or_else(|| route.strip_prefix("/models/")).unwrap_or_default();
-                            let want = percent_decode(raw_id);
-                            let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let state = st.lock().unwrap().clone();
-                            let admin = who.as_ref().is_some_and(|w| w.admin);
-                            let sticky = offer.9.lock().unwrap().clone();
-                            let data = model_list_json(
-                                &state, created, admin, &offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(),
-                                &offer.3, &offer.4, &offer.5, offer.6.as_deref(), offer.7, offer.8, &sticky,
-                            );
-                            if let Some(found) = find_model_json(&data, &want) {
-                                return reply(found, "200 OK");
+                            let (m, file, n_ctx, n_ctx_train, efforts) = {
+                                let state = st.lock().unwrap();
+                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone())
+                            };
+                            let mut data: Vec<_> = m.iter().map(|id| json!({
+                                "id": id, "object": "model", "created": created, "owned_by": "strata",
+                                "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
+                            })).collect();
+                            // An admin key also sees the other models the server offers, by file name: a chat request
+                            // that names one loads it (`Serving::other`). Customer keys may not load models.
+                            // ponytail: the folders are read for every list; cache the names if a client polls hard.
+                            if who.as_ref().is_some_and(|w| w.admin) {
+                                let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
+                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
+                                    let id = if offer.3.iter().any(|r| r.path == p) { id } else { stem(&p) };
+                                    if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
+                                }
                             }
-                            return reply(json!({"error": {"message": format!("model '{want}' not found"), "type": "invalid_request_error", "code": "model_not_found"}}), "404 Not Found");
+                            return reply(json!({"object": "list", "data": data}), "200 OK");
                         }
                         // llama-server's server properties: clients with a llama.cpp provider (maki, issue #131) read
                         // the context length here.
@@ -3113,6 +3748,20 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 "build_info": concat!("rustingstrata ", env!("CARGO_PKG_VERSION"))});
                             drop(state);
                             return reply(b, "200 OK");
+                        }
+                        // `GET /slots` (gputaskman polls it) is answered here from the model thread's last snapshot, so it does
+                        // not wait behind a reply and the client does not time out and drop the connection. Under `--parallel`
+                        // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
+                        Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
+                            && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                            let st = st.lock().unwrap();
+                            if st.loading || st.slot_list.is_empty() {
+                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
+                            }
+                            let mut slots = st.slot_list.clone();
+                            // One slot at `--parallel 1`: busy while a reply runs.
+                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
+                            return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
                         }
                         _ => {}
                     }
@@ -3130,53 +3779,37 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         },
                         _ => None,
                     };
-                    // A streamed chat that may wait in the queue (own-arch single-request model, unloaded/loading state,
-                    // or a model switch that takes >10s) gets its SSE head + keepalives while it waits.
+                    // A streamed chat for a model that answers one request at a time gets its head while it waits.
                     let mut q = q;
-                    if let Ok(r) = &mut q
-                        && r.method == "POST"
-                        && matches!(r.path.split('?').next(), Some("/v1/chat/completions" | "/v1/messages"))
-                        && who.is_some()
+                    if let Ok(r) = &mut q && st.lock().unwrap().own && r.method == "POST" && r.path == "/v1/chat/completions" && who.is_some()
                         && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
-                        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.body)
-                        && v["stream"] == true
-                    {
-                        let state = st.lock().unwrap();
-                        let will_wait = state.own || state.loading || state.unloaded || state.model.is_none() || {
-                            who.as_ref().is_some_and(|w| w.admin) && v["model"].as_str().is_some_and(|want| {
-                                let cur = state.model.as_deref();
-                                let cur_file = (!state.file.is_empty()).then_some(state.file.as_str());
-                                !same_model_label(want, cur, cur_file) && resolve_offered_path(
-                                    &offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap()),
-                                    &offer.3, offer.1.as_deref(), offer.6.as_deref(), want,
-                                ).is_some()
-                            })
-                        };
-                        drop(state);
-                        if will_wait { r.queued = serve::Queued::start(&c).ok(); }
+                        && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
+                        r.queued = serve::Queued::start(&c).ok();
                     }
                     let _ = tx.send((c, q, i, hold));
                 });
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
-                dl: Default::default(), stats, sticky_opts: sticky_opts.clone(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path, presets: presets.clone(), base_engine: base_engine.clone(), base_ctx_explicit };
-            // The model to load next (with optional one-shot load req and waiting HTTP socket).
-            let mut next: Option<(PathBuf, Option<LoadReq>, Option<TcpStream>)> = model.map(|p| (p, None, None));
-            // `--ple` (`start` put it here) or the user's own `STRATA_PLE`: the table of a model the page chose none for.
+                dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                slot_dir: host.slot_save_path, routed, base: engine.clone() };
+            // The model to load next and the /api/load request waiting for the outcome (none for --model).
+            let mut next = model.or(load).map(|p| (p, None));
+            // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
             let ple0 = std::env::var_os("STRATA_PLE");
             // `--threads`, which sizes rayon's global pool: the page's `threads` 0 takes it back.
             let threads0 = engine.threads;
+            // `--router`: `--ctx` as given on the command line or above the first section.
+            let ctx0 = rusting_strata::CTX.load(Relaxed);
             say!("listening on {} (models folder: {})", term::hl(&url), s.dir.display());
             // Chats wait while a model loads; the page shows at once.
             if open { open_browser(&url); }
             loop {
-                let (p, load_req, mut w) = match next.take() {
+                let (p, mut w) = match next.take() {
                     Some(x) => x,
                     None => match s.serve(None, &engine) {
                         // Another model replaces the one `--auto-unload` freed.
-                        Next::Load(req, w) => { *s.asleep.lock().unwrap() = None; let p = req.path.clone(); (p, Some(req), Some(w)) }
-                        Next::Wake(p) => (p, None, None),
+                        Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
+                        Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
                             let model = s.asleep.lock().unwrap().as_deref().map(|p| s.name(p));
                             send_unload_reply(w, model.as_deref());
@@ -3185,95 +3818,55 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         _ => return Ok(()),
                     },
                 };
-                // Build effective Engine cleanly from CLI base + sticky `/api/load` options + target model's preset +
-                // this load's one-shot options; roll back sticky state and auto-unload timeout if loading fails.
-                let (old, old_ctx, old_sticky, old_idle, old_ds_devices) = (
-                    engine.clone(),
-                    rusting_strata::CTX.load(Relaxed),
-                    s.sticky_opts.lock().unwrap().clone(),
-                    *s.idle.lock().unwrap(),
-                    std::env::var_os("STRATA_DS_DEVICES"),
-                );
-                let o = load_req.as_ref().map(|r| r.opts.clone()).unwrap_or(serde_json::Value::Null);
-                if let Some(req) = &load_req {
-                    if let Some(st) = &req.sticky {
-                        let mut sticky = s.sticky_opts.lock().unwrap();
-                        merge_json_opts(&mut sticky, st);
-                    }
-                    if let Some(n) = req.idle {
-                        *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n));
-                    }
+                // The page's load options stay for later loads; a load that fails takes the old ones back.
+                let (old, old_ctx, old_ds_devices) = (engine.clone(), rusting_strata::CTX.load(Relaxed), std::env::var_os("STRATA_DS_DEVICES"));
+                let o = s.opts.lock().unwrap().take();
+                // `--router`: each load starts from its model's flags (its section over the shared ones), or from the shared ones and the command line for
+                // a model without a section; this load's options from the page go on top. The page's projector choices stay.
+                let mut prep = Ok(());
+                if !s.routed.is_empty() {
+                    let r = s.routed_for(&p);
+                    let aux = std::mem::take(&mut engine.aux);
+                    engine = r.map_or_else(|| s.base.clone(), |r| r.engine.clone());
+                    engine.aux = aux;
+                    // SAFETY: between loads, as `set_kv_env_for` below; no model thread runs.
+                    for (k, v) in &env0 { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
+                    prep = engine.ds_env_with(r.map_or_else(|| DEVICE_GIVEN.load(Relaxed), |r| r.device_given))
+                        .and_then(|()| set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref()));
+                    rusting_strata::CTX.store(r.map_or(ctx0, |r| if r.ctx_given { r.engine.ctx } else { 0 }), Relaxed);
                 }
-                let mut load_engine = s.base_engine.clone();
-                if let Err(err) = (|| -> anyhow::Result<()> {
-                    let sticky_has_ctx = {
-                        let sticky = s.sticky_opts.lock().unwrap();
-                        if !sticky.is_null() {
-                            load_engine = load_engine.with(&sticky)?;
-                            if sticky["threads"] == 0 { load_engine.threads = threads0; }
+                if prep.is_ok() && !o.is_null() {
+                    prep = engine.with(&o).and_then(|next_e| {
+                        engine = next_e;
+                        if o["threads"] == 0 { engine.threads = threads0; }
+                        // The models outside the main engine read their limit here (`ctx_limit`).
+                        if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
+                        if !o["device"].is_null() {
+                            // SAFETY: between loads, before the next model opens its GPUs.
+                            unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
                         }
-                        !sticky["ctx"].is_null()
-                    };
-                    let mut preset_has_ctx = false;
-                    if let Some(preset) = s.presets.get_for(&p, &s.name(&p)) {
-                        preset_has_ctx = preset.has_ctx();
-                        load_engine = preset.apply(&load_engine, &p)?;
-                    }
-                    let one_has_ctx = if !o.is_null() {
-                        load_engine = load_engine.with(&o)?;
-                        if o["threads"] == 0 { load_engine.threads = threads0; }
-                        !o["ctx"].is_null()
-                    } else { false };
-                    let eff_ctx_explicit = s.base_ctx_explicit || sticky_has_ctx || preset_has_ctx || one_has_ctx;
-                    rusting_strata::CTX.store(if eff_ctx_explicit { load_engine.ctx } else { 0 }, Relaxed);
-                    rusting_strata::cpu_worker::set_tail_skip(load_engine.tail_skip);
-                    rusting_strata::cpu_worker::set_bmass_allowed(load_engine.parallel <= 1);
-                    rusting_strata::cpu_worker::set_tail_renorm(load_engine.eff_tail_renorm());
-                    if !o["device"].is_null() {
-                        // SAFETY: between loads, before the next model opens its GPUs.
-                        unsafe { std::env::set_var("STRATA_DS_DEVICES", load_engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
-                    }
-                    load_engine.vision_gpu();
-                    set_kv_env_for(&load_engine.kv, load_engine.k.as_deref(), load_engine.v.as_deref())?;
-                    Ok(())
-                })() {
-                    engine = old.clone();
-                    rusting_strata::CTX.store(old_ctx, Relaxed);
-                    *s.sticky_opts.lock().unwrap() = old_sticky;
-                    *s.idle.lock().unwrap() = old_idle;
-                    match old_ds_devices.clone() {
-                        Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
-                        None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
-                    }
-                    engine.vision_gpu();
-                    rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
-                    rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
-                    rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
-                    set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                    if let Some(mut w) = w.take() {
-                        let b = json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}).to_string();
-                        let _ = write!(w, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
-                        continue;
-                    }
-                    return Err(err);
+                        // `runner` also sets it, and calibrate runs before `runner`.
+                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())
+                    });
                 }
-                engine = load_engine;
-                // Preserve any aux overrides chosen in `/api/load` across clean `base_engine` rebuilds.
-                for (ap, aux) in &old.aux { engine.aux.entry(ap.clone()).or_insert_with(|| aux.clone()); }
-                // The n-gram table the page chose for this model, else preset `--ple`, else CLI `--ple`.
-                let aux = engine.set_aux(&o, &p);
-                // SAFETY: as `set_kv_env_for` above, between loads.
-                match engine.aux.get(&p).and_then(|a| a.1.as_ref()).or(engine.ple.as_ref()).map(|p| p.as_os_str()).or(ple0.as_deref()) {
-                    Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
-                    None => unsafe { std::env::remove_var("STRATA_PLE") },
+                // The n-gram table the page chose for this model, else its --ple (a --router section's), else STRATA_PLE. Gguf::open and calibrate's runs read it.
+                let aux = if prep.is_ok() { engine.set_aux(&o, &p) } else { Ok(()) };
+                if prep.is_ok() && aux.is_ok() {
+                    // SAFETY: as `set_kv_env_for` above, between loads.
+                    match engine.ple_for(&p).map(Path::as_os_str).or(ple0.as_deref()) {
+                        Some(v) => unsafe { std::env::set_var("STRATA_PLE", v) },
+                        None => unsafe { std::env::remove_var("STRATA_PLE") },
+                    }
                 }
                 // The page's calibrate button: measure with no model loaded, then load with the measured chunk and MTP
                 // (they replace `--chunk`/`--mtp` and the page's earlier values).
-                let cal = if let Err(e) = aux { Err(e) } else if o["calibrate"] == true && engine.gpu {
+                let cal = if let Err(e) = prep.and(aux) { Err(e) } else if o["calibrate"] == true && engine.gpu {
                     (engine.chunk, engine.mtp) = (None, None);
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
-                    vram_margins(&engine.vram_margin, &engine.device)
+                    // A margin the page never set stays unset in the measurements too.
+                    vram_margins(&engine.margin_spec(), &engine.device)
+                        .map(|mb| if engine.margin_given() { mb } else { vec![] })
                         .and_then(|mb| {
                             let _ = split_arg(engine.split.as_deref(), engine.device.len())?;
                             if engine.split.is_some() {
@@ -3285,14 +3878,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The page's CPU threads: the load runs in a pool of its own, as rayon's global pool is built once.
                 let run = cal.and_then(|()| match engine.threads.filter(|_| engine.threads != threads0) {
                     Some(n) => rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("strata-cpu-{i}"))
-                        .start_handler(|_| rusting_strata::ops::enable_ftz_daz())
                         .stack_size(8 << 20).build()?.install(|| serve_model(&p, engine.clone(), &s, &mut w)),
                     None => serve_model(&p, engine.clone(), &s, &mut w),
                 });
                 match run {
-                    Ok(Next::Load(req, w)) => { let p = req.path.clone(); next = Some((p, Some(req), Some(w))); }
+                    Ok(Next::Load(p, w)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None, None)); }
+                    Ok(Next::Wake(q)) => { *s.asleep.lock().unwrap() = Some(p); next = Some((q, None)); }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
                     Ok(Next::Idle) => {
@@ -3311,35 +3903,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     // (the one `--auto-unload` freed, or the one the request replaced); with none, no model is loaded.
                     Err(e) if w.is_none() && s.parked.lock().unwrap().is_some() => {
                         say!("loading {}: {e:#}", p.display());
-                        // The load failed after `engine`/sticky/CTX/env were already switched for the attempt: put
-                        // every one of them back to the state of the model that was parked before it.
-                        engine = old.clone();
-                        rusting_strata::CTX.store(old_ctx, Relaxed);
-                        *s.sticky_opts.lock().unwrap() = old_sticky.clone();
-                        *s.idle.lock().unwrap() = old_idle;
-                        match old_ds_devices.clone() {
-                            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
-                            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
-                        }
-                        engine.vision_gpu();
-                        rusting_strata::cpu_worker::set_tail_skip(engine.tail_skip);
-                        rusting_strata::cpu_worker::set_bmass_allowed(engine.parallel <= 1);
-                        rusting_strata::cpu_worker::set_tail_renorm(engine.eff_tail_renorm());
-                        set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
-                        let (mut c, pq, ..) = s.parked.lock().unwrap().take().unwrap();
+                        let (mut c, ..) = s.parked.lock().unwrap().take().unwrap();
                         s.waiting.fetch_sub(1, Relaxed);
-                        let head_sent = pq.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(&p)), "type": "server_error"}}).to_string();
-                        if head_sent {
-                            let anth = pq.as_ref().ok().is_some_and(|r| r.path.split('?').next() == Some("/v1/messages"));
-                            if anth {
-                                let _ = write!(c, "event: error\ndata: {}\n\n", json!({"type": "error", "error": {"type": "api_error", "message": format!("loading {}: {e:#}", stem(&p))}}));
-                            } else {
-                                let _ = write!(c, "data: {b}\n\ndata: [DONE]\n\n");
-                            }
-                        } else {
-                            let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
-                        }
+                        let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
                         match back { Some(a) => s.sleep(a, engine.ctx), None => s.stats.lock().unwrap().unload(None) }
                     }
@@ -3347,14 +3914,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Err(e) => {
                         engine = old;
                         rusting_strata::CTX.store(old_ctx, Relaxed);
-                        *s.sticky_opts.lock().unwrap() = old_sticky;
-                        *s.idle.lock().unwrap() = old_idle;
+                        // SAFETY: between loads, after the failed load attempt has dropped.
                         match old_ds_devices {
                             Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
                             None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
                         }
-                        engine.vision_gpu();
                         set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+                        let _ = engine.own_margin();
+                        let _ = engine.vision_gpu();
                         s.stats.lock().unwrap().unload(None);
                         say!("loading {}: {e:#}", p.display());
                         let b = json!({"error": {"message": format!("{e:#}"), "type": "server_error"}}).to_string();
@@ -3585,7 +4152,6 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     // The same defaults `chat`, `generate` and `serve` set: without them the plain weights spread over both cards,
     // `Device::new` refuses the second one and the whole benchmark runs the host path (about a fifth of the speed).
     rusting_strata::inkling2::chat::gpu_defaults();
-    engine.inkling_margin()?;
     let tok = Tokenizer::from_gguf(g)?;
     let max_ctx = engine.ctx.max(pp.iter().copied().max().unwrap_or(0) + tg + 64);
     let opts = rusting_strata::inkling2::chat::Inkling2Opts {
@@ -3721,6 +4287,9 @@ struct CalibSettings {
     pp: Vec<usize>,
     tg: usize,
     chunk_values: Vec<usize>,
+    /// The default chunk failed its baseline (a small card cannot hold its prefill buffer, and a `--chunk` given on
+    /// the command line is not halved the way the default is): the smaller chunks cannot tie it and are searched.
+    small_chunks: bool,
     tasks: Vec<String>,
     seed: u64,
     dry_run: bool,
@@ -3732,16 +4301,18 @@ struct CalibSettings {
     draft_max: Vec<usize>,
     ngram_n: Vec<usize>,
     mtp_values: Vec<usize>,
+    /// CPU-thread counts the pass after the main search measures (empty: no pass). See [`thread_candidates`].
+    threads_values: Vec<usize>,
 }
 
 impl CalibSettings {
     fn new(model: PathBuf) -> Self {
         Self {
-            model, backend: None, device: vec![0], vram_margin: vec!["512".into()], kv: "f16".into(), extra: vec![],
+            model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
-            chunk_values: vec![256, 512, 1024, 2048, 4096], tasks: vec!["prose".into()],
+            chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
-            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![],
+            spec_types: vec![], draft_max: vec![], ngram_n: vec![], mtp_values: vec![], threads_values: vec![],
         }
     }
 }
@@ -3754,35 +4325,19 @@ fn calib_work_dir() -> anyhow::Result<PathBuf> {
 
 static CALIB_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// A short, fixed coding corpus for the built-in `coding` task. The prose paragraph routes few experts; real code
-/// repeats punctuation and identifiers, which changes both n-gram acceptance and the prefill cost.
-const CALIB_CODE: &str = r#"fn parse_config(path: &str) -> Result<Config, Error> {
-    let text = std::fs::read_to_string(path)?;
-    let mut config = Config::default();
-    for (line_no, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
-        let mut parts = line.splitn(2, '=');
-        let key = parts.next().unwrap().trim();
-        let value = parts.next().ok_or(Error::Syntax(line_no))?.trim();
-        match key {
-            "threads" => config.threads = value.parse()?,
-            "chunk" => config.chunk = value.parse()?,
-            "kv" => config.kv = value.to_string(),
-            _ => return Err(Error::UnknownKey(line_no)),
-        }
-    }
-    Ok(config)
-}
-"#;
+/// Built-in calibrate texts: real files long enough that 2048 prompt tokens do not repeat. A short paragraph
+/// repeated to length made n-gram and MTP drafts hit almost every time, so speculative decode looked faster than in
+/// real chats. `coding` is real code: it repeats punctuation and identifiers, which changes both n-gram acceptance
+/// and the prefill cost.
+const CALIB_PROSE: &str = include_str!("../docs/USAGE.md");
+const CALIB_CODE: &str = include_str!("calibrate.rs");
 
-/// Resolve a task label to a prompt file. `None` means the built-in prose (no `--prompt-file`).
+/// Resolve a task label to a prompt file.
 fn calib_prompt(task: &str, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     match task {
-        "prose" => Ok(None),
-        "coding" => {
-            let p = dir.join("task-coding.txt");
-            std::fs::write(&p, CALIB_CODE)?;
+        "prose" | "coding" => {
+            let p = dir.join(format!("task-{task}.txt"));
+            std::fs::write(&p, if task == "prose" { CALIB_PROSE } else { CALIB_CODE })?;
             Ok(Some(p))
         }
         t if t.starts_with("user:") => {
@@ -3800,7 +4355,7 @@ struct BenchSample {
 }
 
 struct CappedOutput {
-    success: bool,
+    status: std::process::ExitStatus,
     stdout: String,
     stderr: String,
 }
@@ -3831,7 +4386,7 @@ fn run_capped(mut c: Command, secs: u64, dir: &Path, id: usize) -> anyhow::Resul
     let stderr = std::fs::read_to_string(&err).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
     let _ = std::fs::remove_file(&err);
-    Ok(CappedOutput { success: status.success(), stdout, stderr })
+    Ok(CappedOutput { status, stdout, stderr })
 }
 
 /// Draft counts are in the main engine's bench JSON; the arch-specific benchners print them. Accept both.
@@ -3877,6 +4432,7 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
     ];
     args.extend(s.extra.iter().map(std::ffi::OsString::from));
     if let Some(b) = &s.backend { args.extend(["--backend".into(), b.clone().into()]); }
+    if let Some(t) = knobs.i("threads").filter(|&t| t > 0) { args.extend(["--threads".into(), t.to_string().into()]); }
     if let Some((flag, p)) = &s.aux { args.extend([(*flag).into(), p.as_os_str().to_os_string()]); }
     if let Some(p) = prompt { args.extend(["--prompt-file".into(), p.as_os_str().to_os_string()]); }
     if !s.vram_margin.is_empty() { args.extend(["--vram-margin".into(), s.vram_margin.join(",").into()]); }
@@ -3891,6 +4447,14 @@ fn bench_sample_args(s: &CalibSettings, knobs: &Knobs, pps: &[usize], reps: usiz
         ]);
     }
     args
+}
+
+/// Why a bench child failed, first line first: the sample line prints only that line, and the child's first line is
+/// the device banner. Its own `error:` message when it printed one; otherwise how it ended (a kill by the system
+/// prints nothing) and the last thing it said.
+fn bench_failure(output: &str, status: &str) -> String {
+    if let Some(i) = output.rfind("error: ") { return output[i + 7..].trim().to_string(); }
+    format!("{status}, last output: {}", output.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("none"))
 }
 
 /// One measurement sample: run `bench` as a child process with the candidate knobs applied, then read its JSON.
@@ -3915,9 +4479,9 @@ fn bench_sample(s: &CalibSettings, knobs: &Knobs, task: &str, pps: &[usize]) -> 
     };
     if s.warmup > 0 { let _ = run_capped(build(1), s.timeout, &dir, id)?; }
     let out = run_capped(build(s.reps), s.timeout, &dir, id + 1)?;
-    if !out.success {
+    if !out.status.success() {
         let _ = std::fs::remove_file(&json);
-        anyhow::bail!("bench failed: {}{}", out.stdout, out.stderr);
+        anyhow::bail!("bench failed: {}", bench_failure(&format!("{}{}", out.stdout, out.stderr), &out.status.to_string()));
     }
     let text = std::fs::read_to_string(&json).with_context(|| format!("reading {}", json.display()))?;
     let v: serde_json::Value = match serde_json::from_str(&text) {
@@ -3976,8 +4540,8 @@ fn measure_fn<'a>(s: &'a CalibSettings, backend: &'a RefCell<String>) -> impl Fn
 
 /// A failed baseline (typically OOM at the default chunk) must not abort the run: the search can still find a
 /// working point. Returning no baseline makes `search` use its neutral fallback for scoring.
-fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, bool) {
-    match r { Ok(v) => (v, true), Err(_) => (vec![], false) }
+fn baseline_samples(r: anyhow::Result<Vec<Measurement>>) -> (Vec<Measurement>, Option<String>) {
+    match r { Ok(v) => (v, None), Err(e) => (vec![], Some(format!("{e:#}").lines().next().unwrap_or("").to_string())) }
 }
 
 /// Whether the model has a draft head: an MTP head in the file, a DFlash/EAGLE3 head, or an auxiliary draft.
@@ -4012,6 +4576,25 @@ fn pick_mtp_head(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
         None if found.len() == 1 => found.pop(),
         None => None,
     }
+}
+
+/// The prefill chunk an own-forward model runs with: its own `STRATA_*_CHUNK` variable (a calibration sets it), else
+/// the default its forward falls back to. `Engine::own_reserve` sizes the room that chunk's prompt scratch needs.
+fn own_chunk(arch: &str) -> usize {
+    own_chunk_with(arch, |k| std::env::var(k).ok().and_then(|v| v.parse().ok()))
+}
+
+fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
+    let key = if arch == "glm5-next" { "STRATA_GLM_CHUNK" }
+        else if arch == "gemma4" { "STRATA_G4_CHUNK" }
+        else { "STRATA_DS_CHUNK" };
+    if let Some(n) = var(key) { return n; }
+    // The default each own forward reads when the variable is unset (`forward.rs` of the architecture). Inkling 2's
+    // GPU chunk is `device::pf_tokens()` (2048 on one device, 512 on two); its reserve is 0 here either way.
+    if arch == "gemma4" || arch == rusting_strata::raon::ARCH { 256 }
+    else if arch == "glm5-next" || arch == "deepseek41" { 512 }
+    else if rusting_strata::inkling2::is_arch(arch) { 2048 }
+    else { 1024 }  // Hy4, Kolibri, GigaChat 4
 }
 
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
@@ -4062,7 +4645,7 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         // least the default long, above it only when one is longer. Otherwise it ties the default on every workload
         // and wins on decode noise, then slows the long prompts nobody measured (#143: 1024 won on pp512 alone).
         chunks.retain(|&c| {
-            if c == d || p >= d && (c < d || p > d) { return true; }
+            if c == d || c < d && s.small_chunks || p >= d && (c < d || p > d) { return true; }
             if c < d {
                 drop(c, format!("no --pp is {d} or longer, so each ties the default {d} on every prompt"));
             } else {
@@ -4082,6 +4665,71 @@ fn chunk_candidates(arch: &str, s: &CalibSettings) -> Option<(Vec<f64>, Vec<Stri
         .collect();
     notes.extend(added);
     Some((chunks.into_iter().map(|c| c as f64).collect(), notes))
+}
+
+/// The CPU-thread counts worth measuring for the expert pool on a machine with `cores` physical cores, ascending; the
+/// largest is the engine's own default. The pool spins while it waits for a layer's request, so each core it takes is
+/// one the CUDA driver and the serving thread cannot use: on a 6-core machine with experts on the CPU, 3 to 5 threads
+/// beat all 6 on decode. Fewer than 3 cores leave nothing to compare.
+fn thread_candidates(cores: Option<usize>) -> Vec<usize> {
+    let Some(p) = cores.filter(|&p| p >= 3) else { return vec![] };
+    let mut v = vec![p, p - 1, p - 2, (p * 3).div_ceil(4), p.div_ceil(2)];
+    v.retain(|&n| (2..=p).contains(&n));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The thread counts `calibrate` searches: none when the user pinned `--threads` (however it was spelled), else
+/// [`thread_candidates`]. A pinned value goes to every measurement through `CalibSetup::args`; there is nothing to search.
+fn threads_to_search(pinned: Option<usize>, cores: Option<usize>) -> Vec<usize> {
+    if pinned.is_some() { vec![] } else { thread_candidates(cores) }
+}
+
+/// The `threads` of a calibration file: this run's winner, or none. A value an earlier run wrote must not outlive a
+/// run that did not search it (pinned `--threads`, fewer than 3 cores, another engine): later runs would read it as
+/// measured.
+fn set_calibrated_threads(v: &mut serde_json::Value, knobs: &Knobs) {
+    match knobs.i("threads") {
+        Some(t) => v["threads"] = json!(t),
+        None => { if let Some(o) = v.as_object_mut() { o.remove("threads"); } }
+    }
+}
+
+/// The thread count the pass after the search picks: the best candidate other than `all` (every physical core, the
+/// engine's own default), when its score beats that of `all` by [`calibrate::MIN_GAIN`]. Else none: all cores stay.
+fn pick_threads(scores: &[(usize, f64)], all: usize) -> Option<usize> {
+    let base = scores.iter().find(|(t, _)| *t == all).map(|(_, v)| *v).filter(|v| *v > 0.0)?;
+    let (t, v) = scores.iter().filter(|(t, _)| *t != all).copied().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (v > base * calibrate::MIN_GAIN).then_some(t)
+}
+
+/// The pass after the search: the winner's chunk, MTP count and short threshold held, each thread candidate is
+/// measured once on the same workloads (all cores too, in the same conditions as the others). Not part of the search:
+/// there the winner is taken as a whole combination, so a thread count riding on a chunk or MTP win would be noise,
+/// and the extra knob would take samples from the three that matter. `candidates` ascend, the last is all cores.
+fn thread_pass<F>(candidates: &[usize], winner: &Knobs, workloads: &[Workload], baseline: &[Measurement], measure: &mut F) -> Option<usize>
+where F: FnMut(&Knobs, &[Workload]) -> anyhow::Result<Vec<Measurement>> {
+    let all = *candidates.last().filter(|_| candidates.len() > 1)?;
+    let fallback = baseline.iter().find(|m| m.valid()).cloned().unwrap_or(Measurement { prefill_tok_s: 1.0, decode_tok_s: 1.0, ..Default::default() });
+    let mut bases = baseline.to_vec();
+    while bases.len() < workloads.len() { bases.push(fallback.clone()); }
+    say!("threads: measuring {} with the winner's chunk, mtp and short", candidates.iter().rev().map(|t| t.to_string()).collect::<Vec<_>>().join(", "));
+    let mut scores = Vec::new();
+    for &t in candidates.iter().rev() {  // all cores first
+        let mut k = winner.clone();
+        k.set("threads", t as f64);
+        let ms = match measure(&k, workloads) { Ok(ms) if ms.iter().any(|m| m.valid()) => ms, _ => { say!("threads {t}: no valid measurement"); continue } };
+        let score = calibrate::aggregate_score(&ms, &bases, &Objective::balanced());
+        say!("threads {t}: score {score:.3}");
+        scores.push((t, score));
+    }
+    let picked = pick_threads(&scores, all);
+    match picked {
+        Some(t) => say!("threads: {t} beats all {all} cores by more than {:.0}%, writing it", (calibrate::MIN_GAIN - 1.0) * 100.0),
+        None => say!("threads: no count beats all {all} cores by {:.0}%, leaving it unset", (calibrate::MIN_GAIN - 1.0) * 100.0),
+    }
+    picked
 }
 
 /// The search space. Context and KV format are deliberately absent: they are memory choices the user makes, not
@@ -4210,7 +4858,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
         "decode_tok_s": round1(first.decode_tok_s),
     });
     v["workloads"] = serde_json::to_value(workloads)?;
-    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "best", "search"] { o.remove(k); } }
+    if let Some(o) = v.as_object_mut() { for k in ["chunk", "mtp", "short", "threads", "best", "search"] { o.remove(k); } }
     std::fs::write(&path, serde_json::to_string_pretty(&v)?)?;
     Ok(path)
 }
@@ -4227,6 +4875,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     v["chunk"] = json!(best.knobs.i("chunk").unwrap_or(4096));
     v["mtp"] = json!(best.knobs.i("mtp").unwrap_or(0));
     v["short"] = json!(best.knobs.i("short").unwrap_or(32));
+    set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
@@ -4298,7 +4947,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
         None => s,
     };
     let has_mtp = model_has_mtp(&g, s.aux.is_some());
-    let space = build_space(&arch, s, has_mtp);
+    let mut space = build_space(&arch, s, has_mtp);
     let tasks: Vec<String> = if s.tasks.is_empty() { vec!["prose".into()] } else { s.tasks.clone() };
     let workloads: Vec<Workload> = tasks.iter().flat_map(|task| {
         s.pp.iter().map(move |&pp| Workload::new(pp, s.tg, task))
@@ -4320,7 +4969,7 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let base_knobs = baseline_knobs(&space, &arch);
     say!("baseline (current defaults): {}", base_knobs.label());
     let t0 = std::time::Instant::now();
-    let (baseline, ok) = baseline_samples(measure(&base_knobs, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base_knobs, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
@@ -4330,7 +4979,14 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     let each = t0.elapsed().as_secs_f64();
     let limit = if s.minutes > 0 { format!(", stopping after {} min (--minutes)", s.minutes) } else { String::new() };
     say!("baseline took {each:.0} s; up to {} more samples of about that, {:.0} min{limit}", s.samples, each * s.samples as f64 / 60.0);
-    if !ok { say!("warning: baseline failed (e.g. OOM at the default chunk); searching from a neutral reference"); }
+    if let Some(e) = &failed {
+        say!("warning: baseline failed: {e}");
+        let wider = build_space(&arch, &CalibSettings { small_chunks: true, ..s.clone() }, has_mtp);
+        if wider.first().map(|k| &k.values) != space.first().map(|k| &k.values) {
+            say!("the default chunk did not run, so the smaller chunks are searched too");
+            space = wider;
+        }
+    }
     let backend_name = calib_backend_name(s, &backend);
     let gpu = calib_gpu_name(s, &backend_name);
     if space.is_empty() {
@@ -4355,12 +5011,17 @@ fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
     }
     say!("best {}: score {:.3} vs baseline ({:.1} samples, {}, {:.1}s)", result.best.knobs.label(), result.best.score,
         result.samples_used, result.stop_reason, result.elapsed_ms as f64 / 1000.0);
+    if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) {
+        if let Some(t) = thread_pass(&s.threads_values, &result.best.knobs, &workloads, &result.baseline, &mut measure) {
+            result.best.knobs.set("threads", t as f64);
+        }
+    }
     let path = write_calibration(s, &result, &workloads, &arch, &backend_name, &gpu)?;
     println!("{}\nwritten to {}", serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path)?)?)?, path.display());
     // `--preset`: the tuned values go into it, where later runs read them as flags.
     if let Some((preset, _)) = PRESET.get() {
         let k = &result.best.knobs;
-        let set: Vec<(&str, String)> = ["chunk", "mtp", "short"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
+        let set: Vec<(&str, String)> = ["chunk", "mtp", "short", "threads"].into_iter().filter_map(|n| Some((n, k.i(n)?.to_string()))).collect();
         std::fs::write(preset, set_preset_keys(&std::fs::read_to_string(preset)?, &set))?;
         say!("written to {}: {}", preset.display(), set.iter().map(|(k, v)| format!("{k} = {v}")).collect::<Vec<_>>().join(", "));
     }
@@ -4412,14 +5073,14 @@ fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
     let backend = RefCell::new(String::new());
     let mut measure = measure_fn(s, &backend);
     let base = spec_baseline(s);
-    let (baseline, ok) = baseline_samples(measure(&base, &workloads));
+    let (baseline, failed) = baseline_samples(measure(&base, &workloads));
     let (prefill_rate, decode_rate, draft_rates) = calibration_rates(&baseline);
     term::calibration_sample_done("baseline", prefill_rate, decode_rate, draft_rates);
     if let Some((p, d)) = prefill_rate.zip(decode_rate) {
         let draft = draft_rates.map_or_else(String::new, |(n, a)| format!(" · draft {:.1}%", a as f64 * 100.0 / n as f64));
         say!("baseline sample rates: prefill {p:.0} tok/s · decode {d:.1} tok/s{draft}");
     }
-    if !ok { say!("warning: baseline failed; searching from a neutral reference"); }
+    if let Some(e) = &failed { say!("warning: baseline failed: {e}"); }
     say!("baseline (current defaults): {}", base.label());
     let cfg = SearchConfig { samples: s.samples, coarse: (s.samples / 3).min(8), starts: 3, patience: 2, seed: s.seed,
                              deadline: (s.minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.minutes * 60)) };
@@ -4483,20 +5144,57 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
+/// Keep the EOS only when decode stopped on it. A later draft may also contain
+/// EOS after a length limit or a stop string, past text the caller saw.
+fn reply_keep_len(fed: &[u32], out_len: usize, fed_eos: bool, ends_ws: impl Fn(&[u32]) -> anyhow::Result<bool>) -> anyhow::Result<usize> {
+    if fed_eos { return Ok(out_len + 1); }
+    let mut k = out_len.min(fed.len());
+    while k > 0 && ends_ws(&fed[..k])? { k -= 1; }
+    Ok(k)
+}
+
+/// Forced close-think string for `--thinking-budget`: bare `</think>` for templates without surrounding newlines
+/// (Qwen4), or `</think>\n\n` / `\n</think>\n\n` for newline-delimited templates (Qwen3.6 / Xml).
+fn think_close_str(close_nl: bool, tail: &str) -> &'static str {
+    if !close_nl { "</think>" } else if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" }
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
-/// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
-/// while still inside a `<think>` block so the model proceeds directly to the answer.
+/// When `think_cap` is `Some((start_open, budget, close_nl))` with `budget > 0`, forces `</think>\n\n` (when `close_nl`)
+/// or bare `</think>` (Qwen4, where `render_qwen4` omits newlines around `</think>`) once `out.len() >= budget`
+/// while still inside a `<think>` block. The close must match the next turn’s rendered history.
 /// Returns the tokens and whether an end-of-turn token or `emit` stopped it.
+/// Enable O(1) stop-token masking in `Sampler` while a `<think>` block is open (opt-out `STRATA_THINK_GUARD=0`).
+fn arm_think_guard(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
+    if think_open
+        && !smp.limit.as_ref().is_some_and(|c| c.waiting())
+        && std::env::var("STRATA_THINK_GUARD").ok().as_deref() != Some("0")
+    {
+        // A tokenizer may split `</think>` into several tokens: match exit markers as token sequences, not only as
+        // one id (token_id returned None for those models and disarmed the guard completely).
+        let exits: Vec<Vec<u32>> = ["</think>", "<tool_call>"].into_iter()
+            .filter_map(|t| tok.encode(t).ok()).filter(|v| !v.is_empty()).collect();
+        smp.set_think_guard_seqs(tok.eos_ids(), exits);
+    }
+}
+
 fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut logits: Vec<f32>, n: usize,
-          think_cap: Option<(bool, usize)>,
+          think_cap: Option<(bool, usize, bool)>,
           emit: &mut dyn FnMut(&str) -> anyhow::Result<bool>) -> anyhow::Result<(Vec<u32>, bool)> {
     let eos = tok.eos_ids();
     // `ahead`: the next token when `spec_step` or `step_greedy` already picked it.
     // `start`: the first token whose text is not emitted yet (the text before it ends on a whole character).
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
+    let mut fed_eos = false;
     let mut fed = Vec::new();  // the tokens the GPU model took, for `keep_reply`
-    let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
+    let (mut in_think, budget, close_nl) = think_cap.unwrap_or((false, 0, true));
     let (mut saw_close, mut tail) = (false, String::new());
+    // A dynamic temperature follows the think/answer phase even without a budget.
+    let base_temp = smp.temp;
+    // Restore the request/base temperature even if any error path returns from the body.
+    let result = (|| -> anyhow::Result<(Vec<u32>, bool)> {
+    let track_think = budget > 0 || smp.think_temp.is_some() || smp.answer_temp.is_some();
+    smp.temp = smp.phase_temp(in_think, base_temp);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     // A token's text out (once it ends on a whole character), tracking the think block for the budget; true: stop.
@@ -4504,14 +5202,16 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
         let s = tok.decode(&out[start..])?;
         let mut stop = false;
         if !s.ends_with('\u{fffd}') {
-            if budget > 0 && !saw_close {
+            if track_think && !saw_close {
                 tail.push_str(&s);
                 while tail.len() > 64 {
                     let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
                     tail.drain(..c);
                 }
+                let was = in_think;
                 if !in_think && tail.contains("<think>") { in_think = true; }
                 if in_think && tail.contains("</think>") { in_think = false; saw_close = true; }
+                if was != in_think { smp.temp = smp.phase_temp(in_think, base_temp); }
             }
             stop = emit(&s)?;
             start = out.len();
@@ -4539,15 +5239,14 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             g.mark_reply(fed.len(), row)?;
         }
         let toks = match r {
-            Runner::Gpu(g) if mtp && g.ngram.is_some() => {
-                let cap = g.k.min(n.saturating_sub(out.len() + 1));
-                let (toks, nx, rw) = g.hybrid_spec_step(next, row, cap, smp)?;
+            Runner::Gpu(g) if free && mtp && g.ngram.is_some() && n - out.len() > g.k + 1 => {
+                let (toks, nx, rw) = g.hybrid_spec_step(next, row, smp)?;
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if mtp => {
-                // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = g.k.min(n.saturating_sub(out.len() + 1));
+            Runner::Gpu(g) if free && mtp => {
+                // The first token is already in out. Every later step still needs room for next.
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - usize::from(!first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
@@ -4564,61 +5263,39 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 (ahead, row) = (Some(nx), rw);
                 toks
             }
-            Runner::Gpu(g) if g.ngram.is_some() => {
-                let cap = g.k.min(n.saturating_sub(out.len() + 1));
-                let (toks, nx) = g.ngram_spec_step(next, cap, smp)?;
+            Runner::Gpu(g) if free && g.ngram.is_some() => {
+                let (toks, nx) = g.ngram_spec_step(next, smp)?;
                 ahead = Some(nx);
                 toks
             }
             // Greedy without MTP: the argmax on the GPU, so only the token id is copied back, not the logits.
-            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy_guarded(next, smp)?); vec![next] }
-            // `--parallel`: on token 1 emit `next` immediately (TTFT) then feed via `spec_step`/`step`; once text
-            // started, speculative slots submit `SpecStep` directly (`lone_round` when solo, batched fallback if busy).
-            Runner::Slot(c) if (mtp || c.spec) && !out.is_empty() => {
-                let cap = n.saturating_sub(out.len() + 1);
-                let (toks, nx, l, rw) = c.spec_step(next, row, cap, smp)?;
-                row = rw;
-                if let Some(t) = nx { ahead = Some(t); } else { logits = l; }
-                toks
-            }
+            Runner::Gpu(g) if free && smp.temp <= 0.0 => { ahead = Some(g.step_greedy(next)?); vec![next] }
+            // `--parallel`: a slot's step waits for the scheduler, which may prefill other prompts first, so the token
+            // is emitted before it is fed (else every request's first token waits for all queued prefills).
             Runner::Slot(_) => { feed = true; vec![next] }
             _ => { logits = r.step(next)?; vec![next] }
         };
         fed.extend_from_slice(&toks);
         macro_rules! feed { () => { if std::mem::take(&mut feed) { match r {
-            Runner::Slot(c) if (mtp || c.spec) => {
-                let cap = n.saturating_sub(out.len());
-                let (toks, nx, l, rw) = c.spec_step(next, row, cap, smp)?;
-                row = rw;
-                if let Some(t) = nx { ahead = Some(t); } else { logits = l; }
-                for t in toks.into_iter().skip(1) {
-                    if eos.contains(&t) { stopped = true; break 'outer; }
-                    if out.len() == n { break; }
-                    out.push(t);
-                    term::decoded(1);
-                    if out_text!() { stopped = true; break 'outer; }
-                }
-            }
             Runner::Slot(c) if free && smp.temp <= 0.0 => ahead = Some(c.step(next, false)?.0),
             _ => logits = r.step(next)?,
         } } } }
         for t in toks.into_iter().skip(first as usize) {
-            if eos.contains(&t) { stopped = true; break 'outer; }
             if out.len() == n { break; }
+            if eos.contains(&t) { fed_eos = true; stopped = true; break 'outer; }
             out.push(t);
             term::decoded(1);
             if out_text!() { stopped = true; if feed { r.step(next)?; } break 'outer; }
         }
         feed!();
         if budget > 0 && in_think && !saw_close && out.len() >= budget && out.len() < n {
-            let close_str = if tail.ends_with('\n') { "</think>\n\n" } else { "\n</think>\n\n" };
+            let close_str = think_close_str(close_nl, &tail);
             let mut close_ids = tok.encode(close_str)?;
             close_ids.truncate(n - out.len());
             if !close_ids.is_empty() {
                 // Forced, not picked: a grammar waiting for `</think>` has to see it. The blank lines after it are
                 // not part of the answer the grammar describes (JSON starts at its "{").
                 if let Some(c) = smp.limit.as_mut() { for &ct in &close_ids { if !c.waiting() { break; } c.accept(ct); } }
-                smp.note_guard_tokens(&close_ids);
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
@@ -4637,20 +5314,22 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             in_think = false;
             saw_close = true;
+            smp.temp = smp.phase_temp(false, base_temp);
         }
     }
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
     if let Runner::Gpu(g) = r {
-        // Templates trim the reply: its trailing whitespace is not in the next history.
-        let mut keep = fed.len();
-        if !fed.last().is_some_and(|t| eos.contains(t)) {
-            while keep > 0 && tok.decode(&fed[..keep])?.ends_with(char::is_whitespace) { keep -= 1; }
-        }
+        let keep = reply_keep_len(&fed, out.len(), fed_eos, |s| Ok(tok.decode(s)?.ends_with(char::is_whitespace)))?;
         g.keep_reply(&fed, row, fed.len() - keep)?;
     }
     Ok((out, stopped))
+    })();
+    // Phase temperatures are scoped to this decode: a sampler reused for a continuation, tool-call round or retry
+    // must start again from the request/server temperature, not the last phase temperature.
+    smp.temp = base_temp;
+    result
 }
 
 /// The answers `interface` asks for, as the arguments of the command to run: the model (a number from `models`, or
@@ -4727,11 +5406,25 @@ fn interface_args(input: &mut impl BufRead, mut models: Vec<(String, PathBuf, u6
 /// Tokens left for a reply: `n`, capped by the context after a `used`-token prompt.
 fn room(e: &Engine, used: usize, n: usize) -> usize { n.min(e.ctx.saturating_sub(used)) }
 
-/// The chat format from the GGUF's `tokenizer.chat_template`.
-fn template(g: &Gguf) -> Template {
-    let t = Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()));
+/// The model's template family (tool calls, thinking), and the Jinja template that builds the prompt when
+/// `--chat-template` or `--jinja` asks for one.
+fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
+    let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
+    let t = Template::detect(own);
     detail!("chat template: {t:?}");
-    t
+    let (name, src) = match (&e.chat_template, e.jinja) {
+        (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
+        (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
+        (None, false) => return Ok((t, None)),
+    };
+    let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    anyhow::ensure!(!rusting_strata::config::OWN_ARCHS.contains(&arch), "--chat-template and --jinja work only with Qwen-family models");
+    let token = |k: &str| g.meta.get(k).and_then(|v| v.as_u64())
+        .and_then(|id| g.meta.get("tokenizer.ggml.tokens")?.as_arr()?.get(id as usize)?.as_str().map(str::to_string)).unwrap_or_default();
+    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+    let j = Jinja::new(&name, src, &token("tokenizer.ggml.bos_token_id"), &token("tokenizer.ggml.eos_token_id"), add_bos)?;
+    detail!("chat template {name}: Jinja");
+    Ok((t, Some(j)))
 }
 
 /// The `reasoning_effort` levels the loaded model honours, for `/v1/models`' meta and the page's think dropdown:
@@ -4755,607 +5448,32 @@ fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<Str
 /// Reply text without the thinking part (the template drops it from history too).
 /// Streams one (reasoning, answer) pair as `reasoning_content` and `content` deltas.
 fn send_split(w: &mut impl Write, chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value, (r, a): (String, String)) -> anyhow::Result<()> {
-    if !r.is_empty() { let s = format!("data: {}\n\n", chunk(json!({"reasoning_content": r}), None)); w.write_all(s.as_bytes())?; }
-    if !a.is_empty() { let s = format!("data: {}\n\n", chunk(json!({"content": a}), None)); w.write_all(s.as_bytes())?; }
+    if !r.is_empty() { write!(w, "data: {}\n\n", chunk(json!({"reasoning_content": r}), None))?; }
+    if !a.is_empty() { write!(w, "data: {}\n\n", chunk(json!({"content": a}), None))?; }
     Ok(())
+}
+
+/// Finishes OpenAI text deltas. A parsed call keeps its markup held back, but the reasoning splitter
+/// can still be holding text that appeared before it.
+fn finish_openai_text(
+    w: &mut impl Write,
+    chunk: &impl Fn(serde_json::Value, Option<&str>) -> serde_json::Value,
+    think: &mut Think,
+    rest: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(rest) = rest {
+        send_split(w, chunk, think.feed(rest))?;
+    }
+    send_split(w, chunk, think.finish())
 }
 
 fn answer(s: &str) -> String { s.rsplit_once("</think>").map_or(s, |x| x.1).trim().to_string() }
 
-/// Per-model configuration entry loaded from `--models-preset`.
-#[derive(Clone, Debug, Default)]
-struct ModelPreset {
-    model: Option<PathBuf>,
-    alias: Option<String>,
-    engine_opts: serde_json::Value,
-    k: Option<String>,
-    v: Option<String>,
-    tail_skip: Option<usize>,
-    tail_renorm: Option<bool>,
-    reasoning_effort: Option<String>,
-    thinking_budget: Option<usize>,
-    think: Option<bool>,
-    preserve_thinking: Option<bool>,
-    max_tokens: Option<usize>,
-}
-
-impl ModelPreset {
-    fn has_ctx(&self) -> bool { !self.engine_opts["ctx"].is_null() }
-
-    fn apply(&self, base: &Engine, model_path: &Path) -> anyhow::Result<Engine> {
-        let mut e = if self.engine_opts.is_null() { base.clone() } else { base.with(&self.engine_opts)? };
-        e.set_aux(&self.engine_opts, model_path)?;
-        if let Some(k) = &self.k { e.k = Some(k.clone()); }
-        if let Some(v) = &self.v { e.v = Some(v.clone()); }
-        if !self.k.is_none() || !self.v.is_none() {
-            effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref())?;
-        }
-        if let Some(ts) = self.tail_skip { e.tail_skip = ts; }
-        if let Some(tr) = self.tail_renorm { e.tail_renorm = tr; }
-        if let Some(re) = &self.reasoning_effort { e.reasoning_effort = Some(re.clone()); }
-        if let Some(tb) = self.thinking_budget { e.thinking_budget = tb; }
-        if let Some(th) = self.think { e.think_default = th; }
-        if let Some(pt) = self.preserve_thinking { e.preserve_thinking = pt; }
-        Ok(e)
-    }
-}
-
-/// Collection of per-model presets parsed from an INI/TOML-style `--models-preset` file.
-#[derive(Clone, Debug, Default)]
-struct ModelPresets {
-    defaults: Option<ModelPreset>,
-    sections: std::collections::BTreeMap<String, ModelPreset>,
-}
-
-impl ModelPresets {
-    fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        Self::parse(&text, base_dir)
-    }
-
-    fn parse(text: &str, base_dir: &Path) -> anyhow::Result<Self> {
-        let mut out = ModelPresets::default();
-        let mut cur_name: Option<String> = None;
-        let mut cur = ModelPreset::default();
-        let mut opts_map = serde_json::Map::new();
-
-        let flush = |out: &mut ModelPresets, cur_name: &mut Option<String>, cur: &mut ModelPreset, opts_map: &mut serde_json::Map<String, serde_json::Value>| {
-            if let Some(name) = cur_name.take() {
-                if !opts_map.is_empty() {
-                    cur.engine_opts = serde_json::Value::Object(std::mem::take(opts_map));
-                }
-                let built = std::mem::take(cur);
-                if name == "*" || name.eq_ignore_ascii_case("default") {
-                    out.defaults = Some(built);
-                } else {
-                    out.sections.insert(name, built);
-                }
-            }
-        };
-
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let l = raw_line.trim();
-            if l.is_empty() || l.starts_with('#') || l.starts_with(';') { continue; }
-            if l.starts_with('[') {
-                let end = l.find(']').with_context(|| format!("line {line_no}: unclosed section header"))?;
-                let tail = l[end + 1..].trim();
-                anyhow::ensure!(tail.is_empty() || tail.starts_with('#') || tail.starts_with(';'), "line {line_no}: unexpected text after section header");
-                let sec = l[1..end].trim().trim_matches('"').trim_matches('\'').to_string();
-                anyhow::ensure!(!sec.is_empty(), "line {line_no}: empty section name");
-                flush(&mut out, &mut cur_name, &mut cur, &mut opts_map);
-                cur_name = Some(sec);
-                continue;
-            }
-            if cur_name.is_none() { cur_name = Some("*".to_string()); }
-            let (k, v) = l.split_once('=').with_context(|| format!("line {line_no}: expected `key = value`, got {l:?}"))?;
-            let key = k.trim().replace('-', "_");
-            let vals = preset_values(v.trim()).with_context(|| format!("line {line_no}: bad value {:?}", v.trim()))?;
-            let one = || -> anyhow::Result<&str> {
-                anyhow::ensure!(vals.len() == 1, "line {line_no}: `{key}` expects a single value");
-                Ok(vals[0].as_str())
-            };
-            let parse_bool = |s: &str| -> anyhow::Result<bool> {
-                match s { "true" => Ok(true), "false" => Ok(false), _ => anyhow::bail!("line {line_no}: `{key}` must be true or false") }
-            };
-            let parse_u64 = |s: &str| -> anyhow::Result<u64> {
-                s.parse::<u64>().with_context(|| format!("line {line_no}: `{key}` must be a non-negative integer"))
-            };
-            let resolve_file = |s: &str| -> PathBuf {
-                let p = PathBuf::from(s);
-                if p.is_absolute() { p } else { base_dir.join(p) }
-            };
-            match key.as_str() {
-                "model" => cur.model = Some(resolve_file(one()?)),
-                "alias" => cur.alias = Some(one()?.to_string()),
-                "ctx" | "cache_ram" | "vram_margin" | "mtp" | "chunk" | "threads" | "parallel" => {
-                    opts_map.insert(key.clone(), serde_json::Value::from(parse_u64(one()?)?));
-                }
-                "device" => {
-                    let s = vals.join(",");
-                    opts_map.insert("device".into(), serde_json::Value::String(s));
-                }
-                "kv" => {
-                    let s = one()?;
-                    effective_kv(s, None, None).with_context(|| format!("line {line_no}"))?;
-                    opts_map.insert("kv".into(), serde_json::Value::String(s.into()));
-                }
-                "k" | "v" => {
-                    let s = one()?;
-                    if key == "k" { effective_kv("f16", Some(s), None).with_context(|| format!("line {line_no}"))?; cur.k = Some(s.into()); }
-                    else { effective_kv("f16", None, Some(s)).with_context(|| format!("line {line_no}"))?; cur.v = Some(s.into()); }
-                }
-                "mmproj" => {
-                    let s = one()?;
-                    let val = if s.is_empty() || s == "none" { s.to_string() } else { resolve_file(s).display().to_string() };
-                    opts_map.insert("mmproj".into(), serde_json::Value::String(val));
-                }
-                "ple" => {
-                    let s = one()?;
-                    let val = if s.is_empty() { String::new() } else { resolve_file(s).display().to_string() };
-                    opts_map.insert("ple".into(), serde_json::Value::String(val));
-                }
-                "reasoning_effort" => {
-                    cur.reasoning_effort = Some(parse_effort(one()?).map_err(anyhow::Error::msg).with_context(|| format!("line {line_no}"))?);
-                }
-                "thinking_budget" => cur.thinking_budget = Some(parse_u64(one()?)? as usize),
-                "max_tokens" => cur.max_tokens = Some(parse_u64(one()?)? as usize),
-                "tail_skip" => cur.tail_skip = Some(parse_u64(one()?)? as usize),
-                "tail_renorm" => cur.tail_renorm = Some(parse_bool(one()?)?),
-                "think" => cur.think = Some(parse_bool(one()?)?),
-                "preserve_thinking" => cur.preserve_thinking = Some(parse_bool(one()?)?),
-                _ => anyhow::bail!("line {line_no}: unknown --models-preset key `{key}`"),
-            }
-        }
-        flush(&mut out, &mut cur_name, &mut cur, &mut opts_map);
-        Ok(out)
-    }
-
-    fn extra_paths(&self) -> Vec<PathBuf> {
-        self.sections.values().filter_map(|p| p.model.clone()).collect()
-    }
-
-    fn get_for(&self, path: &Path, id: &str) -> Option<ModelPreset> {
-        let stem_name = stem(path);
-        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        let specific = self.sections.iter().find(|(sec, p)| {
-            p.model.as_ref().is_some_and(|mp| same_path(mp, path))
-                || p.alias.as_deref() == Some(id)
-                || sec.as_str() == id
-                || sec.as_str() == stem_name
-                || sec.as_str() == file_stem
-                || sec.as_str() == file_name
-        }).map(|(_, p)| p);
-        match (&self.defaults, specific) {
-            (None, None) => None,
-            (Some(d), None) => Some(d.clone()),
-            (None, Some(s)) => Some(s.clone()),
-            (Some(d), Some(s)) => {
-                let mut merged = d.clone();
-                if let (Some(mo), Some(so)) = (merged.engine_opts.as_object_mut(), s.engine_opts.as_object()) {
-                    for (k, v) in so { mo.insert(k.clone(), v.clone()); }
-                } else if !s.engine_opts.is_null() {
-                    merged.engine_opts = s.engine_opts.clone();
-                }
-                if s.model.is_some() { merged.model = s.model.clone(); }
-                if s.alias.is_some() { merged.alias = s.alias.clone(); }
-                if s.k.is_some() { merged.k = s.k.clone(); }
-                if s.v.is_some() { merged.v = s.v.clone(); }
-                if s.tail_skip.is_some() { merged.tail_skip = s.tail_skip; }
-                if s.tail_renorm.is_some() { merged.tail_renorm = s.tail_renorm; }
-                if s.reasoning_effort.is_some() { merged.reasoning_effort = s.reasoning_effort.clone(); }
-                if s.thinking_budget.is_some() { merged.thinking_budget = s.thinking_budget; }
-                if s.think.is_some() { merged.think = s.think; }
-                if s.preserve_thinking.is_some() { merged.preserve_thinking = s.preserve_thinking; }
-                if s.max_tokens.is_some() { merged.max_tokens = s.max_tokens; }
-                Some(merged)
-            }
-        }
-    }
-
-    fn alias_for(&self, path: &Path) -> Option<String> {
-        let stem_name = stem(path);
-        self.sections.iter().find_map(|(sec, p)| {
-            let matches = p.model.as_ref().is_some_and(|mp| same_path(mp, path))
-                || sec.as_str() == stem_name
-                || path.file_stem().and_then(|s| s.to_str()) == Some(sec.as_str());
-            matches.then(|| p.alias.clone()).flatten()
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct ProbedModel {
-    arch: Option<String>,
-    display_name: Option<String>,
-    ctx_train: Option<u64>,
-    parameter_count: Option<u64>,
-    vocab_size: Option<usize>,
-    quantization: Option<String>,
-    instruct_type: Option<String>,
-    efforts: Vec<String>,
-    own: bool,
-    tools: bool,
-    thinking: bool,
-    vision: bool,
-}
-
-#[derive(Default)]
-struct ModelMetaCache(std::collections::HashMap<PathBuf, (Option<SystemTime>, u64, ProbedModel)>);
-
-fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
-    Some(match ft {
-        0 => "F32", 1 => "F16", 2 => "Q4_0", 3 => "Q4_1", 7 => "Q8_0", 8 => "Q5_0", 9 => "Q5_1",
-        10 => "Q2_K", 11 => "Q3_K_S", 12 => "Q3_K_M", 13 => "Q3_K_L", 14 => "Q4_K_S", 15 => "Q4_K_M",
-        16 => "Q5_K_S", 17 => "Q5_K_M", 18 => "Q6_K", 19 => "IQ2_XXS", 20 => "IQ2_XS", 21 => "Q2_K_S",
-        22 => "IQ3_XS", 23 => "IQ3_XXS", 24 => "IQ1_S", 25 => "IQ4_NL", 26 => "IQ3_S", 27 => "IQ3_M",
-        28 => "IQ2_S", 29 => "IQ2_M", 30 => "IQ4_XS", 31 => "IQ1_M", 32 => "BF16", 36 => "TQ1_0", 37 => "TQ2_0",
-        _ => return None,
-    })
-}
-
-fn raon_efforts_from_meta(g: &Gguf, arch: &str) -> Option<Vec<String>> {
-    (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
-        g.meta.get("raon1.reasoning_effort.names")
-            .and_then(|v| v.as_arr())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
-    })
-}
-
-fn instruct_type_for(arch: &str, tpl: Template) -> &'static str {
-    match arch {
-        "gemma4" => "gemma",
-        "glm5-next" => "glm",
-        "deepseek41" => "deepseek",
-        rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS => "inkling",
-        rusting_strata::hy4::ARCH => "hy4",
-        rusting_strata::kolibri::ARCH => "kolibri",
-        rusting_strata::gigachat4::ARCH => "gigachat4",
-        rusting_strata::raon::ARCH => "raon",
-        "flint" => "flint",
-        _ => match tpl {
-            Template::Ds => "deepseek",
-            Template::Flint => "flint",
-            _ => "chatml",
-        },
-    }
-}
-
-fn dominant_quant(g: &Gguf) -> Option<String> {
-    let mut counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    for t in g.tensors.values() {
-        if t.name.starts_with("blk.") && (t.name.ends_with("_exps.weight") || t.name.ends_with(".weight"))
-            && !t.name.contains("norm") && t.dims.len() >= 2
-        {
-            *counts.entry(t.ty).or_default() += 1;
-        }
-    }
-    let (&ty, _) = counts.iter().max_by_key(|(_, c)| *c)?;
-    GgmlType::from_u32(ty).ok().map(|t| t.name().to_string())
-}
-
-fn probe_gguf_meta(path: &Path, cache: &std::sync::Mutex<ModelMetaCache>, engine: &Engine) -> ProbedModel {
-    let meta = std::fs::metadata(path).ok();
-    let key = (meta.as_ref().and_then(|m| m.modified().ok()), meta.as_ref().map_or(0, |m| m.len()));
-    if let Ok(c) = cache.lock()
-        && let Some((mt, sz, cached)) = c.0.get(path)
-        && *mt == key.0 && *sz == key.1
-    {
-        return cached.clone();
-    }
-    let probed = match Gguf::head(path) {
-        Ok(g) => {
-            let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).map(str::to_string);
-            let arch_str = arch.as_deref().unwrap_or("");
-            let own = !arch_str.is_empty() && rusting_strata::config::OWN_ARCHS.contains(&arch_str);
-            let tpl = if own { Template::Xml } else { Template::detect(g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str())) };
-            let raon_names = raon_efforts_from_meta(&g, arch_str);
-            let efforts = if arch_str.is_empty() { vec![] } else { effort_levels(arch_str, tpl, raon_names.as_deref()) };
-            let ctx_train = (!arch_str.is_empty()).then(|| g.meta.get(&format!("{arch_str}.context_length")).and_then(|v| v.as_u64())).flatten();
-            let parameter_count = g.meta.get("general.parameter_count").and_then(|v| v.as_u64());
-            let vocab_size = g.meta.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).map(|a| a.len())
-                .or_else(|| g.tensors.get("token_embd.weight").and_then(|t| t.dims.get(1).copied()).map(|d| d as usize));
-            let quantization = g.meta.get("general.file_type").and_then(|v| v.as_u64()).and_then(gguf_file_type_name).map(str::to_string)
-                .or_else(|| dominant_quant(&g));
-            let vision_cap = !own || matches!(arch_str, "gemma4" | rusting_strata::inkling2::ARCH | rusting_strata::inkling2::ARCH_RUNS);
-            let vision = vision_cap && engine.mmproj_for(path).is_some();
-            let tools = arch_str != "gemma4";
-            let thinking = !efforts.is_empty() || matches!(tpl, Template::Xml | Template::Qwen4 { .. } | Template::Json { hybrid: true, .. } | Template::Json { reasoning: true, .. });
-            ProbedModel {
-                arch: arch.clone(),
-                display_name: g.meta.get("general.name").and_then(|v| v.as_str()).map(str::to_string),
-                ctx_train,
-                parameter_count,
-                vocab_size,
-                quantization,
-                instruct_type: (!arch_str.is_empty()).then(|| instruct_type_for(arch_str, tpl).to_string()),
-                efforts,
-                own,
-                tools,
-                thinking,
-                vision,
-            }
-        }
-        Err(_) => ProbedModel { tools: true, ..Default::default() },
-    };
-    if let Ok(mut c) = cache.lock() {
-        c.0.insert(path.to_path_buf(), (key.0, key.1, probed.clone()));
-    }
-    probed
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(x, y)| x == y)
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn display_id_for(p: &Path, presets: &ModelPresets, init_model: Option<&Path>, init_alias: Option<&str>) -> String {
-    if let Some(a) = presets.alias_for(p) { return a; }
-    if let (Some(a), Some(im)) = (init_alias, init_model) && same_path(p, im) { return a.to_string(); }
-    stem(p)
-}
-
-fn same_model_label(want: &str, cur_model: Option<&str>, cur_file: Option<&str>) -> bool {
-    let want = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|p| want.strip_prefix(p)).unwrap_or(want);
-    let w = want.strip_suffix(".gguf").unwrap_or(want);
-    cur_model.is_some_and(|m| m == want || m == w) || cur_file.is_some_and(|f| f == want || f == w)
-}
-
-fn resolve_offered_path(
-    list: &[(String, PathBuf, u64)],
-    presets: &ModelPresets,
-    init_model: Option<&Path>,
-    init_alias: Option<&str>,
-    want: &str,
-) -> Option<PathBuf> {
-    let want = want.trim();
-    if want.is_empty() { return None; }
-    let try_match = |needle: &str, ci: bool| -> Option<PathBuf> {
-        let eq = |a: &str, b: &str| if ci { a.eq_ignore_ascii_case(b) } else { a == b };
-        let matches = |id: &str, p: &Path| {
-            let alias = display_id_for(p, presets, init_model, init_alias);
-            let s = stem(p);
-            let fs = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
-            let id_no_ext = id.strip_suffix(".gguf").unwrap_or(id);
-            eq(&alias, needle) || eq(&s, needle) || eq(fs, needle) || eq(id, needle) || eq(id_no_ext, needle)
-        };
-        if !ci {
-            return list.iter().find(|(id, p, _)| matches(id, p)).map(|m| m.1.clone());
-        }
-        let found: Vec<_> = list.iter().filter(|(id, p, _)| matches(id, p)).map(|m| m.1.clone()).collect();
-        (found.len() == 1).then(|| found.into_iter().next().unwrap())
-    };
-    if let Some(p) = try_match(want, false) { return Some(p); }
-    let stripped = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|pre| want.strip_prefix(pre));
-    if let Some(sub) = stripped && let Some(p) = try_match(sub, false) { return Some(p); }
-    try_match(want, true).or_else(|| stripped.and_then(|sub| try_match(sub, true)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_model_json(
-    id: &str,
-    path: Option<&Path>,
-    bytes: u64,
-    created: u64,
-    status_val: &str,
-    loaded: bool,
-    unloaded: bool,
-    n_ctx: usize,
-    n_ctx_train: Option<u64>,
-    efforts: &[String],
-    backend: &str,
-    max_completion_tokens: usize,
-    probed: &ProbedModel,
-) -> serde_json::Value {
-    let input_modalities = if probed.vision { json!(["text", "image"]) } else { json!(["text"]) };
-    let modality = if probed.vision { "text+image->text" } else { "text->text" };
-    let mut params = vec![
-        "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens",
-        "stop", "seed", "presence_penalty", "frequency_penalty", "repeat_penalty",
-    ];
-    if probed.tools { params.extend(["tools", "tool_choice"]); }
-    if probed.thinking || !efforts.is_empty() { params.extend(["reasoning", "reasoning_effort", "include_reasoning"]); }
-    if !probed.own { params.extend(["response_format", "structured_outputs"]); }
-    let mut obj = json!({
-        "id": id,
-        "name": probed.display_name.as_deref().unwrap_or(id),
-        "display_name": probed.display_name.as_deref().unwrap_or(id),
-        "object": "model",
-        "created": created,
-        "owned_by": "strata",
-        "context_length": n_ctx,
-        "max_model_len": n_ctx,
-        "max_input_tokens": n_ctx,
-        "max_output_tokens": max_completion_tokens,
-        "architecture": {
-            "modality": modality,
-            "input_modalities": input_modalities,
-            "output_modalities": ["text"],
-            "tokenizer": "GGUF",
-            "instruct_type": probed.instruct_type,
-            "family": probed.arch,
-            "quantization": probed.quantization,
-            "parameter_count": probed.parameter_count,
-            "vocab_size": probed.vocab_size,
-            "size_bytes": bytes,
-        },
-        "top_provider": {
-            "context_length": n_ctx,
-            "max_completion_tokens": max_completion_tokens,
-            "is_moderated": false,
-        },
-        "pricing": {
-            "prompt": "0",
-            "completion": "0",
-            "request": "0",
-            "image": "0",
-        },
-        "supported_parameters": params,
-        "capabilities": {
-            "completion": true,
-            "chat": true,
-            "tools": probed.tools,
-            "vision": probed.vision,
-            "thinking": probed.thinking || !efforts.is_empty(),
-            "reasoning": probed.thinking || !efforts.is_empty(),
-            "structured_outputs": !probed.own,
-        },
-        "status": {
-            "value": status_val,
-        },
-        "meta": {
-            "n_ctx": n_ctx,
-            "n_ctx_train": n_ctx_train,
-            "n_vocab": probed.vocab_size,
-            "arch": probed.arch,
-            "quantization": probed.quantization,
-            "bytes": bytes,
-            "reasoning_effort": efforts,
-            "tools": probed.tools,
-            "vision": probed.vision,
-            "loaded": loaded,
-            "unloaded": unloaded,
-        }
-    });
-    if !backend.is_empty() { obj["meta"]["backend"] = backend.into(); }
-    if let Some(p) = path && let Some(s) = p.file_name().and_then(|n| n.to_str()) {
-        obj["meta"]["file"] = s.into();
-    }
-    obj
-}
-
-#[allow(clippy::too_many_arguments)]
-fn model_list_json(
-    state: &serve::Stats,
-    created: u64,
-    admin: bool,
-    dir: &Path,
-    init_model: Option<&PathBuf>,
-    extra: &[PathBuf],
-    presets: &ModelPresets,
-    cache: &std::sync::Mutex<ModelMetaCache>,
-    base_engine: &Engine,
-    init_alias: Option<&str>,
-    base_ctx_explicit: bool,
-    base_max_tokens: Option<usize>,
-    sticky: &serde_json::Value,
-) -> Vec<serde_json::Value> {
-    let list = offered(dir, init_model, extra);
-    let find_by_state = || {
-        list.iter().find(|(_, p, _)| {
-            (!state.file.is_empty() && stem(p) == state.file)
-                || state.model.as_deref().is_some_and(|m| display_id_for(p, presets, init_model.map(PathBuf::as_path), init_alias) == m)
-        })
-    };
-    let active_entry = find_by_state();
-    let mut seen: Vec<String> = Vec::new();
-    let mut data: Vec<serde_json::Value> = Vec::new();
-    if let Some(id) = &state.model {
-        let (path_opt, bytes) = match active_entry {
-            Some((_, p, b)) => (Some(p.as_path()), *b),
-            None => (None, 0),
-        };
-        let eff_engine = match path_opt {
-            Some(p) => {
-                let mut e = if sticky.is_null() { base_engine.clone() } else { base_engine.with(sticky).unwrap_or_else(|_| base_engine.clone()) };
-                if let Some(pr) = presets.get_for(p, id) { e = pr.apply(&e, p).unwrap_or(e); }
-                e
-            }
-            None => base_engine.clone(),
-        };
-        let probed = path_opt.map(|p| probe_gguf_meta(p, cache, &eff_engine)).unwrap_or_else(|| ProbedModel { tools: true, ..Default::default() });
-        let efforts = if state.efforts.is_empty() { &probed.efforts } else { &state.efforts };
-        let status_val = if state.loading { "loading" } else if state.unloaded { "unloaded" } else { "loaded" };
-        let preset_max = path_opt.and_then(|p| presets.get_for(p, id)).and_then(|pr| pr.max_tokens);
-        let max_out = preset_max.or(base_max_tokens).unwrap_or(state.ctx).min(state.ctx.max(1));
-        let f_created = path_opt.and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(created, |d| d.as_secs());
-        data.push(build_model_json(
-            id, path_opt, bytes, f_created, status_val, !state.loading && !state.unloaded, state.unloaded,
-            state.ctx, state.ctx_train.or(probed.ctx_train), efforts, &state.backend, max_out, &probed,
-        ));
-        seen.push(id.clone());
-        if !state.file.is_empty() { seen.push(state.file.clone()); }
-    }
-    if admin {
-        for (_, p, bytes) in &list {
-            let id = display_id_for(p, presets, init_model.map(PathBuf::as_path), init_alias);
-            let s = stem(p);
-            if seen.contains(&id) || seen.contains(&s) { continue; }
-            let mut eff_engine = if sticky.is_null() { base_engine.clone() } else { base_engine.with(sticky).unwrap_or_else(|_| base_engine.clone()) };
-            let preset = presets.get_for(p, &id);
-            let preset_ctx = preset.as_ref().is_some_and(|pr| pr.has_ctx());
-            if let Some(pr) = &preset { eff_engine = pr.apply(&eff_engine, p).unwrap_or(eff_engine); }
-            let probed = probe_gguf_meta(p, cache, &eff_engine);
-            let eff_explicit = base_ctx_explicit || !sticky["ctx"].is_null() || preset_ctx;
-            let n_ctx = if probed.own && !eff_explicit {
-                probed.ctx_train.map_or(eff_engine.ctx, |c| c as usize)
-            } else {
-                eff_engine.ctx
-            };
-            let max_out = preset.as_ref().and_then(|pr| pr.max_tokens).or(base_max_tokens).unwrap_or(n_ctx).min(n_ctx.max(1));
-            let f_created = std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(created, |d| d.as_secs());
-            let bk = eff_engine.backend.as_deref().unwrap_or(if eff_engine.gpu { "auto" } else { "cpu" });
-            data.push(build_model_json(
-                &id, Some(p.as_path()), *bytes, f_created, "unloaded", false, true,
-                n_ctx, probed.ctx_train, &probed.efforts, bk, max_out, &probed,
-            ));
-            seen.push(id);
-            seen.push(s);
-        }
-    }
-    data
-}
-
-fn find_model_json(data: &[serde_json::Value], want: &str) -> Option<serde_json::Value> {
-    let want = want.trim();
-    let no_ext = want.strip_suffix(".gguf").unwrap_or(want);
-    let stripped = ["strata/", "local/", "custom/", "openai/"].iter().find_map(|p| want.strip_prefix(p));
-    let exact = |needle: &str| {
-        data.iter().find(|v| v["id"].as_str() == Some(needle) || v["meta"]["file"].as_str().is_some_and(|f| f == needle || f.strip_suffix(".gguf") == Some(needle)))
-    };
-    if let Some(v) = exact(want).or_else(|| exact(no_ext)).or_else(|| stripped.and_then(exact)) {
-        return Some(v.clone());
-    }
-    let ci = |needle: &str| {
-        let mut hits = data.iter().filter(|v| v["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(needle)));
-        let first = hits.next()?;
-        hits.next().is_none().then(|| first.clone())
-    };
-    ci(want).or_else(|| ci(no_ext)).or_else(|| stripped.and_then(ci))
-}
-
-fn merge_json_opts(dst: &mut serde_json::Value, src: &serde_json::Value) {
-    let Some(so) = src.as_object() else { return };
-    if !dst.is_object() { *dst = serde_json::Value::Object(serde_json::Map::new()); }
-    let do_ = dst.as_object_mut().unwrap();
-    for (k, v) in so {
-        if v.is_null() { do_.remove(k); } else { do_.insert(k.clone(), v.clone()); }
-    }
-}
-
 /// A model `serve` has loaded.
-struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, name: String, path: PathBuf }
+struct Loaded<'a> { r: Runner<'a>, tok: &'a Tokenizer, tpl: Template, jinja: Option<&'a Jinja>, name: String, path: PathBuf }
+
+/// A model of `serve --router`, its file found (`resolve_model`).
+struct Routed { alias: String, path: PathBuf, engine: Engine, ctx_given: bool, device_given: bool, forced: Vec<String> }
 
 /// What `serve` keeps across model loads.
 struct Serving {
@@ -5371,16 +5489,20 @@ struct Serving {
     max_tokens: usize,
     dir: PathBuf,
     /// The --model, offered beside the models folder.
-    /// `--alias` (applies only to `--model`, not dynamically switched models).
+    /// `--alias`.
     alias: Option<String>,
     model: Option<PathBuf>,
-    /// GGUF files outside the models folder that `/api/load` or `--models-preset` gave, offered until the server stops.
+    /// GGUF files outside the models folder that `/api/load` was given as `path`, offered until the server stops.
     extra: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// `--router`: its models in file order (empty without it).
+    routed: std::sync::Arc<Vec<Routed>>,
+    /// `--router`: the command line and shared flags, for models without a section.
+    base: Engine,
     /// The Hugging Face download running on its own thread, or the last one.
     dl: std::sync::Arc<std::sync::Mutex<hf::Progress>>,
     stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
-    /// Sticky options applied by the Web UI across loads.
-    sticky_opts: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    /// Load options of the last /api/load (`Engine::with`), applied before the next model loads.
+    opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
     /// The model `--auto-unload` freed (while another loads for a chat request: the model to go back to if that load
@@ -5389,18 +5511,6 @@ struct Serving {
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
     slot_dir: Option<PathBuf>,
-    /// `--models-preset` definitions and clean CLI baseline engine.
-    presets: std::sync::Arc<ModelPresets>,
-    base_engine: Engine,
-    base_ctx_explicit: bool,
-}
-
-/// Self-contained `/api/load` / `/models/load` transition payload, applied atomically only if this action wins.
-struct LoadReq {
-    path: PathBuf,
-    opts: serde_json::Value,
-    sticky: Option<serde_json::Value>,
-    idle: Option<u64>,
 }
 
 /// A complete request from the queue, with its key's place when `--max-per-key` counts it (freed once answered).
@@ -5408,8 +5518,8 @@ type Queued = (TcpStream, anyhow::Result<serve::Request>, usize, Option<serve::H
 
 /// Why `Serving::serve` returned.
 enum Next {
-    /// POST /api/load or /models/load asked for this model; its connection waits for the outcome.
-    Load(LoadReq, TcpStream),
+    /// POST /api/load asked for this model; its connection waits for the outcome.
+    Load(PathBuf, TcpStream),
     /// An authenticated POST /api/unload; the outer loop answers after `serve_model` drops the runner.
     Unload(TcpStream),
     /// `--auto-unload`: no chat request for that long. The caller frees the model.
@@ -5455,10 +5565,6 @@ impl Serving {
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
             if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| l.path.as_path())).or_else(|| self.asleep.lock().unwrap().clone().filter(|_| l.is_none())) {
-                match l.as_deref() {
-                    Some(cur) => say!("switching model: {} -> {}", cur.name, self.name(&p)),
-                    None => say!("waking model: {}", self.name(&p)),
-                }
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
             }
@@ -5489,33 +5595,33 @@ impl Serving {
     /// SIGTERM came and the requests accepted before it are answered: `serve` returns None, so the expert profile
     /// is saved and the server exits.
     fn stopped(&self) -> bool { self.stop.load(Relaxed) && self.waiting.load(Relaxed) == 0 }
-    /// The model's name in `/v1/models` and the replies: per-model preset `alias`, `--alias` for `--model`, else
-    /// the file name without `.gguf`.
-    fn name(&self, p: &Path) -> String { display_id_for(p, &self.presets, self.model.as_deref(), self.alias.as_deref()) }
-    fn effective_max_tokens(&self, p: &Path, name: &str) -> usize {
-        self.presets.get_for(p, name).and_then(|pr| pr.max_tokens).unwrap_or(self.max_tokens)
+    fn routed_for(&self, p: &Path) -> Option<&Routed> { self.routed.iter().find(|r| same_file(&r.path, p)) }
+    /// The engine `p` will load with: its `--router` section's, else `base` under `--router`, else the current `e`.
+    fn engine_for<'a>(&'a self, p: &Path, e: &'a Engine) -> &'a Engine {
+        if self.routed.is_empty() { e } else { self.routed_for(p).map_or(&self.base, |r| &r.engine) }
     }
-    fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap()) }
-    /// The model a chat request names when it is not `loaded` and the server offers it (by alias, id, file name, or
-    /// offered path): the server unloads the active model and loads it for the request. Only an admin key may
-    /// (customer keys may not load models), and a name that no offered model has is answered by the loaded model.
+    /// The model's name in `/v1/models` and the replies: its `--router` alias, else `--alias`, else the file name without
+    /// `.gguf`.
+    fn name(&self, p: &Path) -> String {
+        self.routed_for(p).map(|r| r.alias.clone()).or_else(|| self.alias.clone()).unwrap_or_else(|| stem(p))
+    }
+    fn models(&self) -> Vec<(String, PathBuf, u64)> { offered(&self.dir, self.model.as_ref(), &self.extra.lock().unwrap(), &self.routed) }
+    /// The model a chat request names when it is not `loaded` and the server offers it (by file name, as
+    /// `/v1/models` lists it, or by its name in the page's list): the server loads it for the request, as the page's
+    /// model switch does. Only an admin key may (customer keys may not load models), and a name that no offered
+    /// model has is answered by the loaded model.
     fn other(&self, q: &anyhow::Result<serve::Request>, loaded: Option<&Path>) -> Option<PathBuf> {
         #[derive(serde::Deserialize)]
         struct Named { model: Option<String> }
         let Ok(r) = q else { return None };
         if !self.wants_model(q) || !self.keys.read().unwrap().who(&r.auth).is_some_and(|w| w.admin) { return None; }
         let want = serde_json::from_slice::<Named>(&r.body).ok()?.model?;
-        if loaded.is_some_and(|p| {
-            let s = stem(p);
-            let fs = p.file_stem().and_then(|n| n.to_str()).unwrap_or("");
-            let cur_name = self.name(p);
-            want == cur_name || want == s || want == fs || want.strip_suffix(".gguf").is_some_and(|w| w == cur_name || w == s || w == fs)
-        }) {
-            return None;
-        }
-        let target = resolve_offered_path(&self.models(), &self.presets, self.model.as_deref(), self.alias.as_deref(), &want)?;
-        if loaded.is_some_and(|p| same_path(p, &target)) { return None; }
-        Some(target)
+        // Before the folders are read: most requests name the loaded model.
+        // The file name with a split model's shard number still names it, as `/v1/models` listed it up to v1.5.1.
+        let named = |p: &Path| want == stem(p) || p.file_stem().and_then(|n| n.to_str()) == Some(want.as_str());
+        if loaded.is_some_and(|p| want == self.name(p) || named(p)) { return None; }
+        // ponytail: two files with one name in different folders: the first of the list is meant.
+        self.models().into_iter().find(|(id, p, _)| named(p) || want == *id).map(|m| m.1).filter(|p| loaded.is_none_or(|l| !same_file(p, l)))
     }
 
     /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
@@ -5523,7 +5629,7 @@ impl Serving {
     fn add(&self, p: &Path) -> anyhow::Result<()> {
         gguf_file(p)?;
         let mut x = self.extra.lock().unwrap();
-        if !x.iter().any(|q| same_path(q, p)) { x.push(p.to_path_buf()); }
+        if !x.iter().any(|q| same_file(q, p)) { x.push(p.to_path_buf()); }
         Ok(())
     }
 }
@@ -5544,24 +5650,17 @@ enum Job {
     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
     Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// `prefill_image_with` in a free slot, answered as `Chat`.
-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
+    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
-    /// Speculative decode step (`lone_round` when solo, demoted cleanly to batched `Step` when concurrent).
-    SpecStep {
-        slot: usize,
-        token: u32,
-        row: usize,
-        cap: usize,
-        smp: Box<rusting_strata::ops::Sampler>,
-        back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
-    },
     /// The request is done with its slot.
     Done(usize),
     /// `POST /slots/{id}` (`slot_action`), refused while a request holds the slot.
     Slot { slot: usize, action: String, file: Option<(String, PathBuf)>, owner: u64, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
     /// `POST /v1/vram` (`GpuModel::vram_reserve`), between two decode steps.
     Vram { reserve: Option<usize>, back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
+    /// `GET /slots`: read all slots' state (busy, ctx, cached tokens, owner). Answers on the model thread.
+    Slots { back: std::sync::mpsc::Sender<anyhow::Result<serde_json::Value>> },
 }
 
 /// Save, restore or erase slot `id`'s cached prompt; answers as llama-server does.
@@ -5586,16 +5685,16 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String, 
 /// A request's handle on the model under `--parallel`; dropping it frees the slot.
 /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
 /// the chat, after that wait.
-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant>, spec: bool }
+struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, conn: Option<TcpStream>, started: Option<Instant> }
 
 impl Client {
     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let ids = ids.to_vec();
         self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, gone, back })
     }
-    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+    fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, keep, owner, gone, back })
+        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, gone, back })
     }
     /// Send a prompt job and wait for its slot.
     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
@@ -5625,38 +5724,10 @@ impl Client {
         self.tx.send(Job::Step { slot, token, logits, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
         r.recv()?
     }
-    fn spec_step(&mut self, token: u32, row: usize, cap: usize, smp: &mut rusting_strata::ops::Sampler)
-        -> anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>
-    {
-        let slot = self.slot.context("spec_step before chat")?;
-        let (back, r) = std::sync::mpsc::channel();
-        let owned = Box::new(std::mem::replace(smp, rusting_strata::ops::Sampler::greedy()));
-        self.tx.send(Job::SpecStep { slot, token, row, cap, smp: owned, back }).map_err(|_| anyhow::anyhow!("model gone"))?;
-        let (res, returned) = r.recv()?;
-        *smp = *returned;
-        res
-    }
 }
 
 impl Drop for Client {
     fn drop(&mut self) { if let Some(s) = self.slot { let _ = self.tx.send(Job::Done(s)); } }
-}
-
-enum StepReply {
-    Plain(std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>),
-    Spec {
-        smp: Box<rusting_strata::ops::Sampler>,
-        back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
-    },
-}
-
-struct SpecReq {
-    slot: usize,
-    token: u32,
-    row: usize,
-    cap: usize,
-    smp: Box<rusting_strata::ops::Sampler>,
-    back: std::sync::mpsc::Sender<(anyhow::Result<(Vec<u32>, Option<u32>, Vec<f32>, usize)>, Box<rusting_strata::ops::Sampler>)>,
 }
 
 /// The model thread's view of the slots under `--parallel` (`Serving::serve_slots`).
@@ -5670,9 +5741,7 @@ struct Sched {
     who: Vec<u64>,
     /// Chat jobs waiting for a free slot, and decode steps waiting for a forward (since the first came).
     chats: std::collections::VecDeque<Job>,
-    steps: Vec<(usize, u32, bool, StepReply)>,
-    spec_reqs: Vec<SpecReq>,
-    done_slots: Vec<usize>,
+    steps: Vec<(usize, u32, bool, std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>>)>,
     since: Option<Instant>,
     /// `Job::Slot`s, run before the next prefill.
     slot_jobs: Vec<Job>,
@@ -5693,7 +5762,6 @@ impl Sched {
 
     /// How long to wait for jobs: until the steps of all decoding slots are in, at most `GATHER` after the first.
     fn wait(&self) -> Duration {
-        if !self.spec_reqs.is_empty() { return Duration::ZERO; }
         match self.since {
             Some(t) if self.steps.len() < self.decoding() => Self::GATHER.saturating_sub(t.elapsed()),
             Some(_) => Duration::ZERO,
@@ -5707,70 +5775,15 @@ impl Sched {
         got.extend(jobs.try_iter());
         for j in got {
             match j {
-                Job::Done(s) => {
-                    self.held[s] = false;
-                    self.tick += 1;
-                    self.freed[s] = self.tick;
-                    self.done_slots.push(s);
-                }
-                Job::Step { slot, token, logits, back } => {
-                    self.since.get_or_insert_with(Instant::now);
-                    self.steps.push((slot, token, logits, StepReply::Plain(back)));
-                }
-                Job::SpecStep { slot, token, row, cap, smp, back } => {
-                    self.spec_reqs.push(SpecReq { slot, token, row, cap, smp, back });
-                }
-                j @ (Job::Slot { .. } | Job::Vram { .. }) => self.slot_jobs.push(j),
+                Job::Done(s) => { self.held[s] = false; self.tick += 1; self.freed[s] = self.tick; }
+                Job::Step { slot, token, logits, back } => { self.since.get_or_insert_with(Instant::now); self.steps.push((slot, token, logits, back)); }
+                j @ (Job::Slot { .. } | Job::Vram { .. } | Job::Slots { .. }) => self.slot_jobs.push(j),
                 c => self.chats.push_back(c),
             }
         }
     }
 
-    fn demote_spec_reqs(&mut self) {
-        for req in self.spec_reqs.drain(..) {
-            let want_logits = req.smp.temp > 0.0 || req.smp.think_guard_active() || req.smp.limit.is_some();
-            self.since.get_or_insert_with(Instant::now);
-            self.steps.push((req.slot, req.token, want_logits, StepReply::Spec { smp: req.smp, back: req.back }));
-        }
-    }
-
-    fn send_row(token_in: u32, want: bool, reply: StepReply, out: anyhow::Result<(u32, Vec<f32>)>) {
-        match reply {
-            StepReply::Plain(back) => { let _ = back.send(out); }
-            StepReply::Spec { smp, back } => {
-                let res = out.map(|(tk, logits)| {
-                    if want { (vec![token_in], None, logits, 0) } else { (vec![token_in], Some(tk), Vec::new(), 0) }
-                });
-                let _ = back.send((res, smp));
-            }
-        }
-    }
-
     fn ready(&self) -> bool { self.since.is_some_and(|t| self.steps.len() >= self.decoding() || t.elapsed() >= Self::GATHER) }
-
-    /// Execute Basalt-style `lone_round` speculative step when only 1 request is active outside prefill; otherwise
-    /// demote any pending speculative step requests into the shared `step_rows` / `step_batch` pass.
-    fn dispatch(&mut self, g: &mut GpuModel, in_prefill: bool) {
-        for sl in self.done_slots.drain(..) {
-            g.save_slot_ngrams(sl);
-        }
-        if !in_prefill
-            && self.spec_reqs.len() == 1
-            && self.decoding() == 1
-            && self.chats.is_empty()
-            && self.steps.is_empty()
-            && !g.slot_shifted(self.spec_reqs[0].slot)
-        {
-            let mut req = self.spec_reqs.pop().unwrap();
-            g.use_slot(req.slot);
-            let res = g.solo_spec_step(req.token, req.row, req.cap, &mut req.smp)
-                .map(|(toks, nx, rw)| (toks, Some(nx), Vec::new(), rw));
-            let _ = req.back.send((res, req.smp));
-            return;
-        }
-        self.demote_spec_reqs();
-        if self.ready() { self.run(g); }
-    }
 
     /// One forward over the oldest steps (with more than `STEP_ROWS` slots decoding, each waits its turn), in slot order
     /// (fewer graphs to capture).
@@ -5785,23 +5798,15 @@ impl Sched {
         let cap = if big { g.batch_cap() } else { rusting_strata::gpu_model::step_rows_max() };
         let batch: Vec<_> = self.steps.drain(..self.steps.len().min(cap)).collect();
         self.since = if self.steps.is_empty() { None } else { Some(Instant::now() - Self::GATHER) };
-        // ponytail: a slot that holds an image prompt (RoPE offset from its KV rows) steps alone; give the batched
-        // forwards per-row offsets if image chats under --parallel get common.
-        let (lone, batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.slot_shifted(b.0));
+        // Shifted image slots and architectures without batched decode use the single-slot forward. The scheduler
+        // may still serve multiple requests, interleaving their independent slot states.
+        let (lone, mut batch): (Vec<_>, Vec<_>) = batch.into_iter().partition(|b| g.serial_decode_only() || g.slot_shifted(b.0));
         for (sl, token, want, back) in lone {
             g.use_slot(sl);
-            let res = g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] }));
-            Self::send_row(token, want, back, res);
+            let _ = back.send(g.step(token).map(|l| (rusting_strata::ops::argmax(&l) as u32, if want { l } else { vec![] })));
         }
         // A slot whose KV cannot grow for its token (no VRAM left) fails alone, not the whole forward.
-        let mut kept = Vec::with_capacity(batch.len());
-        for (sl, token, want, back) in batch {
-            match g.kv_step(sl) {
-                Ok(()) => kept.push((sl, token, want, back)),
-                Err(err) => Self::send_row(token, want, back, Err(err)),
-            }
-        }
-        let mut batch = kept;
+        batch.retain(|b| match g.kv_step(b.0) { Ok(()) => true, Err(err) => { let _ = b.3.send(Err(err)); false } });
         if batch.is_empty() { return; }
         batch.sort_by_key(|s| s.0);
         // The batched forwards read the current slot's RoPE offset: make an unshifted slot current.
@@ -5813,8 +5818,8 @@ impl Sched {
         }
         let rows: Vec<_> = batch.iter().map(|b| (b.0, b.1, b.2)).collect();
         match if big { g.step_batch(&rows) } else { g.step_rows(&rows) } {
-            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { Self::send_row(b.1, b.2, b.3, Ok(l)); },
-            Err(err) => for b in batch { Self::send_row(b.1, b.2, b.3, Err(serve::copy_err(&err))); },
+            Ok(rows) => for (b, l) in batch.into_iter().zip(rows) { let _ = b.3.send(Ok(l)); },
+            Err(err) => for b in batch { let _ = b.3.send(Err(serve::copy_err(&err))); },
         }
     }
 }
@@ -5825,7 +5830,7 @@ impl Serving {
     /// up to `TMAX` slots share a forward.
     fn serve_slots(&self, l: &mut Loaded, e: &Engine) -> Next {
         use std::sync::mpsc::{TryRecvError, channel};
-        let Loaded { r, tok, tpl, name, path } = l;
+        let Loaded { r, tok, tpl, jinja, name, path } = l;
         let Runner::Gpu(g) = r else { unreachable!() };
         let (tx, jobs) = channel::<Job>();
         let (next, live) = (std::sync::Mutex::new(None), std::sync::atomic::AtomicUsize::new(0));
@@ -5833,7 +5838,6 @@ impl Serving {
         let (last, mut idle, mut wake) = (std::sync::Mutex::new(Instant::now()), false, None);
         let rx = self.rx.lock().unwrap();
         let n = g.slots();
-        let slot_spec = g.has_spec_head() || g.ngram.is_some();
         std::thread::scope(|sc| {
             // Owned here, so that a panic drops the queued jobs' reply channels and the request threads end (the
             // scope then joins them and the panic goes on).
@@ -5844,17 +5848,13 @@ impl Serving {
                     let parked = self.parked.lock().unwrap().take();
                     match parked.map_or_else(|| rx.try_recv(), Ok) {
                         // A chat request names another model: it waits while the replies in progress end.
-                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => {
-                            say!("switching model: {} -> {}", name, self.name(&p));
-                            *self.parked.lock().unwrap() = Some(x);
-                            wake = Some(p);
-                        }
+                        Ok(x) if let Some(p) = self.other(&x.1, Some(path)) => { *self.parked.lock().unwrap() = Some(x); wake = Some(p); }
                         Ok((c, q, i, hold)) => {
                             live.fetch_add(1, Relaxed);
-                            let (tx, tok, tpl, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, name.clone(), path.clone(), &next, &live, &last);
+                            let (tx, tok, tpl, jinja, name, path, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), path.clone(), &next, &live, &last);
                             sc.spawn(move || {
                                 let chat = self.wants_model(&q);
-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None, spec: slot_spec }), tok, tpl, name, path };
+                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, conn: None, started: None }), tok, tpl, jinja, name, path };
                                 let mut nx = None;
                                 // A panic still gives back the counts below, so the model thread can switch models.
                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
@@ -5885,7 +5885,19 @@ impl Serving {
                             let _ = back.send(if busy { Err(anyhow::anyhow!("slot {slot} is busy with a request")) } else { slot_action(g, slot, &action, file, owner) });
                         }
                         Job::Vram { reserve, back } => { let _ = back.send(g.vram_reserve(reserve)); }
-                        _ => unreachable!("only slot and vram jobs are queued here"),
+                        Job::Slots { back } => {
+                            let ctx = g.ctx();
+                            let slots: Vec<_> = (0..n).map(|i| {
+                                let (saved, owner) = g.slot_saved(i);
+                                json!({"id": i, "n_ctx": ctx, "is_processing": s.held[i], "n_ctx_processed": saved.len(),
+                                    "n_cache_tokens": saved.len(), "owner": owner,
+                                    "search_start": 0, "n_evaluated_tokens": 0})
+                            }).collect();
+                            // `n_slots` with the list, as the other two `/slots` replies send it (`Serving::handle`'s
+                            // GPU arm and the inline snapshot arm): a client reads the count from either.
+                            let _ = back.send(Ok(json!({"slots": slots, "n_slots": n})));
+                        }
+                        _ => unreachable!("only slot, vram and slots jobs are queued here"),
                     }
                 }
                 // Prefill between decode steps, in the free slot whose saved state the prompt extends the furthest, else
@@ -5895,10 +5907,19 @@ impl Serving {
                 let lim = g.batch_cap().max(1);
                 let fits = |c: &Job| matches!(c, Job::Chat { ids, .. } if ids.len() <= g.ctx());
                 let mut adm: Vec<(usize, Job)> = vec![];
-                // An image prompt runs alone, in the least recently used free slot.
-                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. }))
-                    && let Some(sl) = (0..n).filter(|&i| !s.held[i]).min_by_key(|&i| s.freed[i]) {
-                    adm.push((sl, s.chats.remove(j).unwrap()));
+                // An image prompt runs alone, in the free slot whose saved state its cache keys extend the furthest
+                // (the keys `prefill_image_with` matches), else the least recently used one. Taking the least
+                // recently used slot outright sent every turn of a conversation that holds an image to another slot
+                // than the one with its state: with several slots each turn prefilled from a stale or foreign state.
+                if let Some(j) = s.next_chat().filter(|&j| matches!(s.chats[j], Job::Image { .. })) {
+                    let Job::Image { p, hashes, keep, owner, .. } = &s.chats[j] else { unreachable!() };
+                    let keep = if hashes.len() == p.images.len() { (*keep).min(p.ids.len() - 1) } else { 0 };
+                    let keys = p.cache_keys(hashes);
+                    let pick = (0..n).filter(|&i| !s.held[i]).max_by_key(|&i| {
+                        let (sv, o) = g.slot_saved(i);
+                        (if o == *owner && keys[..keep].starts_with(sv) { sv.len() } else { 0 }, std::cmp::Reverse(s.freed[i]))
+                    });
+                    if let Some(sl) = pick { adm.push((sl, s.chats.remove(j).unwrap())); }
                 }
                 while adm.len() < lim && !matches!(adm.first(), Some((_, Job::Image { .. }))) {
                     let Some(j) = s.next_chat() else { break };
@@ -5923,7 +5944,7 @@ impl Serving {
                             let end = Instant::now() + t0.elapsed();
                             while s.decoding() > 0 && Instant::now() < end {
                                 s.take(&jobs, s.wait().min(end.saturating_duration_since(Instant::now())));
-                                s.dispatch(g, true);
+                                if s.ready() { s.run(g); }
                             }
                             t0 = Instant::now();
                             Ok(())
@@ -5944,10 +5965,10 @@ impl Serving {
                                     g.owner = *owner;
                                     vec![g.prefill_cached_with(ids, *sys, *keep, &mut between)]
                                 }
-                                (sl, Job::Image { p, embs, hashes, keep, owner, .. }) => {
+                                (sl, Job::Image { p, embs, hashes, sys, keep, owner, .. }) => {
                                     g.use_slot(*sl);
                                     g.owner = *owner;
-                                    vec![g.prefill_image_with(p, embs, hashes, *keep, &mut between)]
+                                    vec![g.prefill_image_cached_with(p, embs, hashes, *sys, *keep, &mut between)]
                                 }
                                 _ => unreachable!(),
                             }
@@ -5965,10 +5986,9 @@ impl Serving {
                     }
                     gpu_model_stats(g, &mut self.stats.lock().unwrap());
                 }
-                s.dispatch(g, false);
+                if s.ready() { s.run(g); }
             }
         });
-        for sl in 0..n { g.save_slot_ngrams(sl); }
         match (next.into_inner().unwrap(), wake) { (Some(Action::Load(p, w)), _) => Next::Load(p, w), (Some(Action::Unload(w)), _) => Next::Unload(w), (None, Some(p)) => Next::Wake(p), (None, None) if idle => Next::Idle, _ => Next::Stop }
     }
 }
@@ -6055,14 +6075,81 @@ fn model_name(file: &str) -> String {
 }
 
 /// The models the server offers: the models folder, the Hugging Face and llama.cpp caches, then `--model` and the
-/// files `/api/load` was given by path, if they are elsewhere.
-fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
+/// files `/api/load` was given by path, if they are elsewhere. The `--router` models come first, in file order, under
+/// their aliases.
+fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Routed]) -> Vec<(String, PathBuf, u64)> {
     let mut v = serve::list_models(dir);
     for m in serve::cached_models() { if !v.iter().any(|x| x.1 == m.1) { v.push(m); } }
     for p in model.into_iter().chain(extra) {
-        if !v.iter().any(|x| &x.1 == p) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
+        if !v.iter().any(|x| same_file(&x.1, p)) { v.push((p.display().to_string(), p.clone(), std::fs::metadata(p).map_or(0, |m| m.len()))); }
+    }
+    for r in routed.iter().rev() {
+        let n = match v.iter().position(|x| same_file(&x.1, &r.path)) { Some(i) => v.remove(i).2, None => std::fs::metadata(&r.path).map_or(0, |m| m.len()) };
+        v.insert(0, (r.alias.clone(), r.path.clone(), n));
     }
     v
+}
+
+/// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
+/// Face model, `owner/repo/file.gguf` or `owner/repo:TAG` (the one model file whose name holds TAG, in any case), from
+/// the hub cache or the models folder `dir`, else downloaded into `dir` as the page's downloads are.
+fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let p = base.join(model);
+    if p.is_file() { return Ok(p); }
+    let (repo, file, tag) = match model.split_once(':') {
+        Some((repo, tag)) => (repo, None, tag),
+        None => match model.match_indices('/').nth(1) { Some((i, _)) => (&model[..i], Some(&model[i + 1..]), ""), None => (model, None, "") },
+    };
+    anyhow::ensure!(hf::valid_repo(repo) && (file.is_some_and(|f| f.ends_with(".gguf")) || !tag.is_empty()),
+        "{model}: no such file ({}), and not a Hugging Face model (owner/repo/file.gguf or owner/repo:Q4_K_M)", p.display());
+    let hub = serve::cached_models();
+    let (prefix, owner) = (format!("hf/{repo}/"), repo.split('/').next().unwrap_or_default());
+    let local = |f: &str| hub.iter().find(|m| m.0.strip_prefix(&prefix) == Some(f)).map(|m| m.1.clone())
+        .or_else(|| { let n = hf::local_name(f)?; [dir.join(owner).join(n), dir.join(n)].into_iter().find(|p| p.is_file()) });
+    let file = match file {
+        Some(f) => f.to_string(),
+        None => {
+            let t = tag.to_ascii_lowercase();
+            let has = |f: &str| f.rsplit('/').next().unwrap_or(f).to_ascii_lowercase().contains(&t);
+            // Offline first: the repo's one file with the tag in the hub cache.
+            let cached: Vec<&str> = hub.iter().filter_map(|m| m.0.strip_prefix(&prefix)).filter(|f| has(f)).collect();
+            if let [f] = cached[..] { f.to_string() } else {
+                let all = hf::list(repo)?;
+                let hits: Vec<&str> = all.iter().map(|x| x.0.as_str()).filter(|f| has(f)).collect();
+                match hits[..] {
+                    [f] => f.to_string(),
+                    [] => anyhow::bail!("{repo} has no model file with {tag:?} in its name: {}", all.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", ")),
+                    _ => anyhow::bail!("{tag:?} is in several file names of {repo} ({}): give owner/repo/file.gguf", hits.join(", ")),
+                }
+            }
+        }
+    };
+    if let Some(p) = local(&file) { return Ok(p); }
+    say!("downloading {file} of {repo} into {}", dir.display());
+    let progress = std::sync::Mutex::new(hf::Progress::default());
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| hf::download(repo, &file, dir, &progress));
+        let mut last = Instant::now();
+        while !h.is_finished() {
+            std::thread::sleep(Duration::from_millis(200));
+            if last.elapsed() >= Duration::from_secs(10) {
+                last = Instant::now();
+                let g = progress.lock().unwrap();
+                say!("downloading {file}: {} of {} MiB", g.done >> 20, g.total >> 20);
+            }
+        }
+        h.join().expect("download thread")
+    })?;
+    local(&file).with_context(|| format!("{repo} {file}: downloaded, but not in {}", dir.display()))
+}
+
+/// `default-model` of a `--router` file: the model of the section named `m`, else `m` as `resolve_model` finds it (a path
+/// relative to `base`, the router file's folder, or a Hugging Face model, downloaded into `dir` if missing).
+fn default_model_path(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    match routed.iter().find(|r| r.alias == m) {
+        Some(r) => Ok(r.path.clone()),
+        None => resolve_model(m, base, dir),
+    }
 }
 
 fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<Next> {
@@ -6076,22 +6163,19 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = engine.open_model(model)?;
+    let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
+    engine.take_sampling(&g);
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
-    let ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
-    {
-        let mut st = s.stats.lock().unwrap();
-        st.ctx_train = ctx_train;
-        if rusting_strata::config::OWN_ARCHS.contains(&arch) {
-            st.ctx = rusting_strata::ctx_limit(ctx_train.unwrap_or(0) as usize);
-        }
-    }
+    s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
-    // Declared before the model, so it is dropped after it. `--vram-margin` reaches the `dev` budget only for
-    // Inkling 2 and GigaChat 4 (their K/V and graphs need the room); the others keep the fraction's budget.
-    let margin_mb = engine.own_margin(&g)?;
-    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
+    let (tpl, jinja) = template(&g, &engine)?;
+    // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
+    engine.own_margin()?;
+    engine.vision_gpu()?;
+    engine.own_reserve(&g);
+    // Declared before the model, so it is dropped after it.
+    let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(OwnState::new);
     let (aux_g, m);
     let mut r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
@@ -6104,7 +6188,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::gigachat4::ARCH => rusting_strata::gigachat4::chat::serve(&g, &tok, &name)?,
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: engine.ctx, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()? })?,
         })
     } else {
@@ -6117,9 +6201,12 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
+    // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
+    g.start_deferred_preload();
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
+        st.finish_request();
         (st.backend, st.device, st.ctx, st.slots) = match &r {
             Runner::Gpu(g) => (g.gpu.name().into(), g.parts().map(|p| p.gpu.device()).collect::<Vec<_>>().join(" + "), engine.ctx, g.slots()),
             Runner::Own(_) => { let d = rusting_strata::deepseek::mat::dev_stats(); (d.as_ref().map_or("cpu", |d| d.0).into(), d.map(|d| d.1).unwrap_or_default(), rusting_strata::ctx_limit(st.ctx_train.unwrap_or(0) as usize), 1) }
@@ -6128,7 +6215,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { template(&g) }, name: name.clone(), path: model.to_path_buf() };
+    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), path: model.to_path_buf() };
     // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
     let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
         g.meta.get("raon1.reasoning_effort.names")
@@ -6140,8 +6227,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
-        let b = json!({"status": "ok", "success": true, "loaded": l.name, "model": l.name}).to_string();
-        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+        let b = json!({"loaded": l.name}).to_string();
+        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
     }
     let next = s.serve(Some(&mut l), &engine);
     let own_drafts = {
@@ -6158,10 +6245,10 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     Ok(next)
 }
 
-/// The side panel's device memory, expert cache and MTP counts.
+/// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
     match r {
-        Runner::Gpu(g) => gpu_model_stats(g, s),
+        Runner::Gpu(g) => { gpu_model_stats(g, s); publish_slots(g, s); }
         Runner::Own(_) => s.vram = rusting_strata::deepseek::mat::dev_stats().and_then(|d| d.2),
         _ => {}
     }
@@ -6173,10 +6260,9 @@ fn gpu_stats(r: &Runner, s: &mut serve::Stats) {
 struct OwnState(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl OwnState {
-    /// Called before a model of its own forward opens the GPUs: `margin` is the Inkling 2 `--vram-margin` (None for
-    /// the other architectures, which keep the budget their fraction of free VRAM gives).
-    fn new(margin: Option<&[usize]>) -> OwnState {
-        if let Some(mb) = margin { rusting_strata::deepseek::mat::dev_set_margin_mb(mb) }
+    /// Called before a model of its own forward opens the GPUs (`Engine::own_margin` has set its `--vram-margin`);
+    /// remembers the environment to restore on drop.
+    fn new() -> OwnState {
         OwnState(["STRATA_DS_GPU", "STRATA_DS_GPU_FRACTION", "STRATA_DS_GPU_EXPERTS", "STRATA_DS_NOEVICT", "STRATA_GLM_PREFETCH"].map(|k| (k, std::env::var_os(k))).into())
     }
 }
@@ -6196,6 +6282,18 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
     s.vram = g.parts().try_fold((0, 0), |a, p| p.gpu.mem_info().ok().map(|(f, t)| (a.0 + (t - f) as u64, a.1 + t as u64)));
     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
+    s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
+}
+
+/// Every slot's llama-server record for `GET /slots`, read on the connection thread (`slot_list`). Taken on the model
+/// thread, at load and after each request; `is_processing` is filled in when the route answers.
+fn publish_slots(g: &GpuModel, s: &mut serve::Stats) {
+    let ctx = g.ctx();
+    s.slot_list = (0..g.slots()).map(|i| {
+        let (saved, owner) = g.slot_saved(i);
+        serve::SlotSnapshot { id: i, n_ctx: ctx, is_processing: false, n_ctx_processed: saved.len(),
+            n_cache_tokens: saved.len(), owner, search_start: 0, n_evaluated_tokens: 0 }
+    }).collect();
 }
 
 /// Default models folder: `$XDG_DATA_HOME`, `%LOCALAPPDATA%` on Windows, else `~/.local/share`.
@@ -6219,10 +6317,7 @@ fn open_browser(url: &str) {
 }
 
 /// One Messages API stream event.
-fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> {
-    let s = format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default());
-    Ok(w.write_all(s.as_bytes())?)
-}
+fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
 
 /// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
 fn split_think(open: bool, text: &str) -> (String, String) {
@@ -6309,7 +6404,14 @@ fn llama_timings(l: &serve::Last) -> serde_json::Value {
 /// The chat page, served by the connection threads of `strata serve`.
 use rusting_strata::serve::PAGE;
 
-enum Action { Load(LoadReq, TcpStream), Unload(TcpStream) }
+/// The Messages API needs the main engine: for another model the request gets a 400, and true is returned.
+fn anthropic_refused(w: &mut TcpStream, r: &Runner) -> bool {
+    let own = matches!(r, Runner::Own(_));
+    if own { serve::send(w, "400 Bad Request", "application/json", r#"{"error":{"message":"the Messages API is not available for this model; use /v1/chat/completions","type":"invalid_request_error"}}"#); }
+    own
+}
+
+enum Action { Load(PathBuf, TcpStream), Unload(TcpStream) }
 
 /// A parallel request arrived after a model transition was already claimed. Keep the first action and give this
 /// caller an explicit response instead of silently dropping its connection.
@@ -6351,15 +6453,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
     // The response head of a streamed chat that waited in the queue may be out already: then a refusal is one
     // error line of the stream.
     let head_sent = q.as_ref().ok().and_then(|r| r.queued.as_ref()).is_some_and(|x| x.take());
-    let anth_route = q.as_ref().ok().is_some_and(|r| r.path.split('?').next() == Some("/v1/messages"));
     let send = |w: &mut TcpStream, status: &str, v: serde_json::Value| -> anyhow::Result<()> {
         let b = v.to_string();
-        if head_sent {
-            if anth_route {
-                return Ok(write!(w, "event: error\ndata: {}\n\n", json!({"type": "error", "error": {"type": "api_error", "message": v["error"]["message"].as_str().unwrap_or(&b)}}))?);
-            }
-            return Ok(write!(w, "data: {b}\n\ndata: [DONE]\n\n")?);
-        }
+        if head_sent { return Ok(write!(w, "data: {b}\n\n")?) }
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
@@ -6384,9 +6480,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         return send(&mut w, "415 Unsupported Media Type", json!({"error": {"message": "Content-Type must be application/json", "type": "invalid_request_error"}}));
     }
     let Some(who) = keys.who(&auth) else { return send(&mut w, "401 Unauthorized", json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}})) };
-    // Customer keys may not load models, download files or read the server's stats.
-    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize") {
-        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /tokenize and /detokenize", "type": "permission_error"}}));
+    // Customer keys may not load models, download files or read the server's stats. `/slots` is read-only slot
+    // state (busy, cached tokens, owner), so it is allowed here too.
+    if !who.admin && !matches!(route, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models" | "/tokenize" | "/detokenize" | "/slots") {
+        return send(&mut w, "403 Forbidden", json!({"error": {"message": "this key may use only /v1/chat/completions, /v1/messages (and count_tokens), /v1/models, /slots, /tokenize and /detokenize", "type": "permission_error"}}));
     }
     match (method.as_str(), route) {
         ("GET", "/api/models") => {
@@ -6394,12 +6491,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let asleep = s.asleep.lock().unwrap().clone();
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, p, n)| {
-                let unloaded = asleep.as_ref() == Some(&p);
-                json!({"id": id, "bytes": n, "image": e.mmproj_for(&p).is_some(),
-                    "loaded": l.as_ref().is_some_and(|l| l.path == p) || unloaded, "unloaded": unloaded})
+                let unloaded = asleep.as_ref().is_some_and(|a| same_file(a, &p));
+                let image = match e.aux.iter().find(|(k, _)| same_file(k, &p)).and_then(|(_, a)| a.0.as_ref()) {
+                    Some(m) => m.as_os_str() != "none",
+                    None => s.engine_for(&p, e).mmproj_for(&p).is_some(),
+                };
+                json!({"id": id, "bytes": n, "image": image,
+                    "loaded": l.as_ref().is_some_and(|l| same_file(&l.path, &p)) || unloaded, "unloaded": unloaded})
             }).collect();
             // The values in effect: with a model loaded, `chunk` and `mtp` include its calibration.
-            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": e.vram_margin.join(","), "mtp": e.mtp, "chunk": e.chunk,
+            let dynamic_on = match l.as_ref().map(|l| &l.r) {
+                Some(Runner::Gpu(g)) => g.pf_chunk_bounds().is_some(),
+                Some(_) => false,
+                None => e.chunk == Some(ChunkArg::Dynamic),
+            };
+            let shown_chunk = match l.as_ref().map(|l| &l.r) {
+                Some(Runner::Gpu(g)) => Some(g.pf_chunk()),
+                _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
+            };
+            let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
                 "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
@@ -6413,40 +6523,32 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
-        // Answered once the model has loaded (or failed to). Accepts both `/api/load` (web UI) and `/models/load` /
-        // `/v1/models/load` (llama-server router mode).
-        ("POST", "/api/load" | "/v1/models/load" | "/models/load") => {
+        // Answered once the model has loaded (or failed to).
+        ("POST", "/api/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
-            if let Err(err) = e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
             let idle = &v["options"]["auto_unload"];
             if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
-            // `path` names a file outside the models folder; it joins the list.
+            // `path` names a file outside the models folder; check it before adding so bad options do not register it.
             let path = v["path"].as_str().map(PathBuf::from);
-            if let Some(p) = &path && let Err(err) = s.add(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
-            let list = s.models();
-            let found = match &path {
-                Some(p) => list.into_iter().find(|m| same_path(&m.1, p)).map(|m| m.1),
-                None => resolve_offered_path(&list, &s.presets, s.model.as_deref(), s.alias.as_deref(), id),
+            if let Some(p) = &path && let Err(err) = gguf_file(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            let target = match &path {
+                Some(p) => Some(s.routed_for(p).map_or_else(|| p.clone(), |r| r.path.clone())),
+                None => s.models().into_iter().find(|m| m.0 == id).map(|m| m.1),
             };
-            match found {
+            let base_e = target.as_deref().map_or(e, |p| s.engine_for(p, e));
+            if let Err(err) = base_e.with(&v["options"]).and_then(|mut e| e.set_aux(&v["options"], Path::new(""))) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            match target {
                 Some(p) => {
-                    let has_opts = v["options"].as_object().is_some_and(|o| !o.is_empty());
-                    if v["calibrate"] != true && !has_opts && idle.is_null()
-                        && let Some(loaded) = l.as_ref() && same_path(&loaded.path, &p)
-                    {
-                        return send(&mut w, "200 OK", json!({"status": "ok", "success": true, "loaded": loaded.name, "model": loaded.name, "already_loaded": true}));
+                    if let Some(raw) = &path && s.routed_for(raw).is_none() && let Err(err) = s.add(raw) {
+                        return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
                     }
+                    // `calibrate: true` measures the model first; it travels with the options to the load loop.
                     let mut o = v["options"].clone();
                     if v["calibrate"] == true { if !o.is_object() { o = json!({}); } o["calibrate"] = true.into(); }
-                    let req = LoadReq {
-                        path: p,
-                        opts: o,
-                        sticky: has_opts.then(|| v["options"].clone()),
-                        idle: idle.as_u64(),
-                    };
-                    *next = Some(Action::Load(req, w)); Ok(())
+                    if let Some(n) = idle.as_u64() { *s.idle.lock().unwrap() = (n > 0).then(|| Duration::from_secs(n)); }
+                    *s.opts.lock().unwrap() = o; *next = Some(Action::Load(p, w)); Ok(())
                 }
                 None => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no model {id:?} in {}", s.dir.display()), "type": "not_found"}})),
             }
@@ -6516,6 +6618,29 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             match res { Ok(v) => send(&mut w, "200 OK", v), Err(err) => bad(&mut w, format!("{err:#}")) }
         }
+        // llama-server's slot list: the slot count, context and cached tokens of every slot (`GpuModel::slot_saved`);
+        // busy and owner are the model thread's view under `--parallel` (`Job::Slots`). gputaskman polls this.
+        ("GET", "/slots") => {
+            let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
+            let res = match &l.r {
+                Runner::Gpu(g) => {
+                    let ctx = g.ctx();
+                    let (n, slots) = (g.slots(), (0..g.slots()).map(|i| {
+                        let (saved, owner) = g.slot_saved(i);
+                        json!({"id": i, "n_ctx": ctx, "is_processing": false, "n_ctx_processed": saved.len(),
+                            "n_cache_tokens": saved.len(), "owner": owner, "search_start": 0, "n_evaluated_tokens": 0})
+                    }).collect::<Vec<_>>());
+                    Ok(json!({"slots": slots, "n_slots": n}))
+                }
+                Runner::Slot(c) => {
+                    let (back, rx) = std::sync::mpsc::channel();
+                    c.tx.send(Job::Slots { back }).map_err(|_| anyhow::anyhow!("model gone"))
+                        .and_then(|_| rx.recv().map_err(|_| anyhow::anyhow!("model gone"))?)
+                }
+                _ => return send(&mut w, "501 Not Implemented", json!({"error": {"message": "slot state is not available for this model", "type": "not_supported_error"}})),
+            };
+            match res { Ok(v) => send(&mut w, "200 OK", serve::slots_for(v, Some(&who))), Err(err) => send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})) }
+        }
         ("GET", "/api/download") => send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())),
         ("POST", "/api/download/cancel") => { s.dl.lock().unwrap().cancel = true; send(&mut w, "200 OK", json!(*s.dl.lock().unwrap())) }
         // Runs on its own thread so chats go on meanwhile; the page polls GET /api/download.
@@ -6546,21 +6671,19 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         // The prompt's tokens as the model would see them, template and tools included.
         ("POST", "/v1/messages/count_tokens") => {
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            if matches!(l.r, Runner::Own(_)) {
-                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Messages API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
-            }
+            if anthropic_refused(&mut w, &l.r) { return Ok(()); }
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400 like a malformed body.
             let n = serve::messages_body(&body).and_then(|b| serve::chat_request(&b)).and_then(|mut req| {
                 req.default_effort(e.reasoning_effort.as_deref());
                 let (tpl, think) = l.tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
-                let prompt = tpl.render(&req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true);
+                let prompt = tpl.prompt(l.jinja, &req.messages, &req.tools, think.unwrap_or(e.think_default), req.preserve_thinking.unwrap_or(e.preserve_thinking), true)?;
                 let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
                 Ok(if images.is_empty() { l.tok.encode(&prompt)?.len() } else {
                     let mmproj = e.mmproj_for(&l.path);
                     let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                    let (grids, hashes, _) = image_grids(mmproj, &images, false)?;
-                    let input = ImageInput { grids, embeddings: vec![], hashes };
-                    build_image_prompt(l.tok, &input, &images, &prompt)?.ids.len()
+                    let media = media_grids(mmproj, &images, false)?;
+                    let input = ImageInput { grids: media.grids, embeddings: vec![], hashes: media.hashes };
+                    build_media_prompt(l.tok, &input, &media.stamps, &prompt)?.ids.len()
                 })
             });
             match n {
@@ -6577,11 +6700,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         ("POST", p @ ("/v1/chat/completions" | "/v1/messages")) => {
             let anth = p == "/v1/messages";
             let Some(l) = l else { return send(&mut w, "503 Service Unavailable", json!({"error": {"message": "no model loaded", "type": "server_error"}})) };
-            if anth && matches!(l.r, Runner::Own(_)) {
-                return send(&mut w, "400 Bad Request", json!({"error": {"message": "the Messages API is not available for this model; use /v1/chat/completions", "type": "invalid_request_error"}}));
-            }
+            if anth && anthropic_refused(&mut w, &l.r) { return Ok(()); }
             let mut _live = term::Live::start();
-            let (r, tok, tpl, name) = (&mut l.r, &l.tok, l.tpl, l.name.as_str());
+            let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
                 Ok(q) => q,
@@ -6592,6 +6713,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
             req.think = think;
             if e.force_sampling { req.drop_sampling(); }
+            else if let Some(r) = s.routed_for(&l.path) { req.drop_sampling_of(&r.forced); }
             let key_name = if who.name.is_empty() { "open" } else { who.name.as_str() };
             // The `done:` line of a chat request, and its line in the usage log.
             let log = |last: &serve::Last, experts: &str, drafts: &str| {
@@ -6607,11 +6729,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Err(err) = serve::Usage::add(&usage_file(), key_name, last) { say!("stats: {err:#}"); }
             };
             // A model outside the main engine answers the request itself (greedy; it fails before it writes).
-            let model_max_tokens = s.effective_max_tokens(&l.path, name);
             if let Runner::Own(chat) = r {
                 req.head_sent = head_sent;
-                if model_max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(model_max_tokens).min(model_max_tokens)); }
-                say!("request: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
+                if s.max_tokens < usize::MAX { req.max_tokens = Some(req.max_tokens.unwrap_or(s.max_tokens).min(s.max_tokens)); }
+                say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
                 let res = chat(&mut w, &req);
@@ -6637,43 +6758,50 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 };
             }
+            if head_sent { return send(&mut w, "", json!({"error": {"message": "the model changed while this request waited; send it again", "type": "server_error"}})); }
             // Room is checked on the full prompt before any state changes.
             let preserve = req.preserve_thinking.unwrap_or(e.preserve_thinking);
             // An assistant message at the end is continued, not answered: the prompt stops inside it.
-            let open = tpl.render_open(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve);
-            let n_hist = req.messages.len() - open.is_some() as usize;
-            let prompt = open.unwrap_or_else(|| tpl.render(&req.messages, &req.tools, req.think.unwrap_or(e.think_default), preserve, true));
-            // The system and tools block, which compacted or rewritten conversations keep.
+            let think = req.think.unwrap_or(e.think_default);
+            // A Jinja template can refuse a conversation (`raise_exception`): that is a bad request.
+            let (open, prompt) = match tpl.prompt_open(jinja, &req.messages, &req.tools, think, preserve)
+                .and_then(|o| Ok((o.is_some(), match o { Some(p) => p, None => tpl.prompt(jinja, &req.messages, &req.tools, think, preserve, true)? }))) {
+                Ok(x) => x,
+                Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+            };
+            let n_hist = req.messages.len() - open as usize;
+            // The system and tools block, which compacted or rewritten conversations keep. These two only find cached
+            // tokens to reuse: a template that refuses the shorter conversation gives nothing to reuse.
             let n_sys = req.messages.iter().take_while(|m| m.role == "system").count();
-            let system = tpl.render(&req.messages[..n_sys], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+            let system = tpl.prompt(jinja, &req.messages[..n_sys], &req.tools, think, preserve, false).unwrap_or_default();
             let images: Vec<String> = req.messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
             // An image the server cannot use (no projector, a URL that is not an image) gets a 400, not a dropped connection.
             let mut hist_ids = Vec::new();
             let (image_input, vision_prompt, ids) = match (|| -> anyhow::Result<_> {
                 if images.is_empty() {
                     // The history (for the tokens `chat` reuses) beside the prompt: each is ~30 ms at 64K tokens.
-                    let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                    let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
                     let (ids, h) = rayon::join(|| tok.encode(&prompt), || tok.encode(&history));
                     hist_ids = h?;
                     return Ok((None, None, ids?));
                 }
                 let mmproj = e.mmproj_for(&l.path);
                 let mmproj = mmproj.as_deref().context("image input needs --mmproj")?;
-                let (grids, hashes, raw) = image_grids(mmproj, &images, true)?;
-                let grid_only = ImageInput { grids: grids.clone(), embeddings: vec![], hashes: hashes.clone() };
-                let p = build_image_prompt(tok, &grid_only, &images, &prompt)?;
+                let media = media_grids(mmproj, &images, true)?;
+                let grid_only = ImageInput { grids: media.grids.clone(), embeddings: vec![], hashes: media.hashes.clone() };
+                let p = build_media_prompt(tok, &grid_only, &media.stamps, &prompt)?;
                 // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
-                let history = tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false);
+                let history = tpl.prompt(jinja, &req.messages[..n_hist], &req.tools, think, preserve, false).unwrap_or_default();
                 let n_img: usize = req.messages[..n_hist].iter().map(|m| m.images.len()).sum();
-                let first = ImageInput { grids: grids[..n_img].to_vec(), embeddings: vec![], hashes: vec![] };
-                let keep = build_image_prompt(tok, &first, &images[..n_img], &history).ok()
+                let (first, first_stamps) = media.prefix(n_img);
+                let keep = build_media_prompt(tok, &first, first_stamps, &history).ok()
                     .filter(|h| p.ids.starts_with(&h.ids)).map_or(0, |h| h.ids.len());
                 // Skip encoding images whose token spans are already in the KV prefix cache.
-                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&hashes), keep);
+                let cached_prefix = r.cached_image_prefix(&p.cache_keys(&media.hashes), keep);
                 let needed: Vec<bool> = p.images.iter().map(|s| s.start + s.n_tokens() > cached_prefix).collect();
-                let embeddings = encode_images_for(mmproj, &images, &grids, &hashes, &raw, &needed, |need, f| r.with_vram_room(need, f))?;
+                let embeddings = encode_images_for(mmproj, &images, &media, &needed, |need, f| r.with_vram_room(need, f))?;
                 let ids = p.ids.clone();
-                Ok((Some(ImageInput { grids, embeddings, hashes }), Some((p, keep)), ids))
+                Ok((Some(ImageInput { grids: media.grids, embeddings, hashes: media.hashes }), Some((p, keep)), ids))
             })() {
                 Ok(x) => x,
                 Err(err) => {
@@ -6683,8 +6811,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return sent;
                 }
             };
-            // One line per chat request, and one when it finishes (see `log` above).
-            say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
+            // One line per chat request, and one when it finishes (see `log` above). The index matches the `request {i}:`
+            // error lines, so a connection that fails can be paired with its request.
+            say!("request {i}: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
             // The request's own expert hit rate, from the cache counters before and after it.
             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
@@ -6694,6 +6823,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let d0 = drafts_of(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
+            smp.think_temp = req.think_temperature.or(smp.think_temp);
+            smp.answer_temp = req.answer_temperature.or(smp.answer_temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
             smp.top_p = req.top_p.unwrap_or(smp.top_p);
             smp.min_p = req.min_p.unwrap_or(smp.min_p);
@@ -6706,14 +6837,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             smp.dry_allowed = req.dry_allowed_length.unwrap_or(smp.dry_allowed);
             if smp.dry_mult > 0.0 { smp.dry_breakers = dry_breakers(tok, name); }
             smp.tool_tags = tok.token_id("<tool_call>").zip(tok.token_id("</tool_call>")).map(|(a, b)| (a as usize, b as usize));
-            say!("sampling: temp={} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.top_k, smp.top_p, smp.min_p,
+            say!("sampling: temp={} think_temp={:?} answer_temp={:?} top_k={} top_p={} min_p={} presence={} frequency={} repeat={}/{} dry={}/{}/{}", smp.temp, smp.think_temp, smp.answer_temp, smp.top_k, smp.top_p, smp.min_p,
                 smp.presence, smp.frequency, smp.repeat, smp.last_n, smp.dry_mult, smp.dry_base, smp.dry_allowed);
             if req.seed.is_some() { smp.rng = seed(req.seed); }
             smp.limit = match rusting_strata::grammar::Constraint::new(&req, tok) {
                 Ok(c) => c,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
-            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(model_max_tokens));
+            let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
             let id = format!("chatcmpl-{i}");
             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
@@ -6723,9 +6854,17 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
+            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");
+            let call_start = |text: &str| {
+                if tpl == Template::MiniCpm5 && (think_open || text.trim_start().starts_with("<think>")) {
+                    text.find("</think>").map(|end| end + "</think>".len())
+                } else {
+                    Some(0)
+                }
+            };
             if think_open && let (Some(c), Some(close)) = (smp.limit.as_mut(), tok.token_id("</think>")) { c.after_think(close); }
             arm_think_guard(&mut smp, tok, think_open);
             let mut think = Think::new(think_open);
@@ -6748,13 +6887,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let res = (|| -> anyhow::Result<(Vec<u32>, bool)> {
                 let logits;
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
-                // The head goes out before the prompt runs (unless `Queued` already sent it while waiting for load/switch),
-                // and comments follow it while the prompt runs (`serve::alive`).
-                if req.stream && !head_sent { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
+                // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
+                if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
+                let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
+                s.stats.lock().unwrap().start_prefill(live_prompt_len);
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
-                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, *keep, &mut _live)?;
+                        // The system prompt's length, when the prompt starts with it, for `prefill_image_body` to stash.
+                        let n_sys = if !system.is_empty() && p.ids.starts_with(&sys_ids) { sys_ids.len() } else { 0 };
+                        let (logits, reused) = r.chat_image(p, &input.embeddings, &input.hashes, n_sys, *keep, &mut _live)?;
                         (p.ids.clone(), logits, reused)
                     }
                     None => r.chat(ids.clone(), &hist_ids,
@@ -6765,6 +6907,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
+                s.stats.lock().unwrap().finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
                     if anth {
@@ -6776,7 +6919,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     }
                 }
                 let mut last_stream_activity = Instant::now();
-                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
+                let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
                     s.stats.lock().unwrap().live_tokens += 1;
                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
@@ -6791,10 +6934,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                             w.write_all(b": keep-alive\n\n")?;
                             last_stream_activity = Instant::now();
                         }
-                        if tools && !anth {
-                            for d in call_deltas(&tpl.partial_calls(&hold.text, &req.tools), &mut streamed, i) {
-                                let s = format!("data: {}\n\n", chunk(json!({"tool_calls": [d]}), None));
-                                w.write_all(s.as_bytes())?;
+                        if tools && !anth && let Some(at) = call_start(&hold.text)
+                            && at <= hold.text.len() - hold.rest().len() {
+                            for d in call_deltas(&tpl.partial_calls(&hold.text[at..], &req.tools), &mut streamed, i) {
+                                write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                                 last_stream_activity = Instant::now();
                             }
                         }
@@ -6807,6 +6950,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             {
                 let mut st = s.stats.lock().unwrap();
                 if busy { st.busy -= 1; }
+                st.finish_request();
                 gpu_stats(r, &mut st);
             }
             let experts = match (h0, hits(r)) {
@@ -6847,12 +6991,25 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return Err(err);
                 }
             };
-            // A malformed call goes out as plain text. A reply that broke off inside a later call (max_tokens, a stop
-            // string) or that went on past its calls keeps the calls that finished, which a stream already sent, and
-            // drops the rest. One cut by max_tokens still says "length".
-            let full = if tools { tpl.parse_calls(&hold.text, &req.tools) } else { None };
-            let whole = full.is_some();
-            let calls = full.or_else(|| tpl.finished_calls(&hold.text, &req.tools).filter(|_| tools));
+            // Fall back to completed tool calls when the reply was cut off in a later call. A malformed first call
+            // goes out as plain text. An incomplete reply can still finish with "length".
+            let (whole, calls) = if tools && let Some(at) = call_start(&hold.text) {
+                let answer = &hold.text[at..];
+                let full = tpl.parse_calls(answer, &req.tools);
+                let whole = full.is_some();
+                let calls = full.or_else(|| tpl.finished_calls(answer, &req.tools)).map(|(mut content, calls)| {
+                    content.insert_str(0, &hold.text[..at]);
+                    (content, calls)
+                });
+                (whole, calls)
+            } else {
+                (false, None)
+            };
+            let unsent_text = match &calls {
+                Some((content, _)) if tpl == Template::MiniCpm5 => hold.rest_of(content),
+                Some(_) => "",
+                None => hold.rest(),
+            };
             let called = calls.is_some() && (whole || stop);
             last.completion_tokens = out.len();
             last.finish = if called { "tool_calls" } else if stop { "stop" } else { "length" }.into();
@@ -6887,8 +7044,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
                         "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
                 }
-                // A parsed call's text stays held back: only the text before it (already sent) goes out.
-                blocks.finish(&mut w, if calls.is_none() { hold.rest() } else { "" })?;
+                blocks.finish(&mut w, unsent_text)?;
                 for (k, u) in uses.iter().enumerate() {
                     let (index, input) = (blocks.next + k, u["input"].to_string());
                     let mut start = u.clone();
@@ -6901,25 +7057,24 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };
+            if req.stream && tpl == Template::MiniCpm5 && calls.is_some() {
+                send_split(&mut w, &chunk, think.feed(unsent_text))?;
+                send_split(&mut w, &chunk, think.finish())?;
+            }
             let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(),
                 "prompt_tokens_details": {"cached_tokens": cached}});
             if req.stream {
-                match &calls {
-                    Some(c) => for d in call_deltas(&c.1, &mut streamed, i) {
-                        let s = format!("data: {}\n\n", chunk(json!({"tool_calls": [d]}), None));
-                        w.write_all(s.as_bytes())?;
-                    },
-                    // ponytail: a call that streamed and then fails to parse also goes out as text; the client saw part of a call.
-                    None => {
-                        let (r, a) = think.feed(hold.rest());
-                        send_split(&mut w, &chunk, (r, a))?;
-                        send_split(&mut w, &chunk, think.finish())?;
+                // If no call could be parsed, the held text still belongs in the reply.
+                finish_openai_text(&mut w, &chunk, &mut think, calls.is_none().then(|| hold.rest()))?;
+                if let Some(c) = &calls {
+                    for d in call_deltas(&c.1, &mut streamed, i) {
+                        write!(w, "data: {}\n\n", chunk(json!({"tool_calls": [d]}), None))?;
                     }
                 }
                 let mut last = chunk(json!({}), Some(finish));
                 last["usage"] = usage;
                 last["timings"] = timings;
-                Ok(w.write_all(format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes())?)
+                Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
             } else {
                 let message = match &calls { Some(c) => calls_json(c, false), None => {
                     let (r, a) = split_think(think_open, &hold.text);
@@ -6930,6 +7085,38 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             }
         }
         _ => send(&mut w, "404 Not Found", json!({"error": {"message": format!("no route {method} {path}"), "type": "not_found"}})),
+    }
+}
+
+#[test]
+fn qwen4_tool_stream_flushes_pending_text() {
+    let tpl = Template::Qwen4 { effort: None };
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let chunk = |delta, _: Option<&str>| delta;
+    for (prefix, open, field) in [("<thin", false, "content"), ("</thin", true, "reasoning_content")] {
+        let mut hold = Hold::new(true, vec![]).tagged(tpl.call_tag());
+        let mut think = Think::new(open);
+        let mut out = Vec::new();
+
+        for piece in [prefix, &call[..4], &call[4..]] {
+            let text = hold.push(piece);
+            if !text.is_empty() {
+                send_split(&mut out, &chunk, think.feed(text)).unwrap();
+            }
+        }
+        let (content, calls) = tpl.parse_calls(&hold.text, &[]).unwrap();
+        assert_eq!(content, prefix);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "get_weather");
+        let arguments: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(arguments, json!({"city": "Paris"}));
+        assert_eq!(hold.rest(), call);
+        assert!(out.is_empty());
+
+        finish_openai_text(&mut out, &chunk, &mut think, None).unwrap();
+        let data = String::from_utf8(out).unwrap();
+        let delta: serde_json::Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(delta[field], prefix);
     }
 }
 
@@ -7032,6 +7219,162 @@ mod name_tests {
 #[cfg(test)]
 mod preset_tests {
     #[test]
+    fn router_file_has_sections() {
+        let (top, v) = super::parse_router("# x\nctx = 4096\n\n[\"fast one\"] # note\nmodel = \"a.gguf\"\n[big]\nmodel = 'b.gguf'\ndevice = [0, 1]\n").unwrap();
+        let top: Vec<_> = top.into_iter().map(|(_, k, v)| (k, v.join(","))).collect();
+        let v: Vec<_> = v.into_iter().map(|(_, name, l)| (name, l.into_iter().map(|(_, k, v)| (k, v.join(","))).collect::<Vec<_>>())).collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(top, [(s("ctx"), s("4096"))]);
+        assert_eq!(v, [(s("fast one"), vec![(s("model"), s("a.gguf"))]),
+            (s("big"), vec![(s("model"), s("b.gguf")), (s("device"), s("0,1"))])]);
+        for bad in ["[a]\nctx\n", "[a]\n[a]\n", "[]\n", "[a\n", "[a] x\n"] { assert!(super::parse_router(bad).is_err(), "{bad}"); }
+        // `=` in a header's name or comment does not make it a key line.
+        let (_, v) = super::parse_router("[fast] # use temp=0.8\nmodel = \"a.gguf\"\n[\"a=b\"]\nmodel = \"b.gguf\"\n").unwrap();
+        assert_eq!(v.iter().map(|x| (x.1.as_str(), x.2.len())).collect::<Vec<_>>(), [("fast", 1), ("a=b", 1)]);
+    }
+    #[test]
+    fn router_sections_override_shared_flags_and_the_command_line_overrides_both() {
+        let p = std::env::temp_dir().join(format!("strata-router-{}.toml", std::process::id()));
+        std::fs::write(&p, "ctx = 4096\nkv = \"q8\"\naddr = \"127.0.0.1:9000\"\ngpu = true\nvram-margin = 1024\n\n[small]\nmodel = \"s.gguf\"\nctx = 16384\nkv = \"q4\"\ntemp = 0.3\nthink-temp = 0.9\nanswer-temp = 0.6\nple = \"t.gguf\"\n\n[big]\nmodel = \"b.gguf\"\ndevice = [0, 1]\n").unwrap();
+        let f = p.to_str().unwrap();
+        let args = |extra: &[&str]| ["rustingstrata", "serve", "--router", f].iter().chain(extra).map(std::ffi::OsString::from).collect::<Vec<_>>();
+        let (out, r) = super::expand_router(args(&["--kv", "f16"])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--addr=127.0.0.1:9000", "--gpu", "--vram-margin=1024", "--router", f, "--kv", "f16"]);
+        let rf = r.unwrap();
+        assert_eq!(rf.path, p);
+        let e = &rf.entries;
+        let got: Vec<_> = e.iter().map(|e| (e.alias.as_str(), e.model.as_str(), e.engine.ctx, e.engine.kv.as_str(), e.engine.device.clone(), e.ctx_given)).collect();
+        assert_eq!(got, [("small", "s.gguf", 16384, "f16", vec![0], true), ("big", "b.gguf", 4096, "f16", vec![0, 1], true)]);
+        assert_eq!((e[0].engine.temp, e[1].engine.temp), (Some(0.3), None), "a section's sampling flag reaches its model only");
+        assert_eq!((e[0].engine.ple.as_deref(), e[1].engine.ple.as_deref()), (Some(std::path::Path::new("t.gguf")), None), "a section's ple reaches its model only");
+        assert_eq!((e[0].engine.think_temp, e[0].engine.answer_temp, e[1].engine.think_temp), (Some(0.9), Some(0.6), None), "a section's think-temp and answer-temp reach its model only");
+        assert_eq!((e[0].forced.as_slice(), e[1].forced.as_slice()), (&["temp".to_string(), "think_temp".to_string(), "answer_temp".to_string()][..], &[][..]), "only the sampling flags the file sets are forced over a request's");
+        let mut req = super::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"temperature":1.0,"top_p":0.5,"think_temperature":1.0,"answer_temperature":1.0}"#).unwrap();
+        req.drop_sampling_of(&e[0].forced);
+        assert_eq!((req.temperature, req.top_p, req.think_temperature, req.answer_temperature), (None, Some(0.5), None, None), "a forced flag drops the request's value and no other");
+        assert!(e.iter().all(|e| e.engine.gpu && e.engine.vram_margin == ["1024"]), "the server's flags above the sections reach every model");
+        std::fs::write(&p, "default_model = \"small\"\nctx = 4096\n[small]\nmodel = \"s.gguf\"\n").unwrap();
+        let (out, _) = super::expand_router(args(&[])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--default-model=small", "--ctx=4096", "--router", f], "`default-model` is a flag of serve, forwarded as one");
+        let (out, _) = super::expand_router(args(&["--default-model", "other"])).unwrap();
+        let out: Vec<_> = out.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(out, ["rustingstrata", "serve", "--ctx=4096", "--router", f, "--default-model", "other"], "the command line's `--default-model` wins");
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--default-model", "small"]).is_err(), "`--default-model` needs `--router`");
+        for (text, msg) in [
+            ("[a]\nmodel = \"a.gguf\"\naddr = \"x:1\"\n", "`addr` is a flag of the server"),
+            ("[a]\nctx = 1\n", "needs `model"),
+            ("model = \"a.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "cannot go above the first [name]"),
+            ("ple = \"t.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`ple` cannot go above the first [name]"),
+            ("draft-model = \"d.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`draft-model` cannot go above the first [name]"),
+            ("mtp-model = \"d.gguf\"\n[a]\nmodel = \"a.gguf\"\n", "`mtp-model` cannot go above the first [name]"),
+            ("mmproj = \"none\"\n[a]\nmodel = \"a.gguf\"\n", "`mmproj` cannot go above the first [name]"),
+            ("lora = \"l.gguf:1\"\n[a]\nmodel = \"a.gguf\"\n", "`lora` cannot go above the first [name]"),
+            ("ctx = 1\n", "no [name] section"),
+            ("preset = \"p.toml\"\n[a]\nmodel = \"a.gguf\"\n", "`preset` cannot go in a --router file"),
+            ("[a]\nmodel = \"a.gguf\"\npreset = \"p.toml\"\n", "`preset` cannot go in a --router file"),
+            ("[a]\nmodel = \"a.gguf\"\ndefault-model = \"a\"\n", "`default-model` is a flag of the server: put it above the first [name]"),
+            ("default-model = \"a\"\ndefault-model = \"a\"\n[a]\nmodel = \"a.gguf\"\n", "--default-model"),
+            ("default-model = [\"a\", \"b\"]\n[a]\nmodel = \"a.gguf\"\n", "--default-model"),
+            ("[a]\nmodel = \"a.gguf\"\nctxx = 1\n", "`ctxx` is not a flag of serve"),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let err = super::expand_router(args(&[])).err().expect(text);
+            assert!(format!("{err:#}").contains(msg), "{text}: {err:#}");
+        }
+        for line in ["gpu = true", "backend = \"vulkan\"", "pin = true", "vram-margin = 512", "addr = \"x:1\""] {
+            std::fs::write(&p, format!("[a]\nmodel = \"a.gguf\"\n{line}\n")).unwrap();
+            let err = super::expand_router(args(&[])).err().expect(line);
+            assert!(format!("{err:#}").contains("is a flag of the server: put it above the first [name]"), "{line}: {err:#}");
+        }
+        assert!(super::expand_router(args(&["--preset", "x.toml"])).is_err());
+        assert!(<super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--router", f, "--model", "m.gguf"]).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+    #[test]
+    fn router_models_resolve_and_are_listed_by_alias() {
+        let d = std::env::temp_dir().join(format!("strata-router-models-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("owner")).unwrap();
+        for f in ["a.gguf", "b.gguf", "owner/x-Q4_K_M.gguf"] { std::fs::write(d.join(f), b"GGUF").unwrap(); }
+        assert_eq!(super::resolve_model("a.gguf", &d, std::path::Path::new("/nonexistent")).unwrap(), d.join("a.gguf"));
+        assert_eq!(super::resolve_model("owner/repo/x-Q4_K_M.gguf", std::path::Path::new(""), &d).unwrap(), d.join("owner/x-Q4_K_M.gguf"));
+        let err = super::resolve_model("missing.gguf", &d, &d).unwrap_err();
+        assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let routed = [super::Routed { alias: "fast".into(), path: d.join("a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
+        assert_eq!(super::default_model_path("fast", &routed, &d, &d).unwrap(), d.join("a.gguf"));
+        assert_eq!(super::default_model_path("b.gguf", &routed, &d, &d).unwrap(), d.join("b.gguf"));
+        let err = super::default_model_path("missing.gguf", &routed, &d, &d).unwrap_err();
+        assert!(format!("{err:#}").contains("not a Hugging Face model"), "{err:#}");
+        let ids: Vec<_> = super::offered(&d, None, &[], &routed).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
+        assert_eq!(ids, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
+        // A relative or dot-segment router path to the same file must still deduplicate against `--models-dir`.
+        let sub = d.join("cfg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd else { panic!() };
+        let routed_dot = [super::Routed { alias: "fast".into(), path: sub.join("../a.gguf"), engine, ctx_given: false, device_given: false, forced: vec![] }];
+        let ids_dot: Vec<_> = super::offered(&d, None, &[], &routed_dot).into_iter().filter(|m| m.1.starts_with(&d)).map(|m| m.0).collect();
+        assert_eq!(ids_dot, ["fast", "b.gguf", "owner/x-Q4_K_M.gguf"]);
+        assert!(super::same_file(&d.join("a.gguf"), &sub.join("../a.gguf")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn router_device_zero_marks_device_given_and_updates_ds_devices() {
+        let p = std::env::temp_dir().join(format!("strata-router-dev0-{}.toml", std::process::id()));
+        std::fs::write(&p, "device = [0, 1]\n[small]\nmodel = \"a.gguf\"\ndevice = 0\n[big]\nmodel = \"b.gguf\"\n").unwrap();
+        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let e = &r.unwrap().entries;
+        assert_eq!((&e[0].engine.device[..], e[0].device_given), (&[0][..], true));
+        assert_eq!((&e[1].engine.device[..], e[1].device_given), (&[0, 1][..], true));
+        // Without top-level `device`, only the section setting `device = 0` marks `device_given`.
+        std::fs::write(&p, "[small]\nmodel = \"a.gguf\"\ndevice = 0\n[plain]\nmodel = \"b.gguf\"\n").unwrap();
+        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let e = &r.unwrap().entries;
+        assert_eq!((&e[0].engine.device[..], e[0].device_given), (&[0][..], true));
+        assert_eq!((&e[1].engine.device[..], e[1].device_given), (&[0][..], false));
+        // `ds_env_with(true)` must overwrite an inherited multi-GPU `STRATA_DS_DEVICES` with "0".
+        let prev = std::env::var_os("STRATA_DS_DEVICES");
+        unsafe { std::env::set_var("STRATA_DS_DEVICES", "0,1") };
+        e[0].engine.ds_env_with(e[0].device_given).unwrap();
+        let got = std::env::var("STRATA_DS_DEVICES").ok();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("STRATA_DS_DEVICES", v) },
+            None => unsafe { std::env::remove_var("STRATA_DS_DEVICES") },
+        }
+        assert_eq!(got.as_deref(), Some("0"));
+        let _ = std::fs::remove_file(&p);
+    }
+    #[test]
+    fn kv_overrides_lower_layer_k_and_v_in_router_and_preset() {
+        let p = std::env::temp_dir().join(format!("strata-kv-override-{}.toml", std::process::id()));
+        std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n[sym]\nmodel = \"a.gguf\"\nkv = \"f16\"\n[mix]\nmodel = \"b.gguf\"\nkv = \"f16\"\nv = \"q2\"\n[inherit]\nmodel = \"c.gguf\"\n").unwrap();
+        let f = p.to_str().unwrap();
+        let eff = |e: &super::Engine| super::effective_kv(&e.kv, e.k.as_deref(), e.v.as_deref()).unwrap();
+        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let e = &r.unwrap().entries;
+        assert_eq!(eff(&e[0].engine), ("f16".into(), "f16".into()), "section kv must override top-level k/v");
+        assert_eq!(eff(&e[1].engine), ("f16".into(), "q2".into()), "section kv+v must override top-level k/v");
+        assert_eq!(eff(&e[2].engine), ("q8".into(), "q4".into()), "section without kv keeps top-level k/v");
+        // CLI `--kv` wins over both top-level and section `k`/`v`.
+        let (out, r) = super::expand_router(["rustingstrata", "serve", "--router", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let m = super::cli_command().try_get_matches_from(&out).unwrap();
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
+        assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override router top-level k/v");
+        assert_eq!(eff(&r.unwrap().entries[2].engine), ("f16".into(), "f16".into()), "CLI --kv must override router section k/v");
+        // Top-level `kv` still combines with a section overriding only one half (`k`).
+        std::fs::write(&p, "kv = \"q8\"\n[half]\nmodel = \"a.gguf\"\nk = \"f16\"\n").unwrap();
+        let (_, r) = super::expand_router(["rustingstrata", "serve", "--router", f].map(std::ffi::OsString::from).to_vec()).unwrap();
+        assert_eq!(eff(&r.unwrap().entries[0].engine), ("f16".into(), "q8".into()));
+        // Same for `--preset`: CLI `--kv` replaces preset `k`/`v`.
+        std::fs::write(&p, "k = \"q8\"\nv = \"q4\"\n").unwrap();
+        let out = super::expand_preset(["rustingstrata", "serve", "--preset", f, "--kv", "f16"].map(std::ffi::OsString::from).to_vec()).unwrap();
+        let m = super::cli_command().try_get_matches_from(&out).unwrap();
+        let Some(super::Cmd::Serve { engine, .. }) = <super::Cli as clap::FromArgMatches>::from_arg_matches(&m).unwrap().cmd else { panic!() };
+        assert_eq!(eff(&engine), ("f16".into(), "f16".into()), "CLI --kv must override preset k/v");
+        let _ = std::fs::remove_file(&p);
+    }
+    #[test]
     fn parses_values() {
         let v = super::parse_preset("# x\nctx = 4096\nkv = \"q8\" # note\nmodel = 'C:\\m.gguf'\ndevice = [0, 1]\nx_y = true\n").unwrap();
         let v: Vec<_> = v.into_iter().map(|(_, k, v)| (k, v)).collect();
@@ -7054,6 +7397,12 @@ mod preset_tests {
         std::fs::write(&p, "ctxx = 1\n").unwrap();
         let err = super::expand_preset(["rustingstrata", "chat", "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
         assert!(format!("{err:#}").contains("`ctxx` is not a flag"), "{err:#}");
+        // A preset does not name a router, for `serve` or for the commands that would skip the key.
+        std::fs::write(&p, "router = \"r.toml\"\n").unwrap();
+        for cmd in ["serve", "chat"] {
+            let err = super::expand_preset(["rustingstrata", cmd, "--preset", p.to_str().unwrap()].map(std::ffi::OsString::from).to_vec()).unwrap_err();
+            assert!(format!("{err:#}").contains("`router` cannot go in a preset"), "{cmd}: {err:#}");
+        }
         let _ = std::fs::remove_file(&p);
     }
     #[test]
@@ -7117,6 +7466,23 @@ mod flag_tests {
         assert_eq!(mcp, Some(std::path::PathBuf::from("/tmp/m.json")));
     }
 
+    /// The floor and the reserves follow the flag: unset, the engine reads the 512 MB default and nothing else changes;
+    /// `/api/load` and an explicit `0` both count as given.
+    #[test]
+    fn an_unset_vram_margin_stays_unset() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+        assert!(!e.margin_given());
+        assert_eq!(e.margin_spec(), ["512"]);
+        // A load that does not mention the margin leaves it unset; one that does, sets it.
+        assert!(!e.with(&serde_json::json!({"ctx": 8192})).unwrap().margin_given());
+        assert!(e.with(&serde_json::json!({"vram_margin": 0})).unwrap().margin_given());
+        let given = <T as clap::Parser>::parse_from(["t", "--vram-margin", "0"]).e;
+        assert!(given.margin_given());
+        assert_eq!(given.margin_spec(), ["0"]);
+    }
+
     #[test]
     fn load_options_apply_and_validate() {
         #[derive(clap::Parser)]
@@ -7124,6 +7490,16 @@ mod flag_tests {
         let e = <T as clap::Parser>::parse_from(["t"]).e;
         let n = e.with(&serde_json::json!({"ctx": 8192, "kv": "q8", "mtp": 2, "vram_margin": 256})).unwrap();
         assert_eq!((n.ctx, n.kv.as_str(), n.mtp, n.vram_margin, n.cache_ram), (8192, "q8", Some(2), vec!["256".to_string()], e.cache_ram));
+        // The flag's per-device forms, as a string or a number (the default server has one device).
+        for (v, want) in [(serde_json::json!("1024"), vec!["1024"]), (serde_json::json!("0: 768"), vec!["0: 768"]),
+                          (serde_json::json!(0), vec!["0"])] {
+            assert_eq!(e.with(&serde_json::json!({"vram_margin": v})).unwrap().vram_margin, want, "{v}");
+        }
+        assert_eq!(e.with(&serde_json::json!({"vram_margin": null})).unwrap().vram_margin, e.vram_margin);
+        // A per-device margin is read against the `device` of the same body.
+        let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
+        assert_eq!((&two.device[..], two.vram_margin), (&[0, 1][..], vec!["0:512".to_string(), "1:256".to_string()]));
+        assert!(e.with(&serde_json::json!({"device": "0", "vram_margin": "512,256"})).is_err());
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
@@ -7136,17 +7512,38 @@ mod flag_tests {
         assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().threads, Some(4));
         assert_eq!(e.with(&serde_json::json!({"threads": 4})).unwrap().with(&serde_json::json!({"threads": 0})).unwrap().threads, None);
         for bad in [serde_json::json!({"ctx": 8}), serde_json::json!({"ctx": "big"}), serde_json::json!({"kv": "q1"}), serde_json::json!({"mtp": -1}),
+            serde_json::json!({"vram_margin": -1}), serde_json::json!({"vram_margin": 1 << 21}), serde_json::json!({"vram_margin": "big"}),
+            serde_json::json!({"vram_margin": "x:512"}), serde_json::json!({"vram_margin": ""}), serde_json::json!({"vram_margin": true}),
             serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
-            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2}), serde_json::json!({"vram_margin": ""})] {
+            serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_change_validates_carried_vram_margin_and_split() {
+        #[derive(clap::Parser)]
+        struct T { #[command(flatten)] e: super::Engine }
+        let e = <T as clap::Parser>::parse_from(["t"]).e;
+
+        // Per-device positional margin (`512,256`) must be rejected when `/api/load` narrows `device` without updating `vram_margin`.
         let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512,256"})).unwrap();
-        assert_eq!(two.vram_margin, vec!["512".to_string(), "256".to_string()]);
-        assert!(two.with(&serde_json::json!({"device": "0"})).is_err(), "carried per-device vram_margin must fail against 1 device");
-        assert!(two.with(&serde_json::json!({"device": "0,1,2"})).is_err(), "carried per-device vram_margin must fail against 3 devices");
-        let mut with_split = two.clone();
-        with_split.split = Some("0.5,0.5".into());
-        assert!(with_split.with(&serde_json::json!({"device": "0"})).is_err(), "carried --split must fail when device count changes");
+        let err = two.with(&serde_json::json!({"device": "0"})).err().expect("mismatched carried margin must fail").to_string();
+        assert!(err.contains("--vram-margin"), "expected --vram-margin mismatch error, got: {err}");
+
+        // Indexed margin (`0:512,1:256`) must fail if a referenced GPU is dropped, and succeed if reordered (`1,0`).
+        let indexed = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
+        assert!(indexed.with(&serde_json::json!({"device": "0"})).is_err());
+        assert_eq!(indexed.with(&serde_json::json!({"device": "1,0"})).unwrap().device, vec![1, 0]);
+
+        // A single uniform margin stays valid across any device count.
+        let uniform = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512"})).unwrap();
+        assert_eq!(uniform.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
+
+        // A carried `--split` with 2 shares must fail when `/api/load` widens `device` to 3 GPUs, and pass on 1 GPU.
+        let split = <T as clap::Parser>::parse_from(["t", "--device", "0,1", "--split", "30,70"]).e;
+        assert!(split.with(&serde_json::json!({"device": "0,1,2"})).is_err());
+        assert_eq!(split.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
     }
 
     #[test]
@@ -7161,12 +7558,17 @@ mod flag_tests {
         std::fs::write(&other, b"hello").unwrap();
         let (a, b) = (dir.join("a.gguf"), dir.join("b.gguf"));
         let s = |p: &std::path::Path| p.display().to_string();
+        let flag = dir.join("flag.gguf");
+        e.ple = Some(flag.clone());
+        assert_eq!(e.ple_for(&b), Some(flag.as_path()), "no page choice gives the flag");
         e.set_aux(&serde_json::json!({"mmproj": s(&gguf), "ple": s(&gguf)}), &a).unwrap();
         e.set_aux(&serde_json::json!({"mmproj": "none"}), &b).unwrap();
         assert_eq!((e.mmproj_for(&a), e.mmproj_for(&b)), (Some(gguf.clone()), None));
         assert_eq!(e.aux[&a].1.as_ref(), Some(&gguf));
+        assert_eq!(e.ple_for(&a), Some(gguf.as_path()), "the page's choice wins");
         // Absent keeps, "" takes the default back, and an entry with nothing left goes.
         e.set_aux(&serde_json::json!({"ple": ""}), &a).unwrap();
+        assert_eq!(e.ple_for(&a), Some(flag.as_path()), "back to the flag");
         assert_eq!(e.aux[&a], (Some(gguf.clone()), None));
         e.set_aux(&serde_json::json!({"mmproj": ""}), &a).unwrap();
         assert!(!e.aux.contains_key(&a));
@@ -7176,6 +7578,28 @@ mod flag_tests {
             assert!(e.clone().set_aux(&bad, &b).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_margin_parses_the_flag_forms() {
+        let spec = |v: serde_json::Value| super::load_margin(&v, &[0, 1]);
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(spec(serde_json::json!(512)).unwrap(), Some(strs(&["512"])));
+        assert_eq!(spec(serde_json::json!("512,256")).unwrap(), Some(strs(&["512", "256"])));
+        assert_eq!(spec(serde_json::json!("0:512,1:256")).unwrap(), Some(strs(&["0:512", "1:256"])));
+        assert_eq!(spec(serde_json::Value::Null).unwrap(), None);
+        assert!(spec(serde_json::json!("512.5")).is_err());
+        assert!(spec(serde_json::json!("512,big")).is_err());
+        assert!(spec(serde_json::json!("512,256,128")).is_err(), "one value per device of the two");
+        assert!(spec(serde_json::json!("0:512,0:256")).is_err());
+        assert!(spec(serde_json::json!(",")).is_err());
+        assert!(spec(serde_json::json!("512,,256")).is_err());
+        assert!(spec(serde_json::json!("512,")).is_err());
+        assert!(spec(serde_json::json!("")).is_err());
+        assert_eq!(spec(serde_json::json!(" 512 , 256 ")).unwrap(), Some(strs(&["512", "256"])));
+        assert!(spec(serde_json::json!([512, 256])).is_err());
+        // Per-GPU indices are checked against the server's devices too.
+        assert!(super::load_margin(&serde_json::json!("2:512"), &[0, 1]).is_err());
     }
 
     #[test]
@@ -7253,10 +7677,10 @@ mod flag_tests {
 
     #[test]
     fn parallel_mtp_are_explained() {
-        // `--parallel` with MTP keeps `k` active for dynamic `lone_round` solo speculation when only 1 slot runs.
+        // `--parallel` with MTP: MTP off, one message naming both flags.
         let (n, p, k) = resolve_flags(true, 4, 1, 1).unwrap();
-        assert_eq!((p, k), (4, 1));
-        assert_eq!(n, ["--parallel 4 and --mtp 1: dynamic solo mode (MTP active when 1 request decodes, batched step_rows when concurrent)"]);
+        assert_eq!((p, k), (4, 0));
+        assert_eq!(n, ["--parallel 4 and --mtp 1: not supported together, decoding without MTP drafts"]);
     }
 
     #[test]
@@ -7462,7 +7886,7 @@ mod bench_tests {
     fn own_state_restores_the_environment() {
         // Safety: no other test reads this variable.
         unsafe { std::env::remove_var("STRATA_GLM_PREFETCH") };
-        let st = super::OwnState::new(None);
+        let st = super::OwnState::new();
         unsafe { std::env::set_var("STRATA_GLM_PREFETCH", "2") };
         drop(st);
         assert!(std::env::var_os("STRATA_GLM_PREFETCH").is_none());
@@ -7483,11 +7907,19 @@ mod calibrate_cli_tests {
     #[test]
     fn a_failing_baseline_does_not_abort_the_search_setup() {
         let (ms, ok) = baseline_samples(Ok(vec![Measurement { prefill_tok_s: 10.0, decode_tok_s: 5.0, ..Default::default() }]));
-        assert!(ok);
+        assert!(ok.is_none());
         assert_eq!(ms.len(), 1);
-        let (ms, ok) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory")));
-        assert!(!ok);
+        let (ms, failed) = baseline_samples(Err::<Vec<Measurement>, _>(anyhow::anyhow!("out of memory\nmore")));
+        assert_eq!(failed.as_deref(), Some("out of memory"));
         assert!(ms.is_empty());
+    }
+
+    #[test]
+    fn a_failed_bench_reports_its_error_not_its_banner() {
+        let out = "[23:37:48] cuda device 0: RTX, sm_86\n[23:37:49] error: out of memory\n";
+        assert_eq!(bench_failure(out, "exit status: 1"), "out of memory");
+        assert_eq!(bench_failure("[23:37:48] cuda device 0: RTX, sm_86\n\n", "signal: 9 (SIGKILL)"),
+                   "signal: 9 (SIGKILL), last output: [23:37:48] cuda device 0: RTX, sm_86");
     }
 
     #[test]
@@ -7694,7 +8126,15 @@ mod calibrate_cli_tests {
         let main_args = bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None);
         assert!(!main_args.iter().any(|a| a == "--spec-type"));
         let bench = parse(main_args);
-        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(1024), Some(513), Some(3)));
+        assert_eq!((bench.chunk, bench.short, bench.mtp), (Some(ChunkArg::Fixed(1024)), Some(513), Some(3)));
+        assert_eq!("dynamic".parse::<ChunkArg>(), Ok(ChunkArg::Dynamic));
+        assert_eq!("Dynamic".parse::<ChunkArg>(), Ok(ChunkArg::Dynamic));
+        assert_eq!("2048".parse::<ChunkArg>(), Ok(ChunkArg::Fixed(2048)));
+        assert!("fast".parse::<ChunkArg>().is_err());
+        assert_eq!(bench.threads, None, "no threads knob, no --threads: the engine keeps its own default");
+        main_knobs.set("threads", 4.0);
+        let bench = parse(bench_sample_args(&s, &main_knobs, &[512], 2, Path::new("out.json"), None));
+        assert_eq!(bench.threads, Some(4));
 
         // Spec sweep: mtp, spec_type, draft_max, and ngram_n are indices (distinct from values) and clamp at len - 1.
         let mut spec = CalibSettings::new(PathBuf::from("m.gguf"));
@@ -7798,6 +8238,84 @@ mod calibrate_cli_tests {
     }
 
     #[test]
+    fn thread_candidates_run_from_half_the_cores_to_all_of_them() {
+        assert_eq!(thread_candidates(None), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(2)), Vec::<usize>::new());
+        assert_eq!(thread_candidates(Some(3)), vec![2, 3]);
+        assert_eq!(thread_candidates(Some(4)), vec![2, 3, 4]);
+        assert_eq!(thread_candidates(Some(6)), vec![3, 4, 5, 6]);
+        assert_eq!(thread_candidates(Some(8)), vec![4, 6, 7, 8]);
+        assert_eq!(thread_candidates(Some(16)), vec![8, 12, 14, 15, 16]);
+    }
+
+    #[test]
+    fn a_pinned_threads_flag_is_not_searched_in_either_spelling() {
+        for flags in [vec!["--threads", "4"], vec!["--threads=4"]] {
+            let argv = ["rustingstrata", "calibrate", "--model", "m.gguf"].into_iter().chain(flags);
+            let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(argv).unwrap().cmd else { panic!("wrong command") };
+            assert_eq!(setup.args(), ["--threads", "4"]);
+            assert!(threads_to_search(setup.threads, Some(6)).is_empty());
+        }
+        let Some(Cmd::Calibrate { setup, .. }) = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf"]).unwrap().cmd
+            else { panic!("wrong command") };
+        assert_eq!(threads_to_search(setup.threads, Some(6)), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_calibration_file_keeps_threads_only_when_this_run_searched_it() {
+        let mut v = json!({"chunk": 2048, "threads": 4});
+        let mut k = Knobs::default();
+        set_calibrated_threads(&mut v, &k);
+        assert!(v.get("threads").is_none(), "an earlier run's threads must not survive a run that did not search it");
+        assert_eq!(v["chunk"], 2048);
+        k.set("threads", 5.0);
+        set_calibrated_threads(&mut v, &k);
+        assert_eq!(v["threads"], 5);
+    }
+
+    #[test]
+    fn threads_are_not_a_knob_of_the_search() {
+        let mut s = CalibSettings::new(PathBuf::from("m.gguf"));
+        s.threads_values = vec![3, 4, 5, 6];
+        let space = build_space("qwen35moe", &s, true);
+        assert_eq!(space.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["chunk", "mtp", "short"]);
+        assert_eq!(baseline_knobs(&space, "qwen35moe").i("threads"), None);
+    }
+
+    #[test]
+    fn a_thread_count_is_picked_only_when_it_beats_all_cores_by_min_gain() {
+        let all = 6;
+        assert_eq!(pick_threads(&[(6, 1.00), (5, 1.01), (4, 1.015), (3, 0.9)], all), None, "inside the noise");
+        assert_eq!(pick_threads(&[(6, 1.00), (5, 1.03), (4, 1.08), (3, 1.05)], all), Some(4));
+        assert_eq!(pick_threads(&[(6, 1.00), (4, 1.0201)], all), Some(4));
+        assert_eq!(pick_threads(&[(4, 1.5), (3, 1.4)], all), None, "all cores did not measure: nothing to compare with");
+        assert_eq!(pick_threads(&[(6, 0.0), (4, 1.0)], all), None);
+        assert_eq!(pick_threads(&[(6, 1.0)], all), None);
+    }
+
+    #[test]
+    fn the_thread_pass_holds_the_winners_knobs_and_measures_all_cores_too() {
+        let mut winner = Knobs::default();
+        for (k, v) in [("chunk", 2048.0), ("mtp", 1.0), ("short", 32.0)] { winner.set(k, v); }
+        let wl = vec![Workload::new(128, 16, "prose"), Workload::new(512, 16, "prose")];
+        let base = vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; 2];
+        let seen = std::cell::RefCell::new(Vec::new());
+        // Decode is 20 % faster with 4 threads than with the other counts; prefill does not depend on them.
+        let mut measure = |k: &Knobs, w: &[Workload]| {
+            seen.borrow_mut().push((k.i("threads"), k.i("chunk"), k.i("mtp"), k.i("short")));
+            let d = if k.i("threads") == Some(4) { 24.0 } else { 20.0 };
+            Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: d, ..Default::default() }; w.len()])
+        };
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut measure), Some(4));
+        assert_eq!(seen.borrow().iter().map(|s| s.0).collect::<Vec<_>>(), [Some(6), Some(5), Some(4), Some(3)], "all cores first");
+        assert!(seen.borrow().iter().all(|s| (s.1, s.2, s.3) == (Some(2048), Some(1), Some(32))));
+        // Nothing to compare below 2 candidates, and no gain: no value.
+        assert_eq!(thread_pass(&[6], &winner, &wl, &base, &mut measure), None);
+        let mut flat = |_: &Knobs, w: &[Workload]| Ok(vec![Measurement { prefill_tok_s: 100.0, decode_tok_s: 20.0, ..Default::default() }; w.len()]);
+        assert_eq!(thread_pass(&[3, 4, 5, 6], &winner, &wl, &base, &mut flat), None);
+    }
+
+    #[test]
     fn knob_space_is_only_chunk_mtp_and_short() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         let main = build_space("qwen35moe", &s, true);
@@ -7837,6 +8355,8 @@ mod calibrate_cli_tests {
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "8192 splits no workload differently");
         s.pp = vec![6000];
         assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0, 8192.0]);
+        (s.pp, s.small_chunks) = (vec![512], true);
+        assert_eq!(build_space("qwen35moe", &s, true)[0].values, [1024.0, 2048.0, 4096.0], "a default that fails ties nothing");
     }
 
     #[test]
@@ -7883,6 +8403,22 @@ mod calibrate_cli_tests {
         assert!(space[0].values.iter().all(|&c| c <= 256.0), "{:?}", space[0].values);
     }
 
+    /// The prefill chunk each own forward really uses without a calibration file, and its own variable when one is
+    /// set. Process-wide env, so the test drives `own_chunk_with` instead of setting the variables.
+    #[test]
+    fn own_chunk_follows_each_forward_default_and_its_variable() {
+        let unset = |_: &str| None;
+        assert_eq!(["gemma4", "glm5-next", "deepseek41", "hy_v4_flash", "kolibri1", "gigachat4", "raon1", "inkling2_loop"]
+            .map(|a| own_chunk_with(a, unset)), [256, 512, 512, 1024, 1024, 1024, 256, 2048]);
+        // The variable each architecture reads, and only that one.
+        let (gemma, glm, ds) = (|k: &str| (k == "STRATA_G4_CHUNK").then_some(128),
+                                |k: &str| (k == "STRATA_GLM_CHUNK").then_some(768),
+                                |k: &str| (k == "STRATA_DS_CHUNK").then_some(2048));
+        assert_eq!([own_chunk_with("gemma4", gemma), own_chunk_with("glm5-next", gemma), own_chunk_with("hy_v4_flash", gemma)], [128, 512, 1024]);
+        assert_eq!([own_chunk_with("glm5-next", glm), own_chunk_with("gemma4", glm), own_chunk_with("kolibri1", glm)], [768, 256, 1024]);
+        assert_eq!([own_chunk_with("hy_v4_flash", ds), own_chunk_with("gemma4", ds), own_chunk_with("glm5-next", ds)], [2048, 256, 512]);
+    }
+
     /// Sampling flags take the ranges `serve` checks per request: out of them every reply would end in NaN logits.
     #[test]
     fn sampling_flags_are_range_checked() {
@@ -7890,6 +8426,23 @@ mod calibrate_cli_tests {
         let ok = |a: &str| Cli::try_parse_from(["rs", "generate", "--model", "m.gguf", "--prompt", "hi", a]).is_ok();
         assert!(ok("--repeat-penalty=1.1") && ok("--min-p=0.05") && ok("--presence-penalty=-1.5") && ok("--temp=0"));
         assert!(!ok("--repeat-penalty=0") && !ok("--min-p=5") && !ok("--top-p=0") && !ok("--temp=-1") && !ok("--temp=inf"));
+    }
+
+    /// The six sampling flags tell "not given" from a given value, so the GGUF's defaults can fill the gap; an
+    /// explicit `--temp 0` is still greedy over a GGUF that sets a temperature.
+    #[test]
+    fn sampling_flags_keep_not_given_apart_from_zero() {
+        use clap::Parser;
+        let engine = |a: &[&str]| -> super::Engine {
+            let mut args = vec!["rs", "chat", "--model", "m.gguf"];
+            args.extend_from_slice(a);
+            let Some(Cmd::Chat { engine, .. }) = Cli::try_parse_from(args).unwrap().cmd else { panic!("expected chat") };
+            engine
+        };
+        let e = engine(&[]);
+        assert_eq!((e.temp, e.top_k, e.top_p, e.min_p, e.repeat_penalty, e.penalty_last_n), (None, None, None, None, None, None));
+        let e = engine(&["--temp", "0", "--top-k", "0", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1", "--penalty-last-n", "0"]);
+        assert_eq!((e.temp, e.top_k, e.top_p, e.min_p, e.repeat_penalty, e.penalty_last_n), (Some(0.0), Some(0), Some(1.0), Some(0.0), Some(1.0), Some(0)));
     }
 
     #[test]
@@ -7957,6 +8510,10 @@ mod kv_type_tests {
     fn symmetric_flag_and_overrides() {
         assert_eq!(pair("f16", None, None), ("f16".into(), "f16".into()));
         assert_eq!(pair("turbo4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("4", None, None), ("turbo4".into(), "turbo4".into()));
+        assert_eq!(pair("3", None, None), ("turbo3".into(), "turbo3".into()));
+        assert_eq!(pair("2", None, None), ("turbo2".into(), "turbo2".into()));
+        assert_eq!(pair("4-3", None, None), ("turbo4".into(), "turbo3".into()));
         assert_eq!(pair("f16", Some("turbo4"), None), ("turbo4".into(), "f16".into()));
         assert_eq!(pair("f16", None, Some("q8")), ("f16".into(), "q8".into()));
     }
@@ -8052,6 +8609,28 @@ mod effort_levels_tests {
         assert_eq!(e("raon1", Template::Xml, None), ["none", "high"]);
     }
 
+    /// A video among the request's sources gets the ids `video_prompt` gives it, which follow mtmd: the text around the
+    /// stamps is tokenized apart from them. Needs a tokenizer (`STRATA_QWEN4`).
+    #[test]
+    fn media_prompt_lays_a_video_out_like_video_prompt() {
+        let Ok(path) = std::env::var("STRATA_QWEN4") else { eprintln!("skip: STRATA_QWEN4 unset"); return; };
+        let g = rusting_strata::gguf::Gguf::open(Path::new(&path)).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let stamps: Vec<String> = ["<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"].map(String::from).into();
+        let mark = rusting_strata::chat::IMAGE_MARK;
+        for (before, after) in [("<|im_start|>user\n", "\nWhat happens?<|im_end|>\n<|im_start|>assistant\n"), ("Describe it. ", " Thanks."), ("", "")] {
+            let want = vision::video::video_prompt(&tok, before, &stamps, after, &[(10, 8); 3]).unwrap();
+            let input = ImageInput { grids: vec![(10, 8); 3], embeddings: vec![], hashes: vec![] };
+            let got = build_media_prompt(&tok, &input, &[stamps.clone()], &format!("{before}{mark}{after}")).unwrap();
+            assert_eq!(got.ids, want.ids, "{before:?} {after:?}");
+        }
+        // An image beside it keeps its single span, and the order of the marks is the order of the sources.
+        let input = ImageInput { grids: vec![(4, 4), (10, 8), (10, 8), (10, 8)], embeddings: vec![], hashes: vec![] };
+        let p = build_media_prompt(&tok, &input, &[vec![], stamps.clone()], &format!("a{mark}b{mark}c")).unwrap();
+        assert_eq!(p.images.len(), 4);
+        assert_eq!(p.images.iter().map(|s| s.n_tokens()).collect::<Vec<_>>(), [16, 80, 80, 80]);
+    }
+
     #[test]
     fn image_cache_lru_keeps_multiple_contexts_and_evicts_oldest() {
         // Budget of 32 bytes = two 16-byte (4-f32) entries.
@@ -8073,120 +8652,376 @@ mod effort_levels_tests {
         assert_eq!(c.get(1).unwrap().0, (2, 2));
         assert_eq!(c.get(3).unwrap().0, (4, 4));
     }
+
+    #[test]
+    fn default_mtp_caps_partially_offloaded_moe_only_when_unset() {
+        assert_eq!(cap_default_mtp(7, false, false, true), 3);
+        assert_eq!(cap_default_mtp(4, false, false, true), 3);
+        assert_eq!(cap_default_mtp(2, false, false, true), 2);
+        assert_eq!(cap_default_mtp(7, true, false, true), 7);
+        assert_eq!(cap_default_mtp(7, false, true, true), 7);
+        assert_eq!(cap_default_mtp(7, false, false, false), 7);
+    }
 }
 
 #[cfg(test)]
-mod router_tests {
-    use super::*;
+mod prompt_cache_path_tests {
+    use super::{Cli, Cmd, prompt_cache_path};
     use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    fn assert_hashed_stratapc(path: &Path, dir: &Path, prefix: &str) {
+        assert_eq!(path.parent(), Some(dir));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let rest = name
+            .strip_prefix(&format!("{prefix}-"))
+            .and_then(|s| s.strip_suffix(".stratapc"))
+            .unwrap_or_else(|| panic!("unexpected cache filename: {name}"));
+        assert_eq!(rest.len(), 16, "expected 16-hex hash in {name}");
+        assert!(rest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "bad hash in {name}");
+    }
 
     #[test]
-    fn models_preset_parses_sections_defaults_and_applies_overrides() {
-        let dir = std::env::temp_dir().join(format!("strata-models-preset-{}", std::process::id()));
+    fn existing_directory_resolves_per_model_stratapc_files() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_cli_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let qwen4_path = dir.join("Qwen4-35B.gguf");
-        std::fs::write(&qwen4_path, b"GGUF").unwrap();
 
-        let text = "
-[*]
-kv = \"q8\"
-ctx = 65536
-max_tokens = 8192
+        let p1 = prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf"));
+        assert_hashed_stratapc(&p1, &dir, "Qwen3-8B-Q4_K_M");
+        assert_eq!(p1, prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")));
+        // Split-shard model strips -00001-of-00002 to match the server's model name.
+        let p2 = prompt_cache_path(&dir, Path::new("/models/Qwen4-35B-A3B-Q6_K-00001-of-00002.gguf"));
+        assert_hashed_stratapc(&p2, &dir, "Qwen4-35B-A3B-Q6_K");
+        // Empty / dot stems fall back safely instead of writing dotfiles or parent traversals.
+        let p3 = prompt_cache_path(&dir, Path::new("/models/.gguf"));
+        assert_hashed_stratapc(&p3, &dir, "model");
 
-[Qwen4-35B]
-alias = \"qwen4-chat\"
-ctx = 131072
-kv = \"q4\"
-reasoning_effort = \"high\"
-max_tokens = 16384
-";
-        let presets = ModelPresets::parse(text, &dir).unwrap();
-        let base = <Cli as Parser>::parse_from(["rustingstrata", "serve", "--gpu"]).cmd.and_then(|c| match c {
-            Cmd::Serve { engine, .. } => Some(engine),
-            _ => None,
-        }).unwrap();
-
-        let other_path = dir.join("Qwen3-Next.gguf");
-        let p_next = presets.get_for(&other_path, "Qwen3-Next").unwrap();
-        let e_next = p_next.apply(&base, &other_path).unwrap();
-        assert_eq!((e_next.ctx, e_next.kv.as_str(), p_next.max_tokens), (65536, "q8", Some(8192)));
-
-        let p_q4 = presets.get_for(&qwen4_path, "qwen4-chat").unwrap();
-        let e_q4 = p_q4.apply(&base, &qwen4_path).unwrap();
-        assert_eq!((e_q4.ctx, e_q4.kv.as_str(), e_q4.reasoning_effort.as_deref(), p_q4.max_tokens),
-            (131072, "q4", Some("high"), Some(16384)));
-        assert_eq!(presets.alias_for(&qwen4_path).as_deref(), Some("qwen4-chat"));
-
-        assert!(ModelPresets::parse("[bad]\nno_such_key = 1\n", &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resolve_offered_path_matches_alias_stem_prefix_and_case_insensitive() {
-        let dir = std::env::temp_dir().join(format!("strata-resolve-{}", std::process::id()));
-        let qnext = dir.join("Qwen3.8-Flash-Next-IQ3_XXS.gguf");
-        let q4 = dir.join("Qwen4-35B-A3B-00001-of-00002.gguf");
-        let list = vec![
-            ("Qwen3.8-Flash-Next-IQ3_XXS.gguf".into(), qnext.clone(), 100),
-            ("hf/unsloth/Qwen4/Qwen4-35B-A3B-00001-of-00002.gguf".into(), q4.clone(), 200),
-        ];
-        let presets = ModelPresets::parse("[Qwen4-35B-A3B]\nalias = \"qwen4-fast\"\n", &dir).unwrap();
-
-        assert_eq!(resolve_offered_path(&list, &presets, None, None, "qwen4-fast").as_ref(), Some(&q4));
-        assert_eq!(resolve_offered_path(&list, &presets, None, None, "Qwen4-35B-A3B").as_ref(), Some(&q4));
-        assert_eq!(resolve_offered_path(&list, &presets, None, None, "Qwen3.8-Flash-Next-IQ3_XXS").as_ref(), Some(&qnext));
-        assert_eq!(resolve_offered_path(&list, &presets, None, None, "strata/Qwen3.8-Flash-Next-IQ3_XXS").as_ref(), Some(&qnext));
-        assert_eq!(resolve_offered_path(&list, &presets, None, None, "qwen3.8-flash-next-iq3_xxs").as_ref(), Some(&qnext));
-        assert!(resolve_offered_path(&list, &presets, None, None, "unknown-model").is_none());
+    fn trailing_separator_selects_directory_mode_before_dir_exists() {
+        let non_existent = PathBuf::from(format!("/tmp/strata-nonexistent-pc-{}/", std::process::id()));
+        let resolved = prompt_cache_path(&non_existent, Path::new("/models/Gemma4-26B-Q6_K.gguf"));
+        assert_hashed_stratapc(&resolved, &non_existent, "Gemma4-26B-Q6_K");
     }
 
     #[test]
-    fn percent_decode_and_model_list_metadata_follow_aggregator_standards() {
-        assert_eq!(percent_decode("hf%2Forg%2FQwen4%20Test"), "hf/org/Qwen4 Test");
+    fn file_path_without_trailing_separator_stays_single_file() {
+        let file = PathBuf::from(format!("/tmp/strata-single-pc-{}.stratapc", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&file, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            file
+        );
+        let no_ext = PathBuf::from(format!("/tmp/strata-single-pc-{}", std::process::id()));
+        assert_eq!(
+            prompt_cache_path(&no_ext, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            no_ext
+        );
+    }
 
-        let dir = std::env::temp_dir().join(format!("strata-mlist-{}", std::process::id()));
+    #[test]
+    fn serve_cli_accepts_prompt_cache_directory() {
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
+        assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    #[test]
+    fn directory_mode_disambiguates_same_stem_across_directories_and_sanitizes_names() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_disambig_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // Write a tiny valid GGUF header with qwen35moe architecture and 262144 trained context.
-        let mut gguf = b"GGUF".to_vec();
-        gguf.extend(3u32.to_le_bytes());
-        gguf.extend(0u64.to_le_bytes());
-        gguf.extend(3u64.to_le_bytes());
-        let push_str = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
-        push_str(&mut gguf, "general.architecture"); gguf.extend(8u32.to_le_bytes()); push_str(&mut gguf, "qwen35moe");
-        push_str(&mut gguf, "qwen35moe.context_length"); gguf.extend(4u32.to_le_bytes()); gguf.extend(262144u32.to_le_bytes());
-        push_str(&mut gguf, "general.file_type"); gguf.extend(4u32.to_le_bytes()); gguf.extend(15u32.to_le_bytes()); // Q4_K_M
-        let model_path = dir.join("Qwen3.5-35B.gguf");
-        std::fs::write(&model_path, &gguf).unwrap();
+        let dir_a = dir.join("q4");
+        let dir_b = dir.join("q6");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
 
-        let base = <Cli as Parser>::parse_from(["rustingstrata", "serve", "--gpu", "--ctx", "65536"]).cmd.and_then(|c| match c {
-            Cmd::Serve { engine, .. } => Some(engine),
-            _ => None,
-        }).unwrap();
-        let presets = ModelPresets::default();
-        let cache = std::sync::Mutex::new(ModelMetaCache::default());
-        let state = serve::Stats::default();
-        let list = model_list_json(&state, 1000, true, &dir, None, &[], &presets, &cache, &base, None, true, Some(16384), &serde_json::Value::Null);
-        assert_eq!(list.len(), 1);
-        let item = &list[0];
-        assert_eq!(item["id"], "Qwen3.5-35B");
-        assert_eq!(item["context_length"], 65536);
-        assert_eq!(item["max_model_len"], 65536);
-        assert_eq!(item["max_output_tokens"], 16384);
-        assert_eq!(item["architecture"]["family"], "qwen35moe");
-        assert_eq!(item["architecture"]["quantization"], "Q4_K_M");
-        assert_eq!(item["status"]["value"], "unloaded");
-        assert_eq!(item["meta"]["n_ctx"], 65536);
-        assert_eq!(item["meta"]["n_ctx_train"], 262144);
-        assert_eq!(item["capabilities"]["tools"], true);
-        assert_eq!(item["capabilities"]["thinking"], true);
-        assert!(item["supported_parameters"].as_array().unwrap().iter().any(|v| v == "reasoning_effort"));
+        // Same stem in different directories must not collide (plain and split-shard).
+        let a = prompt_cache_path(&dir, Path::new("/models/a/Qwen.gguf"));
+        let b = prompt_cache_path(&dir, Path::new("/models/b/Qwen.gguf"));
+        assert_ne!(a, b);
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with("Qwen-"));
+        assert!(a.file_name().unwrap().to_str().unwrap().ends_with(".stratapc"));
 
-        // Non-admin customer key sees empty list when no model is loaded.
-        let cust = model_list_json(&state, 1000, false, &dir, None, &[], &presets, &cache, &base, None, true, None, &serde_json::Value::Null);
-        assert!(cust.is_empty());
+        let s1 = prompt_cache_path(&dir, Path::new("/models/q4/Qwen4-00001-of-00002.gguf"));
+        let s2 = prompt_cache_path(&dir, Path::new("/models/q6/Qwen4-00001-of-00002.gguf"));
+        assert_ne!(s1, s2);
+        assert!(s1.file_name().unwrap().to_str().unwrap().starts_with("Qwen4-"));
+
+        // Equivalent paths to the same existing file resolve to the same cache file.
+        let real_model = dir_a.join("Qwen.gguf");
+        std::fs::write(&real_model, b"").unwrap();
+        let via_dotdot = dir_b.join("..").join("q4").join("Qwen.gguf");
+        assert_eq!(prompt_cache_path(&dir, &real_model), prompt_cache_path(&dir, &via_dotdot));
+
+        // Windows-invalid characters and long / multi-byte stems produce safe, bounded file names.
+        let weird = prompt_cache_path(&dir, Path::new("/models/bad:name*with?chars<1>2|3\"4.gguf"));
+        let weird_name = weird.file_name().unwrap().to_str().unwrap();
+        assert!(!weird_name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')));
+        assert!(weird_name.ends_with(".stratapc"));
+
+        let long_model = PathBuf::from(format!("/models/{}.gguf", "模型a".repeat(80)));
+        let long_path = prompt_cache_path(&dir, &long_model);
+        let long_name = long_path.file_name().unwrap().to_str().unwrap();
+        assert!(long_name.len() + ".tmp".len() <= 200, "filename too long: {} bytes", long_name.len());
+        assert!(long_name.ends_with(".stratapc"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod dockerignore_tests {
+    use std::path::{Component, Path, PathBuf};
+
+    struct IgnoreRule {
+        negated: bool,
+        pattern: String,
+    }
+
+    fn parse_dockerignore(text: &str) -> Vec<IgnoreRule> {
+        let mut rules = Vec::new();
+        for raw in text.lines() {
+            if raw.starts_with('#') {
+                continue;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, trimmed),
+            };
+            let normalized = rest
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_string();
+            if !normalized.is_empty() {
+                rules.push(IgnoreRule { negated, pattern: normalized });
+            }
+        }
+        rules
+    }
+
+    fn glob_match_segment(pat: &[char], text: &[char]) -> bool {
+        match (pat.first(), text.first()) {
+            (None, None) => true,
+            (Some('*'), _) => {
+                glob_match_segment(&pat[1..], text)
+                    || (!text.is_empty() && glob_match_segment(pat, &text[1..]))
+            }
+            (Some('?'), Some(_)) => glob_match_segment(&pat[1..], &text[1..]),
+            (Some(p), Some(t)) if p == t => glob_match_segment(&pat[1..], &text[1..]),
+            _ => false,
+        }
+    }
+
+    fn glob_match_segments(pat: &[&str], path: &[&str]) -> bool {
+        match (pat.first(), path.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => {
+                glob_match_segments(&pat[1..], path)
+                    || (!path.is_empty() && glob_match_segments(pat, &path[1..]))
+            }
+            (Some(&p), Some(&s)) => {
+                let pc: Vec<char> = p.chars().collect();
+                let sc: Vec<char> = s.chars().collect();
+                glob_match_segment(&pc, &sc) && glob_match_segments(&pat[1..], &path[1..])
+            }
+            _ => false,
+        }
+    }
+
+    fn rule_matches(pattern: &str, rel_path: &str) -> bool {
+        let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        glob_match_segments(&pat_segs, &path_segs)
+    }
+
+    /// Docker/Podman (`moby/patternmatcher`) rule evaluation: top-to-bottom, last matching rule wins,
+    /// matching either the path itself or an ancestor directory prefix.
+    fn is_dockerignored(rules: &[IgnoreRule], rel_path: &str) -> bool {
+        let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut ignored = false;
+        for rule in rules {
+            let mut matched = false;
+            let mut prefix = String::new();
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if rule_matches(&rule.pattern, &prefix) {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+
+    fn normalize_components(path: &Path) -> Option<Vec<String>> {
+        let mut stack: Vec<String> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    stack.pop()?;
+                }
+                Component::Normal(s) => stack.push(s.to_str()?.to_string()),
+                Component::RootDir | Component::Prefix(_) => {
+                    stack.clear();
+                }
+            }
+        }
+        Some(stack)
+    }
+
+    fn normalize_rel(root: &Path, path: &Path) -> Option<String> {
+        let root_segs = normalize_components(root)?;
+        let stack = normalize_components(path)?;
+        if stack.len() <= root_segs.len() || stack[..root_segs.len()] != root_segs[..] {
+            return None;
+        }
+        Some(stack[root_segs.len()..].join("/"))
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn extract_embedded_files(root: &Path) -> Vec<String> {
+        const MACROS: [&str; 2] = ["include_str!", "include_bytes!"];
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join("src"), &mut rs_files);
+        let mut found = Vec::new();
+        for file in rs_files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let dir = file.parent().unwrap();
+            for line in text.lines() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for mac in MACROS {
+                    let mut rest = line;
+                    while let Some(idx) = rest.find(mac) {
+                        rest = &rest[idx + mac.len()..];
+                        let after_ws = rest.trim_start();
+                        let Some(after_lparen) = after_ws.strip_prefix('(') else { continue };
+                        let Some(after_quote) = after_lparen.trim_start().strip_prefix('"') else {
+                            continue;
+                        };
+                        let Some(end_quote) = after_quote.find('"') else { continue };
+                        let rel = &after_quote[..end_quote];
+                        if let Some(norm) = normalize_rel(root, &dir.join(rel)) {
+                            found.push(norm);
+                        }
+                        rest = &after_quote[end_quote + 1..];
+                    }
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn dockerignore_matcher_respects_order_and_parent_directory_pruning() {
+        let bare_dir = parse_dockerignore("docs\n!docs/USAGE.md\n");
+        assert!(is_dockerignored(&bare_dir, "docs"), "bare 'docs' excludes the parent directory itself");
+
+        let wrong_order = parse_dockerignore("!docs/USAGE.md\ndocs/*\n");
+        assert!(is_dockerignored(&wrong_order, "docs/USAGE.md"), "later rule must win");
+
+        let scoped = parse_dockerignore("# comment\n.git\ndocs/*\n!docs/USAGE.md\n");
+        assert!(!is_dockerignored(&scoped, "docs"));
+        assert!(!is_dockerignored(&scoped, "docs/USAGE.md"));
+        assert!(is_dockerignored(&scoped, "docs/HOSTING.md"));
+        assert!(is_dockerignored(&scoped, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&scoped, ".git/HEAD"));
+    }
+
+    #[test]
+    fn dockerignore_keeps_all_embedded_build_files_and_excludes_other_docs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ignore_path = root.join(".dockerignore");
+        // Cargo.toml excludes .dockerignore from packaged crates, so skip only when absent.
+        let Ok(ignore_text) = std::fs::read_to_string(&ignore_path) else {
+            return;
+        };
+        let rules = parse_dockerignore(&ignore_text);
+        let embedded = extract_embedded_files(root);
+        assert!(embedded.iter().any(|p| p == "docs/USAGE.md"), "expected docs/USAGE.md in embedded files");
+        assert!(embedded.iter().any(|p| p == "src/calibrate.rs"), "expected src/calibrate.rs in embedded files");
+        assert!(embedded.iter().any(|p| p == "src/web/index.html"), "expected src/web/index.html in embedded files");
+
+        for rel in &embedded {
+            assert!(root.join(rel).is_file(), "embedded file {rel} missing on disk");
+            // Ensure neither the file nor any ancestor directory is excluded (guards directory pruning too).
+            let mut ancestor = String::new();
+            for seg in rel.split('/') {
+                if !ancestor.is_empty() {
+                    ancestor.push('/');
+                }
+                ancestor.push_str(seg);
+                assert!(
+                    !is_dockerignored(&rules, &ancestor),
+                    "embedded build input {rel:?} is excluded by .dockerignore at {ancestor:?}"
+                );
+            }
+        }
+
+        // Unrelated docs and build/VCS directories remain excluded from the Docker build context.
+        assert!(is_dockerignored(&rules, "docs/HOSTING.md"));
+        assert!(is_dockerignored(&rules, "docs/BENCHMARKS.md"));
+        assert!(is_dockerignored(&rules, "docs/parity/cross-backend.json"));
+        assert!(is_dockerignored(&rules, "target/release/rustingstrata"));
+        assert!(is_dockerignored(&rules, ".git/HEAD"));
+        assert!(is_dockerignored(&rules, ".github/workflows/ci.yml"));
+        assert!(is_dockerignored(&rules, "examples/ds_run.rs"));
+    }
+}
+
+#[cfg(test)]
+mod reply_cache_tests {
+    use super::{reply_keep_len, think_close_str};
+    use rusting_strata::chat::Template;
+
+    #[test]
+    fn only_keep_eos_when_it_ended_the_reply() {
+        let keep = |ids: &[u32], n, ended| reply_keep_len(ids, n, ended, |s| Ok(s.last() == Some(&88))).unwrap();
+        assert_eq!(keep(&[1, 2, 99], 2, true), 3);
+        assert_eq!(keep(&[1, 2, 3, 99, 4, 5], 3, true), 4);
+        assert_eq!(keep(&[1, 2, 3, 4, 5], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 88, 88, 4], 4, false), 2);
+        // EOS after a length limit, or just after a stop string, was never consumed.
+        assert_eq!(keep(&[1, 2, 3, 4, 99], 3, false), 3);
+        assert_eq!(keep(&[1, 2, 3, 99], 3, false), 3);
+    }
+
+    #[test]
+    fn forced_close_matches_template() {
+        // Template-aware thinking_budget close string.
+        assert_eq!(think_close_str(false, "hello"), "</think>");
+        assert_eq!(think_close_str(false, "hello\n"), "</think>");
+        assert_eq!(think_close_str(true, "hello"), "\n</think>\n\n");
+        assert_eq!(think_close_str(true, "hello\n"), "</think>\n\n");
+        assert!(!Template::Qwen4 { effort: None }.think_close_newlines());
+        assert!(Template::Xml.think_close_newlines());
     }
 }

@@ -713,6 +713,9 @@ pub struct ChatRequest {
     /// `chat_template_kwargs.preserve_thinking`; the server's `--preserve-thinking` when absent.
     pub preserve_thinking: Option<bool>,
     pub temperature: Option<f32>,
+    /// Temperature inside `<think>` / after `</think>` (OpenAI extension; overrides the server's flags).
+    pub think_temperature: Option<f32>,
+    pub answer_temperature: Option<f32>,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
@@ -805,8 +808,8 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     let reasoning_effort = match raw_effort {
         Value::Null => None,
-        // "off" is Qwen4's name for "none"; the other families know only "none".
-        Value::String(s) => Some(match s.trim() { "off" => "none", t => t }.to_string()),
+        // "off" is Qwen4's name for "none" (some agents send "false" or "disabled"); the other families know only "none".
+        Value::String(s) => Some(match s.trim() { "off" | "false" | "disabled" => "none", t => t }.to_string()),
         Value::Number(n) => {
             let f = n.as_f64().context("reasoning_effort must be a finite number")?;
             Some(if f == 0.0 { "0".into() } else { format!("{f}") })
@@ -827,7 +830,7 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
     };
     Ok(ChatRequest { messages, tools, tool_calls, max_tokens, stream: v["stream"].as_bool().unwrap_or(false), include_usage, think, reasoning_effort, thinking_budget,
         preserve_thinking: v["chat_template_kwargs"]["preserve_thinking"].as_bool(),
-        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
+        temperature: num("temperature", |f| f >= 0.0, "a number >= 0")?, think_temperature: num("think_temperature", |f| f >= 0.0, "a number >= 0")?, answer_temperature: num("answer_temperature", |f| f >= 0.0, "a number >= 0")?, top_k: int("top_k", 0)?.map(|n| n as usize),
         top_p: num("top_p", |f| f > 0.0 && f <= 1.0, "a number in (0, 1]")?,
         min_p: num("min_p", |f| (0.0..=1.0).contains(&f), "a number in [0, 1]")?,
         presence_penalty: num("presence_penalty", |f| (-2.0..=2.0).contains(&f), "a number in [-2, 2]")?,
@@ -862,12 +865,59 @@ impl ChatRequest {
     pub fn drop_sampling(&mut self) {
         (self.temperature, self.top_k, self.top_p, self.min_p, self.presence_penalty, self.frequency_penalty, self.repeat_penalty,
             self.penalty_last_n, self.dry_multiplier, self.dry_base, self.dry_allowed_length) = Default::default();
+        (self.think_temperature, self.answer_temperature) = Default::default();
     }
+
+    /// `serve --router`: forget the request's sampling fields for the flags (`temp`, `top_k`, ...) the router file set.
+    pub fn drop_sampling_of(&mut self, flags: &[String]) {
+        for f in flags {
+            match f.as_str() {
+                "temp" => self.temperature = None,
+                "think_temp" => self.think_temperature = None,
+                "answer_temp" => self.answer_temperature = None,
+                "top_k" => self.top_k = None,
+                "top_p" => self.top_p = None,
+                "min_p" => self.min_p = None,
+                "presence_penalty" => self.presence_penalty = None,
+                "frequency_penalty" => self.frequency_penalty = None,
+                "repeat_penalty" => self.repeat_penalty = None,
+                "penalty_last_n" => self.penalty_last_n = None,
+                "dry_multiplier" => self.dry_multiplier = None,
+                "dry_base" => self.dry_base = None,
+                "dry_allowed_length" => self.dry_allowed_length = None,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `GET /slots` as `who` may see it: an admin key (or no keys at all) gets every slot, a customer key only the
+/// slots it owns, so it cannot read another key's owner id or cached prompt length.
+pub fn slots_for(mut v: serde_json::Value, who: Option<&Who>) -> serde_json::Value {
+    if who.is_some_and(|w| w.admin) { return v; }
+    let id = who.map_or(u64::MAX, |w| w.id);
+    if let Some(a) = v["slots"].as_array_mut() { a.retain(|x| x["owner"].as_u64() == Some(id)); }
+    v
+}
+
+/// One slot's llama-server `/slots` record, published by the model thread into `Stats` so a connection thread can
+/// answer `GET /slots` without queueing behind an in-flight generation (gputaskman polls it; at `--parallel 1` the
+/// model thread is busy generating, so a `/slots` that enqueued would block until the reply finishes).
+#[derive(Clone, serde::Serialize)]
+pub struct SlotSnapshot {
+    pub id: usize,
+    pub n_ctx: usize,
+    pub is_processing: bool,
+    pub n_ctx_processed: usize,
+    pub n_cache_tokens: usize,
+    pub owner: u64,
+    pub search_start: u64,
+    pub n_evaluated_tokens: u64,
 }
 
 /// What the chat page's side panel shows about the server, kept by the request loop and answered by the reader
 /// threads (`GET /api/stats`), so it is current while a reply is generated or a model loads.
-#[derive(Clone, Default, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct Stats {
     /// The loaded model's name, or the one loading.
     pub model: Option<String>,
@@ -900,11 +950,27 @@ pub struct Stats {
     pub experts: Option<(u64, u64)>,
     pub drafts: Option<(u64, u64)>,
     /// Label for `drafts` (used for the unload summary of `Runner::Own` models).
-    #[serde(skip)]
     pub draft_kind: Option<&'static str>,
     /// Replies being generated, and their tokens so far.
     pub busy: usize,
     pub live_tokens: usize,
+    /// Every slot's llama-server record, published by the model thread (`publish_slots`) so a connection thread can
+    /// answer `GET /slots` from shared state without queueing behind an in-flight generation. `None` before a model
+    /// loads. Kept out of the `/api/stats` JSON (the panel reads `slots` for the count alone); only `/slots` reads it.
+    #[serde(skip)]
+    pub slot_list: Vec<SlotSnapshot>,
+    /// "idle", "loading" (a model loads), "reading" (a prompt prefills) or "generating" (a reply decodes).
+    pub state: &'static str,
+    /// Prompt tokens of the newest in-flight request, how many the model actually processed (prefix-cache hits
+    /// excluded), and its engine-measured mean prefill rate; 0.0 while unknown or idle.
+    pub live_prompt: usize,
+    pub live_prompt_read: usize,
+    pub live_prefill_tok_s: f64,
+    /// The engine's processed-token counter when the current prefill started (see `refresh_live`).
+    #[serde(skip)]
+    pub prefill_base: usize,
+    #[serde(skip)]
+    pub prefill_started: Option<std::time::Instant>,
     pub requests: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
@@ -1084,7 +1150,65 @@ mod usage_tests {
     }
 }
 
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            model: None, file: String::new(), loading: false, unloaded: false, backend: String::new(),
+            device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
+            vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
+            slot_list: Vec::new(),
+            state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+            prefill_base: 0, prefill_started: None,
+            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
+        }
+    }
+}
+
 impl Stats {
+    /// A request starts prefilling `prompt` tokens: `reading` from now, with the engine's processed-token counter
+    /// (which only counts chunks that reach the model, so prefix-cache hits are already excluded) as the origin.
+    pub fn start_prefill(&mut self, prompt: usize) {
+        self.state = "reading";
+        self.live_prompt = prompt;
+        self.live_prompt_read = 0;
+        self.live_prefill_tok_s = 0.0;
+        self.prefill_base = crate::term::prefilled_count();
+        self.prefill_started = Some(std::time::Instant::now());
+    }
+
+    /// The prompt is done: `processed` tokens reached the model in `secs`, and the reply starts decoding.
+    pub fn finish_prefill(&mut self, processed: usize, secs: f64) {
+        self.state = "generating";
+        self.live_prompt_read = processed.min(self.live_prompt);
+        self.live_prefill_tok_s = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
+        self.prefill_started = None;
+    }
+
+    /// The request loop calls this when a request ends: `busy` reaching zero leaves the server idle and clears the
+    /// per-request fields. With `--parallel` other requests may still be in flight, so they stay (the newest request's
+    /// values are the ones kept; `read` is the server-wide processed count, shared by concurrent prefills).
+    pub fn finish_request(&mut self) {
+        if self.busy != 0 { return; }
+        self.state = "idle";
+        self.live_tokens = 0;
+        self.live_prompt = 0;
+        self.live_prompt_read = 0;
+        self.live_prefill_tok_s = 0.0;
+        self.prefill_started = None;
+    }
+
+    /// Advance the live read count and mean prefill rate from the engine's processed-token counter, for a reader
+    /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
+    /// progress the engine already reports (`term::prefilled`) becomes visible.
+    pub fn refresh_live(&mut self) {
+        let Some(started) = self.prefill_started else { return };
+        if self.state != "reading" { return }
+        let read = crate::term::prefilled_count().saturating_sub(self.prefill_base).min(self.live_prompt);
+        let secs = started.elapsed().as_secs_f64();
+        self.live_prompt_read = read;
+        self.live_prefill_tok_s = if secs > 0.0 { read as f64 / secs } else { 0.0 };
+    }
+
     pub fn record(&mut self, l: Last) {
         self.requests += 1;
         self.prompt_tokens += l.prompt_tokens as u64;
@@ -1135,8 +1259,9 @@ impl Stats {
     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
     pub fn unload(&mut self, model: Option<String>) {
         let recent = std::mem::take(&mut self.recent);
-        *self = Stats { loading: model.is_some(), model, requests: self.requests, prompt_tokens: self.prompt_tokens,
-            cached_tokens: self.cached_tokens, completion_tokens: self.completion_tokens, recent, ..Default::default() };
+        *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
+            requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
+            completion_tokens: self.completion_tokens, recent, ..Default::default() };
     }
 }
 
@@ -1223,7 +1348,8 @@ pub fn detokenize(tok: &crate::tokenizer::Tokenizer, body: &[u8]) -> anyhow::Res
 /// An Anthropic Messages API request (`POST /v1/messages`, what Claude Code sends) as the OpenAI chat request
 /// `chat_request` reads: the system blocks become a system message, `tool_use` blocks tool calls, `tool_result`
 /// blocks tool messages, `thinking: {"type": "enabled"|"adaptive"}` / `{"type": "disabled"}` turns thinking on / off,
-/// and `output_config.effort` maps to `reasoning_effort`. Images and server tools are dropped.
+/// `output_config.effort` maps to `reasoning_effort`; user and `tool_result` image blocks keep their position alongside
+/// text; server tools are dropped.
 pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     let j: Json = serde_json::from_slice(body)?;
     let s = |x: &str| Json::Str(x.into());
@@ -1234,6 +1360,17 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
         Json::Arr(a) => a.iter().filter(|b| b.get("type").as_str() == Some("text")).filter_map(|b| b.get("text").as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
     };
+    let image_part = |b: &Json| {
+        let src = b.get("source");
+        let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
+            (src.get("type").as_str() == Some("base64")).then(|| {
+                format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
+            })
+        });
+        url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")).map(|url| {
+            obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))])
+        })
+    };
     let mut msgs = vec![];
     let sys = text(j.get("system"));
     if !sys.is_empty() { msgs.push(obj(vec![("role", s("system")), ("content", Json::Str(sys))])); }
@@ -1241,28 +1378,49 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
     for m in ms {
         let role = m.get("role").as_str().context("message without role")?;
         let blocks = match m.get("content") { Json::Str(t) => vec![obj(vec![("type", s("text")), ("text", s(t))])], Json::Arr(a) => a.clone(), _ => bail!("bad content") };
-        let (mut texts, mut calls, mut reasoning, mut images) = (vec![], vec![], String::new(), vec![]);
+        let (mut texts, mut parts, mut calls, mut reasoning) = (vec![], vec![], vec![], String::new());
         for b in &blocks {
             match (role, b.get("type").as_str().unwrap_or("")) {
-                (_, "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
-                (_, "image") => {
-                    let src = b.get("source");
-                    let url = src.get("url").as_str().map(str::to_owned).or_else(|| {
-                        (src.get("type").as_str() == Some("base64")).then(|| {
-                            format!("data:{};base64,{}", src.get("media_type").as_str().unwrap_or("image/png"), src.get("data").as_str().unwrap_or(""))
-                        })
-                    });
-                    if let Some(url) = url.filter(|u| !u.is_empty() && !u.ends_with(";base64,")) {
-                        images.push(obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", Json::Str(url))]))]));
-                    }
-                }
+                ("assistant", "text") => texts.push(b.get("text").as_str().unwrap_or("").to_string()),
+                (_, "text") => parts.push(obj(vec![("type", s("text")), ("text", s(b.get("text").as_str().unwrap_or("")))])),
+                ("assistant", "image") => {}
+                (_, "image") => if let Some(img) = image_part(b) { parts.push(img); }
                 ("assistant", "thinking") => reasoning += b.get("thinking").as_str().unwrap_or(""),
                 ("assistant", "tool_use") => calls.push(obj(vec![("id", b.get("id").clone()), ("type", s("function")),
                     ("function", obj(vec![("name", b.get("name").clone()), ("arguments", b.get("input").clone())]))])),
                 ("user", "tool_result") => {
-                    let mut c = text(b.get("content"));
-                    if matches!(b.get("is_error"), Json::Bool(true)) { c = format!("Error: {c}"); }
-                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", Json::Str(c))]));
+                    if !parts.is_empty() {
+                        msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(std::mem::take(&mut parts)))]));
+                    }
+                    let is_error = matches!(b.get("is_error"), Json::Bool(true));
+                    let mut res_parts = vec![];
+                    let mut has_image = false;
+                    if let Json::Arr(a) = b.get("content") {
+                        for p in a {
+                            match p.get("type").as_str().unwrap_or("") {
+                                "text" => if let Some(t) = p.get("text").as_str() { res_parts.push(Ok(t.to_string())); }
+                                "image" => if let Some(img) = image_part(p) { has_image = true; res_parts.push(Err(img)); }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let content = if has_image {
+                        if is_error {
+                            match res_parts.first_mut() {
+                                Some(Ok(t)) => *t = format!("Error: {t}"),
+                                _ => res_parts.insert(0, Ok("Error:".into())),
+                            }
+                        }
+                        Json::Arr(res_parts.into_iter().map(|p| match p {
+                            Ok(t) => obj(vec![("type", s("text")), ("text", Json::Str(t))]),
+                            Err(img) => img,
+                        }).collect())
+                    } else {
+                        let mut c = text(b.get("content"));
+                        if is_error { c = format!("Error: {c}"); }
+                        Json::Str(c)
+                    };
+                    msgs.push(obj(vec![("role", s("tool")), ("tool_call_id", b.get("tool_use_id").clone()), ("content", content)]));
                 }
                 _ => {}
             }
@@ -1272,10 +1430,8 @@ pub fn messages_body(body: &[u8]) -> anyhow::Result<Vec<u8>> {
             if !reasoning.is_empty() { a.push(("reasoning_content", Json::Str(reasoning))); }
             if !calls.is_empty() { a.push(("tool_calls", Json::Arr(calls))); }
             msgs.push(obj(a));
-        } else if !texts.is_empty() || !images.is_empty() {
-            let mut content: Vec<Json> = texts.into_iter().map(|t| obj(vec![("type", s("text")), ("text", Json::Str(t))])).collect();
-            content.extend(images);
-            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(content))]));
+        } else if !parts.is_empty() {
+            msgs.push(obj(vec![("role", s(role)), ("content", Json::Arr(parts))]));
         }
     }
     let mut out = vec![("messages", Json::Arr(msgs))];
@@ -1416,6 +1572,153 @@ mod messages_tests {
         let q2 = super::chat_request(&b2).unwrap();
         assert_eq!((q2.think, q2.reasoning_effort.as_deref()), (None, Some("xhigh")));
     }
+
+    /// Interleaved text and image blocks in Anthropic `user` messages keep their original order.
+    #[test]
+    fn user_messages_preserve_text_and_image_order() {
+        let anth = |b: &str| super::chat_request(&messages_body(b.as_bytes()).unwrap()).unwrap();
+        let mark = crate::chat::IMAGE_MARK;
+
+        // Standard Anthropic vision order: image first, question second.
+        let q = anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+            {"type":"text","text":"What is this?"}
+        ]}]}"#);
+        assert_eq!(q.messages[0].content, format!("{mark}\nWhat is this?"));
+        assert_eq!(q.messages[0].images, ["data:image/png;base64,AA=="]);
+
+        // Multi-image interleaved prompt: labels stay paired with their images; empty base64 is skipped.
+        let q = anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"text","text":"Before:"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":""}},
+            {"type":"text","text":"After:"},
+            {"type":"image","source":{"type":"url","url":"https://example.com/b.png"}}
+        ]}]}"#);
+        assert_eq!(q.messages[0].content, format!("Before:\n{mark}\nAfter:\n{mark}"));
+        assert_eq!(q.messages[0].images, ["data:image/png;base64,AA==", "https://example.com/b.png"]);
+    }
+
+    /// Anthropic `tool_result` blocks keep image blocks in order alongside text and `is_error`, while
+    /// text-only results remain plain strings and non-URL image sources are still rejected by `chat_request`.
+    #[test]
+    fn tool_result_preserves_images_and_error_prefix() {
+        let mark = crate::chat::IMAGE_MARK;
+
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"snap","input":{}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"text","text":"Screenshot:"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+                    {"type":"text","text":"Done"}
+                ]},
+                {"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[
+                    {"type":"text","text":"failed"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BB=="}}
+                ]},
+                {"type":"tool_result","tool_use_id":"t3","is_error":true,"content":[
+                    {"type":"image","source":{"type":"url","url":"https://example.com/err.png"}}
+                ]},
+                {"type":"tool_result","tool_use_id":"t4","is_error":true,"content":[
+                    {"type":"text","text":"plain"}
+                ]}
+            ]}
+        ]}"#;
+        let translated = messages_body(body.as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&translated).unwrap();
+        assert!(v["messages"][4]["content"].is_string(), "text-only tool_result stays a string");
+
+        let q = super::chat_request(&translated).unwrap();
+        assert_eq!(q.messages[1].role, "tool");
+        assert_eq!(q.messages[1].content, format!("Screenshot:\n{mark}\nDone"));
+        assert_eq!(q.messages[1].images, ["data:image/png;base64,AA=="]);
+
+        assert_eq!(q.messages[2].content, format!("Error: failed\n{mark}"));
+        assert_eq!(q.messages[2].images, ["data:image/jpeg;base64,BB=="]);
+
+        assert_eq!(q.messages[3].content, format!("Error:\n{mark}"));
+        assert_eq!(q.messages[3].images, ["https://example.com/err.png"]);
+
+        assert_eq!(q.messages[4].content, "Error: plain");
+        assert!(q.messages[4].images.is_empty());
+
+        // Rendered prompt preserves one IMAGE_MARK per image across tool responses.
+        let rendered = crate::chat::Template::Xml.render(&q.messages, &[], false, false, true);
+        let n_imgs: usize = q.messages.iter().map(|m| m.images.len()).sum();
+        assert_eq!((n_imgs, rendered.matches(mark).count()), (3, 3));
+
+        // Security boundary: a local file path inside a tool_result image is still rejected.
+        let bad = messages_body(br#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"url","url":"/etc/hostname"}}]}
+        ]}]}"#).unwrap();
+        assert!(super::chat_request(&bad).is_err());
+    }
+
+    /// Plain text-only `assistant` turns (string or text blocks, with no `tool_use` or `thinking`)
+    /// stay in the translated conversation history.
+    #[test]
+    fn text_only_assistant_turns_are_preserved() {
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":"plain string reply"},
+            {"role":"user","content":"second"},
+            {"role":"assistant","content":[{"type":"text","text":"line 1"},{"type":"text","text":"line 2"}]},
+            {"role":"user","content":"third"}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let summary: Vec<_> = q.messages.iter().map(|m| (m.role.as_str(), m.content.as_str(), m.calls.len(), m.reasoning.as_deref())).collect();
+        assert_eq!(summary, [
+            ("user", "first", 0, None),
+            ("assistant", "plain string reply", 0, None),
+            ("user", "second", 0, None),
+            ("assistant", "line 1\nline 2", 0, None),
+            ("user", "third", 0, None),
+        ]);
+    }
+
+    /// A `user` turn mixing `tool_result` with surrounding text/image blocks preserves exact order.
+    #[test]
+    fn mixed_user_tool_result_preserves_surrounding_text_and_image_order() {
+        let mark = crate::chat::IMAGE_MARK;
+        let body = r#"{"model":"m","max_tokens":8,"messages":[
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"t1","name":"snap","input":{}},
+                {"type":"tool_use","id":"t2","name":"check","input":{}}
+            ]},
+            {"role":"user","content":[
+                {"type":"text","text":"Before:"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},
+                {"type":"tool_result","tool_use_id":"t1","content":[
+                    {"type":"text","text":"Tool shot:"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"BB=="}}
+                ]},
+                {"type":"text","text":"Between"},
+                {"type":"tool_result","tool_use_id":"t2","content":"ok"},
+                {"type":"image","source":{"type":"url","url":"https://example.com/c.png"}},
+                {"type":"text","text":"After"}
+            ]}
+        ]}"#;
+        let q = super::chat_request(&messages_body(body.as_bytes()).unwrap()).unwrap();
+        let roles_and_text: Vec<_> = q.messages.iter().skip(1).map(|m| (m.role.as_str(), m.content.as_str())).collect();
+        assert_eq!(roles_and_text, [
+            ("user", format!("Before:\n{mark}").as_str()),
+            ("tool", format!("Tool shot:\n{mark}").as_str()),
+            ("user", "Between"),
+            ("tool", "ok"),
+            ("user", format!("{mark}\nAfter").as_str()),
+        ]);
+        let images: Vec<&str> = q.messages.iter().flat_map(|m| m.images.iter().map(String::as_str)).collect();
+        assert_eq!(images, ["data:image/png;base64,AA==", "data:image/png;base64,BB==", "https://example.com/c.png"]);
+        let rendered = crate::chat::Template::Xml.render(&q.messages, &[], false, false, true);
+        assert_eq!(rendered.matches(mark).count(), 3);
+        let p_before = rendered.find("Before:").unwrap();
+        let p_tool1 = rendered.find("Tool shot:").unwrap();
+        let p_between = rendered.find("Between").unwrap();
+        let p_tool2 = rendered.find("<tool_response>\nok\n</tool_response>").unwrap();
+        let p_after = rendered.find("After").unwrap();
+        assert!(p_before < p_tool1 && p_tool1 < p_between && p_between < p_tool2 && p_tool2 < p_after);
+    }
 }
 
 #[cfg(test)]
@@ -1430,6 +1733,64 @@ mod stats_tests {
         assert!(serde_json::to_value(&s).unwrap().get("efforts").is_none());
     }
 
+    /// The live fields follow a request: reading while the prompt prefills, generating while it decodes, idle after.
+    #[test]
+    fn live_state_transitions() {
+        let mut s = Stats::default();
+        assert_eq!(s.state, "idle");
+        assert_eq!((s.live_prompt, s.live_prompt_read), (0, 0));
+        s.start_prefill(1500);
+        assert_eq!(s.state, "reading");
+        assert_eq!((s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), (1500, 0, 0.0));
+        s.finish_prefill(1200, 2.0);
+        assert_eq!(s.state, "generating");
+        assert_eq!(s.live_prompt_read, 1200);
+        assert!((s.live_prefill_tok_s - 600.0).abs() < 1e-9);
+        s.busy = 0;
+        s.live_tokens = 120;
+        s.finish_request();
+        assert_eq!((s.state, s.live_tokens, s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), ("idle", 0, 0, 0, 0.0));
+    }
+
+    /// Finishing one request under `--parallel` leaves the newest in-flight request's live fields alone.
+    #[test]
+    fn finish_request_keeps_live_values_while_others_are_busy() {
+        let mut s = Stats::default();
+        s.start_prefill(800);
+        s.finish_prefill(800, 1.0);
+        s.busy = 1;
+        s.finish_request();
+        assert_eq!(s.state, "generating");
+        assert_eq!(s.live_prompt_read, 800);
+        s.busy = 0;
+        s.finish_request();
+        assert_eq!(s.state, "idle");
+    }
+
+    /// `state` and the live fields are in the JSON, and `draft_kind` names the speculative drafter.
+    #[test]
+    fn live_fields_and_draft_kind_serialize() {
+        let mut s = Stats::default();
+        s.draft_kind = Some("mtp");
+        s.start_prefill(2048);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["state"], "reading");
+        assert_eq!(v["live_prompt"], 2048);
+        assert_eq!(v["live_prompt_read"], 0);
+        assert_eq!(v["live_prefill_tok_s"], 0.0);
+        assert_eq!(v["draft_kind"], "mtp");
+    }
+
+    /// A model becoming "loading" shows as `state: "loading"`, and unloading it returns to idle.
+    #[test]
+    fn unload_marks_loading() {
+        let mut s = Stats::default();
+        s.unload(Some("m".into()));
+        assert_eq!((s.state, s.loading), ("loading", true));
+        s.unload(None);
+        assert_eq!((s.state, s.loading), ("idle", false));
+    }
+
     /// `unload` rebuilds the stats from defaults: a freed model takes its `reasoning_effort` levels with it.
     #[test]
     fn unload_clears_efforts() {
@@ -1437,5 +1798,16 @@ mod stats_tests {
         s.efforts = vec!["none".into(), "low".into()];
         s.unload(None);
         assert!(s.efforts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod phase_request_tests {
+    #[test]
+    fn chat_request_parses_phase_temperatures() {
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}],"think_temperature":0.9,"answer_temperature":0.6}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (Some(0.9), Some(0.6)));
+        let q = crate::serve::chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!((q.think_temperature, q.answer_temperature), (None, None));
     }
 }

@@ -112,12 +112,21 @@ impl VisionProjector {
     /// Run the encoder. Returns `nx * ny` rows of `projection_dim` features in row-major token order.
     pub fn encode(&self, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
         match self.model.cfg.kind {
-            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img),
+            ProjectorKind::Qwen3Vl => encode_qwen3vl(self, img, None),
             ProjectorKind::Gemma4V => encode_gemma4v(self, img),
             ProjectorKind::Gemma4Uv => encode_gemma4uv(self, img),
             ProjectorKind::Inkling2V => encode_inkling2v(self, img),
             ProjectorKind::Glm4V => bail!("GLM-4V projectors are not implemented yet"),
         }
+    }
+
+    /// Encode two frames as one Qwen3-VL video group: `f0` goes through `v.patch_embd.weight`, `f1` through
+    /// `v.patch_embd.weight.1`. Both frames must be the same size.
+    pub fn encode_pair(&self, f0: &PreprocessedImage, f1: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(self.model.cfg.kind == ProjectorKind::Qwen3Vl, "video pairs need a qwen3vl_merger projector");
+        anyhow::ensure!(f0.width == f1.width && f0.height == f1.height,
+            "video frames differ in size: {}x{} vs {}x{}", f0.width, f0.height, f1.width, f1.height);
+        encode_qwen3vl(self, f0, Some(f1))
     }
 }
 
@@ -132,19 +141,19 @@ fn merge_shape(c: &ClipConfig, img: &PreprocessedImage) -> anyhow::Result<(usize
     Ok((nx, ny, mx, my))
 }
 
-/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
-/// then the `mm.0`/`mm.2` merger.
-fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Result<Vec<Vec<f32>>> {
+/// Qwen3-VL patch convolution: `[n_patches][n_embd]` rows in raster order, before position embeddings.
+/// `w0` reads `f0` and `w1` reads `f1`; without `f1` both read `f0`, which is the still-image path
+/// (`dot(w0, patch) + dot(w1, patch) + bias`). A video pair instead puts its other frame under `w1`.
+pub fn qwen3vl_patch_embed(p: &VisionProjector, f0: &PreprocessedImage, f1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<f32>> {
     let c = &p.model.cfg;
-    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
-    let m = c.n_merge;
-    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let (n_patches_x, n_patches_y, _, _) = merge_shape(c, f0)?;
+    let f1 = f1.unwrap_or(f0);
+    anyhow::ensure!(f0.width == f1.width && f0.height == f1.height, "qwen3vl patch embed: frames differ in size");
     let n_patches = n_patches_x * n_patches_y;
-    let n_merged = mx * my;
     let n_embd = c.n_embd;
     let patch_area = c.patch_size * c.patch_size * 3;
 
-    // 1. patch convolution. `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
+    // `v.patch_embd.weight` is [kx, ky, c, out]; flatten it to [out][kx,ky,c].
     let w0 = rows_f32(&p.model.tensor_as("v.patch_embd.weight", Some(patch_area))?);
     let w1 = rows_f32(&p.model.tensor_as("v.patch_embd.weight.1", Some(patch_area))?);
     let bias = p.model.tensor("v.patch_embd.bias")?;
@@ -154,20 +163,41 @@ fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage) -> anyhow::Resul
     x.par_chunks_mut(n_embd).enumerate().for_each(|(q, xs)| {
         let px = q % n_patches_x;
         let py = q / n_patches_x;
-        let mut patch = vec![0f32; patch_area];
-        for ky in 0..c.patch_size {
-            for kx in 0..c.patch_size {
-                for ch in 0..3 {
-                    let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
-                    patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+        let gather = |img: &PreprocessedImage, patch: &mut [f32]| {
+            for ky in 0..c.patch_size {
+                for kx in 0..c.patch_size {
+                    for ch in 0..3 {
+                        let idx = ((py * c.patch_size + ky) * img.width + px * c.patch_size + kx) * 3 + ch;
+                        patch[kx + c.patch_size * ky + c.patch_size * c.patch_size * ch] = img.rgb[idx];
+                    }
                 }
             }
-        }
+        };
+        let mut patch0 = vec![0f32; patch_area];
+        let mut patch1 = vec![0f32; patch_area];
+        gather(f0, &mut patch0);
+        gather(f1, &mut patch1);
         for (o, (r0, r1)) in w0.chunks_exact(patch_area).zip(w1.chunks_exact(patch_area)).enumerate() {
-            let v = crate::weights::dot(r0, &patch) + crate::weights::dot(r1, &patch);
+            let v = crate::weights::dot(r0, &patch0) + crate::weights::dot(r1, &patch1);
             xs[o] = v + patch_bias[o];
         }
     });
+    Ok(x)
+}
+
+/// Qwen3-VL: two summed patch convs, resized learned position embedding, 2x2 patch reorder before the ViT,
+/// then the `mm.0`/`mm.2` merger.
+fn encode_qwen3vl(p: &VisionProjector, img: &PreprocessedImage, img1: Option<&PreprocessedImage>) -> anyhow::Result<Vec<Vec<f32>>> {
+    let c = &p.model.cfg;
+    anyhow::ensure!(c.n_merge > 0, "clip: spatial_merge_size is 0");
+    let m = c.n_merge;
+    let (n_patches_x, n_patches_y, mx, my) = merge_shape(c, img)?;
+    let n_patches = n_patches_x * n_patches_y;
+    let n_merged = mx * my;
+    let n_embd = c.n_embd;
+
+    // 1. patch convolution.
+    let mut x = qwen3vl_patch_embed(p, img, img1)?;
 
     // 2. learned 2-D position embedding, resized from 48x48 to the actual patch grid.
     let pos = p.model.to_f32("v.position_embd.weight")?;
@@ -765,25 +795,33 @@ fn add_bias_rows(out: &mut [f32], bias: &Tensor, cols: usize) {
     });
 }
 
-/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind and device. Unset: the CPU.
-static GPU_AT: Mutex<Option<(Option<String>, usize)>> = Mutex::new(None);
-/// Lock-free flag matching `GPU_AT.is_some()`, so `gpu_enabled()` stays cheap.
-static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
-/// The backend, opened at the first image (`Some(None)`: it did not open). Encodes take turns on it.
-static GPU: Mutex<Option<Option<Box<dyn Backend>>>> = Mutex::new(None);
+/// The GPU the encoders run their matmuls and attention on (`--gpu`): backend kind, device and the VRAM that device
+/// keeps free (`--vram-margin`, in bytes for that device), plus the opened backend (`Some(None)`: it did not open).
+struct VisionGpu {
+    at: Option<(Option<String>, usize, usize)>,
+    backend: Option<Option<Box<dyn Backend>>>,
+}
 
-/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan). `STRATA_VISION_CPU` keeps the CPU.
-/// Can be called repeatedly (e.g. on `/api/load`); changes to `(kind, device)` discard the cached backend handle.
-pub fn use_gpu(kind: Option<String>, device: usize) {
-    if std::env::var_os("STRATA_VISION_CPU").is_some() { return; }
-    let next = (kind, device);
-    let mut at = GPU_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let changed = at.as_ref() != Some(&next);
-    *at = Some(next);
-    GPU_ENABLED.store(true, Relaxed);
-    drop(at);
-    if changed {
-        *GPU.lock().unwrap_or_else(|e| e.into_inner()) = None;
+static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The target and backend, opened at the first image. Encodes take turns on it.
+static GPU: Mutex<VisionGpu> = Mutex::new(VisionGpu { at: None, backend: None });
+
+fn apply_use_gpu<B>(at: &mut Option<(Option<String>, usize, usize)>, backend: &mut Option<Option<B>>, kind: Option<String>, device: usize, margin: usize) {
+    if at.as_ref().is_some_and(|(k, d, _)| *k != kind || *d != device) {
+        *backend = None;
+    }
+    *at = Some((kind, device, margin));
+}
+
+/// Run the encoders on GPU `device` of backend `kind` (`None`: CUDA, else Vulkan), keeping `margin` bytes of its VRAM
+/// free as the rest of the run does (`Backend::set_vram_margin`). `STRATA_VISION_CPU` keeps the CPU. May be called
+/// again on `/api/load` when `device` or `vram_margin` changes.
+pub fn use_gpu(kind: Option<String>, device: usize, margin: usize) {
+    if std::env::var_os("STRATA_VISION_CPU").is_none() {
+        let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let VisionGpu { at, backend } = &mut *g;
+        apply_use_gpu(at, backend, kind, device, margin);
+        GPU_ENABLED.store(true, Relaxed);
     }
 }
 
@@ -821,21 +859,25 @@ fn gpu_failure<B>(backend: &mut Option<B>, off: &AtomicBool, error: &anyhow::Err
 /// failure sets `off` so an unsupported shape/kernel stays on the CPU; transient OOMs can retry once VRAM is free.
 fn on_gpu<T>(off: &AtomicBool, f: impl FnOnce(&dyn Backend) -> anyhow::Result<T>) -> Option<T> {
     if !GPU_ENABLED.load(Relaxed) || off.load(Relaxed) { return None; }
-    let (kind, device) = GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        match crate::backend::open(kind.as_deref(), device) {
-            Ok(b) => *g = Some(Some(b)),
+    let VisionGpu { at, backend } = &mut *g;
+    let (kind, device, margin) = at.as_ref()?;
+    if backend.is_none() {
+        match crate::backend::open(kind.as_deref(), *device) {
+            Ok(b) => *backend = Some(Some(b)),
             Err(e) => {
                 crate::say!("vision: no GPU ({e:#}), images encode on the CPU");
-                if !is_oom_error(&e) { *g = Some(None); }
+                if !is_oom_error(&e) { *backend = Some(None); }
                 return None;
             }
         }
     }
-    let b = g.as_ref()?.as_deref()?;
+    let b = backend.as_ref()?.as_deref()?;
+    // Every buffer of the encoder keeps the run's `--vram-margin` free, as the rest of the model does. 0 (no margin)
+    // leaves the backend as it was.
+    b.set_vram_margin(*margin);
     f(b).inspect_err(|e| {
-        gpu_failure(&mut *g, off, e);
+        gpu_failure(backend, off, e);
         crate::say!("vision: {e:#}; that part runs on the CPU");
     }).ok()
 }
@@ -1051,6 +1093,32 @@ mod tests {
     }
 
     #[test]
+    fn use_gpu_updates_margin_and_resets_backend_on_target_change() {
+        let mut at = None;
+        let mut backend: Option<Option<u32>> = None;
+        apply_use_gpu(&mut at, &mut backend, None, 0, 512 << 20);
+        assert_eq!(at, Some((None, 0, 512 << 20)));
+        assert_eq!(backend, None);
+
+        // Updating only the margin keeps the already-opened backend handle so `on_gpu` applies the new margin.
+        backend = Some(Some(42));
+        apply_use_gpu(&mut at, &mut backend, None, 0, 256 << 20);
+        assert_eq!(at, Some((None, 0, 256 << 20)));
+        assert_eq!(backend, Some(Some(42)));
+
+        // Switching GPU device discards the cached backend (so the new device is opened on next encode).
+        apply_use_gpu(&mut at, &mut backend, None, 1, 1024 << 20);
+        assert_eq!(at, Some((None, 1, 1024 << 20)));
+        assert_eq!(backend, None);
+
+        // Switching backend kind also discards a cached backend (including a prior `Some(None)` open failure).
+        backend = Some(None);
+        apply_use_gpu(&mut at, &mut backend, Some("vulkan".into()), 1, 0);
+        assert_eq!(at, Some((Some("vulkan".into()), 1, 0)));
+        assert_eq!(backend, None);
+    }
+
+    #[test]
     fn allocation_failures_discard_backend_for_retry() {
         let off = AtomicBool::new(false);
         let vk_oom = anyhow::Error::from(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).context("allocate buffer");
@@ -1094,22 +1162,6 @@ mod tests {
         }
         let max_err = got.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(max_err < 1e-5, "max_err = {max_err}");
-    }
-
-    #[test]
-    fn use_gpu_updates_target_and_resets_cached_handle_on_change() {
-        let _guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
-        drop(_guard);
-        use_gpu(Some("cuda".into()), 0);
-        assert!(gpu_enabled());
-        assert_eq!(GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone(), Some((Some("cuda".into()), 0)));
-        *GPU.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
-        // Same target keeps cached slot intact; changing device clears it so the new GPU opens.
-        use_gpu(Some("cuda".into()), 0);
-        assert!(GPU.lock().unwrap_or_else(|e| e.into_inner()).is_some());
-        use_gpu(Some("cuda".into()), 1);
-        assert_eq!(GPU_AT.lock().unwrap_or_else(|e| e.into_inner()).clone(), Some((Some("cuda".into()), 1)));
-        assert!(GPU.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }
 

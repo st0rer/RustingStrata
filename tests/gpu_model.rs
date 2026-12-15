@@ -139,6 +139,37 @@ fn draft_matches_reference(m: &Model, tok: &Tokenizer) {
     }
 }
 
+/// The draft after a batched prefill matches `Model::mtp_step` stepped over the same prompt: the prefill fills the
+/// draft block's K/V itself (plain in a rotated dense file, see `config::Hadamard`). The CPU side pairs each prompt
+/// token with its own hidden state before it, and the final draft gets the GPU's last hidden state.
+#[test]
+fn mtp_draft_after_prefill_matches_reference() {
+    use rusting_strata::model::Mtp;
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    if m.cfg.n_nextn == 0 { eprintln!("SKIP: no nextn layer"); return }
+    let ids = Tokenizer::from_gguf(&g).unwrap().encode("The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 64, usize::MAX / 2, 1).unwrap();
+        gm.short = 0; // the chunked prefill, not `step_all`
+        let next = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let hid = gm.hidden().unwrap();
+        let got = gm.mtp_draft(next, 0).unwrap();
+        let (mut st, mut mtp, mut prev) = (State::new(&m.cfg), Mtp::default(), None);
+        for &t in &ids {
+            let (_, x) = m.step_h(&mut st, t);
+            if let Some(h) = prev.replace(x) { m.mtp_step(&mut mtp, &h, t); }
+        }
+        let want = m.mtp_step(&mut mtp, &hid, next).0;
+        let range = want.iter().fold(f32::MIN, |a, &b| a.max(b)) - want.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let diff = got.iter().zip(&want).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("{bk}: {} prompt tokens, draft {} vs {}, max |dlogit| {diff:.4} (range {range:.2})", ids.len(), ops::argmax(&got), ops::argmax(&want));
+        assert!(ops::argmax(&got) == ops::argmax(&want) && diff <= 0.05 * range, "{bk}: the draft after prefill differs");
+    }
+}
+
 /// `verify` on several tokens matches the same tokens stepped one by one after `restore_state`, and the restored
 /// state replays bit for bit (rollback for rejected drafts).
 #[test]
@@ -295,6 +326,46 @@ fn qwen4_image_prompt_after_cached_system_prompts() {
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "{bk}");
         assert!(diff < 1e-2, "{bk}: {diff}");
         gm.prefill_cached(&[&b[..], &user].concat(), b.len(), b.len()).unwrap();
+    }
+}
+
+/// An image prompt sets the MTP head aside while its rows run. That drops the states whose buffers the head's
+/// absence changes, but it used to drop **every parked state in the process**, so one conversation sending an image
+/// emptied the prefix cache of every other conversation on the server. A state whose buffers no longer fit is now
+/// skipped rather than chosen and restored, and stays parked for the text prompt whose shape does fit: the prompt
+/// that follows an image reuses the prefix its own conversation parked before it.
+#[test]
+fn qwen4_an_image_prompt_keeps_another_conversations_parked_state() {
+    let _gpu = common::gpu_lock();
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let enc = |s: &str| tok.encode(s).unwrap();
+    let sys = enc("<|im_start|>system\nYou are a tutor.<|im_end|>\n");
+    let ask_a = enc("<|im_start|>user\nTell me about rivers.<|im_end|>\n<|im_start|>assistant\n");
+    let ask_b = enc("<|im_start|>user\nTell me about mountains.<|im_end|>\n<|im_start|>assistant\n");
+    let more = enc("<|im_start|>user\nAnd one line more.<|im_end|>\n<|im_start|>assistant\n");
+    // Conversation A's parked prefix, and the turn that parks it.
+    let a_keep = [&sys[..], &ask_a[..]].concat();
+    let a_tokens = [&a_keep[..], &more[..]].concat();
+    let b_keep = [&sys[..], &ask_b[..]].concat();
+    let b_tokens = [&b_keep[..], &more[..]].concat();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 16, 512 << 20, 1).unwrap();
+        gm.adapt_every = 0;
+        gm.cache_ram = 1 << 30;
+        // A saves its prefix, then a different prompt parks it (`cache_begin` parks the state it does not continue).
+        gm.prefill_cached(&a_tokens, sys.len(), a_keep.len()).unwrap();
+        gm.prefill_cached(&b_tokens, sys.len(), b_keep.len()).unwrap();
+        // Another conversation sends an image: the head goes aside for its rows.
+        let prompt = rusting_strata::vision::Prompt { ids: b_tokens.clone(), positions: (0..b_tokens.len() as i32).map(|i| [i; 4]).collect(),
+            images: vec![], next_position: b_tokens.len() as i32 };
+        gm.prefill_image_with(&prompt, &[], &[], b_keep.len(), &mut |_| Ok(())).unwrap();
+        // A's next turn takes the head back and reuses A's prefix: the image dropped nothing of A's.
+        let (_, reused) = gm.prefill_cached(&a_tokens, sys.len(), a_keep.len()).unwrap();
+        eprintln!("{bk}: reused {reused} of {} after another conversation's image prompt", a_keep.len());
+        assert_eq!(reused, a_keep.len(), "{bk}: the parked prefix survived another conversation's image prompt");
     }
 }
 
@@ -503,7 +574,7 @@ fn hybrid_spec_matches_greedy() {
         let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
         let (mut hybrid, mut row) = (vec![], 0);
         while hybrid.len() < n {
-            let (toks, nx, r) = gm.hybrid_spec_step(t, row, usize::MAX, &mut ops::Sampler::greedy()).unwrap();
+            let (toks, nx, r) = gm.hybrid_spec_step(t, row, &mut ops::Sampler::greedy()).unwrap();
             (t, row) = (nx, r);
             hybrid.extend(toks);
         }
@@ -1529,5 +1600,41 @@ fn gpu_lora_matches_cpu_reference() {
                 assert!(ed < 0.35 * effect, "{bk} {what}: delta off by {ed}, effect {effect}");
             }
         }
+    }
+}
+
+/// STRATA_QWEN4_DFLASH2 points to the converted companion GGUF.
+#[test]
+fn qwen4_dflash2_matches_greedy() {
+    let _gpu = common::gpu_lock();
+    let Some(path) = std::env::var_os("STRATA_QWEN4_DFLASH2") else { return };
+    let Some(p) = common::qwen4_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let aux = Gguf::open(std::path::Path::new(&path)).unwrap();
+    let m = Model::load_with_aux(&g, Some(&aux), &[]).unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("Write a Rust function that sorts an array of integers.\n```rust\nfn sort").unwrap();
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&m, gpu, 256, 16, 1024 << 20, 3).unwrap();
+        assert!(gm.has_dflash());
+        gm.adapt_every = 0;
+        gm.short = 0;
+        let mut t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let mut plain = Vec::new();
+        for _ in 0..48 {
+            plain.push(t);
+            t = gm.step_greedy(t).unwrap();
+        }
+        gm.reset().unwrap();
+        t = ops::argmax(&gm.prefill(&ids).unwrap()) as u32;
+        let mut spec = Vec::new();
+        while spec.len() < plain.len() {
+            let (block, next, _) = gm.dflash_spec_step(t, &mut ops::Sampler::greedy()).unwrap();
+            spec.extend(block);
+            t = next;
+        }
+        eprintln!("{bk} DFlash2 accepted {}/{}", gm.drafts.1, gm.drafts.0);
+        assert!(gm.drafts.1 > 0);
+        assert_eq!(&spec[..plain.len()], plain, "{bk}");
     }
 }

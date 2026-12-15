@@ -1,27 +1,152 @@
-use rusting_strata::chat::{Hold, Json, Msg, Template};
+use rusting_strata::chat::{Hold, Jinja, Json, Msg, Template};
 use rusting_strata::serve::{Deadline, Keys, Who, chat_request, host_ok, hub_models, key_ok, list_models, messages_body, models, read_request};
 
-/// Every request in tests/fixtures/chat renders byte-identical to llama.cpp's Jinja rendering of the model's own
-/// template (tools/gen_chat_fixtures.py); a request llama.cpp rejects must be rejected too.
+/// Requests in tests/fixtures/chat match llama.cpp's Jinja rendering (tools/gen_chat_fixtures.py), apart from the
+/// intentional preservation cases below; a request llama.cpp rejects must be rejected too.
 #[test]
 fn prompts_match_llama_cpp() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
     let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
     // Json keeps key order, which the prompt depends on (serde_json's map sorts keys).
     let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
-    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next"] {
+    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next", "minicpm5"] {
         let tpl = Template::detect(Some(&read(&format!("{name}.jinja"))));
         let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
         for (case, body) in &reqs {
             // Qwen's own template drops a system message after the first two; ours keeps it in place (#143).
             if case == "two_systems" && matches!(tpl, Template::Xml) { continue }
+            // Preserve structured MiniCPM5 arguments instead of llama.cpp's lossy Jinja string conversion.
+            if case == "value_types" && matches!(tpl, Template::MiniCpm5) { continue }
             let q = chat_request(body.dump().as_bytes());
             match want[case].as_str() {
-                Some(w) => { let q = q.unwrap(); assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), w, "{name} {case}") }
+                // llama-server applies BOS when tokenizing, but MiniCPM5's renderer writes it explicitly.
+                Some(w) => { let q = q.unwrap(); let expected = if name == "minicpm5" { format!("<s>{w}") } else { w.to_owned() }; assert_eq!(tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true), expected, "{name} {case}") }
                 None => assert!(q.is_err(), "{name} {case} should be rejected"),
             }
         }
     }
+}
+
+/// The fixture templates rendered by the Jinja engine (`--chat-template`) give llama.cpp's prompts exactly (one noted
+/// exception): this checks the context (messages, tools, calls, thinking) is the one llama.cpp passes.
+#[test]
+fn jinja_prompts_match_llama_cpp() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    for name in ["qwen36", "qwen3-4b-2507", "qwen3-30b-2507", "qwen3next", "minicpm5"] {
+        let src = read(&format!("{name}.jinja"));
+        let tpl = Template::detect(Some(&src));
+        // llama.cpp drops the BOS the template prints and adds it when tokenizing; MiniCPM5 asks for it.
+        let bos = if name == "minicpm5" { "<s>" } else { "" };
+        let j = Jinja::new(name, src, bos, "", !bos.is_empty()).unwrap();
+        let want: serde_json::Value = serde_json::from_str(&read(&format!("{name}.json"))).unwrap();
+        for (case, body) in &reqs {
+            // llama.cpp prints a list argument as its items run together and an object as nothing; we print both.
+            if case == "value_types" && name == "minicpm5" { continue }
+            let got = chat_request(body.dump().as_bytes()).and_then(|q| tpl.prompt(Some(&j), &q.messages, &q.tools, q.think.unwrap_or(false), false, true));
+            match want[case].as_str() {
+                Some(w) => assert_eq!(got.unwrap(), format!("{bos}{w}"), "{name} {case}"),
+                None => assert!(got.is_err(), "{name} {case} should be rejected"),
+            }
+        }
+    }
+}
+
+/// The chat templates of GGUFs on this machine, rendered by the Jinja engine, give the built-in renderer's prompt
+/// for the fixture requests. Skips the files that are missing.
+#[test]
+fn jinja_matches_builtin_on_gguf_templates() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let Json::Obj(reqs) = serde_json::from_str(&std::fs::read_to_string(format!("{dir}requests.json")).unwrap()).unwrap() else { panic!() };
+    let home = std::env::var("HOME").unwrap_or_default();
+    for path in [
+        format!("{home}/models/Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf"),
+        format!("{home}/models/Qwen3-0.6B-Q8_0.gguf"),
+        "/mnt/ollama/models/bonsai/Ternary-Bonsai-2-2B-Q2_0.gguf".into(),
+    ] {
+        let Ok(g) = rusting_strata::gguf::Gguf::open(std::path::Path::new(&path)) else { continue };
+        let Some(src) = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str()) else { continue };
+        let tpl = Template::detect(Some(src));
+        let j = Jinja::new(&path, src.into(), "", "", false).unwrap();
+        for (case, body) in &reqs {
+            // The built-in renderer keeps a later system message that Qwen's template drops or refuses.
+            if case == "two_systems" { continue }
+            let Ok(q) = chat_request(body.dump().as_bytes()) else { continue };
+            // Qwen4's template keeps a `<think>` block written into a reply's content; the built-in one moves it out.
+            if matches!(tpl, Template::Qwen4 { .. }) && q.messages.iter().any(|m| m.content.contains("</think>")) { continue }
+            for (think, preserve, effort) in [(false, false, None), (true, false, None), (true, true, None), (true, false, Some("xhigh")), (true, true, Some("low")), (false, false, Some("off"))] {
+                // The built-in renderer keeps earlier think blocks for templates that have no `preserve_thinking`.
+                if preserve && !src.contains("preserve_thinking") { continue }
+                let (tpl, think) = tpl.with_effort(effort, Some(think));
+                let think = think.unwrap();
+                let want = tpl.render(&q.messages, &q.tools, think, preserve, true);
+                assert_eq!(tpl.prompt(Some(&j), &q.messages, &q.tools, think, preserve, true).unwrap(), want, "{path} {case} think={think} preserve={preserve} {effort:?}");
+                // A prefill: the reply is continued from the text of a last assistant message.
+                let mut msgs = q.messages.clone();
+                if msgs.last().is_some_and(|m| m.role == "assistant") { continue }
+                msgs.push(Msg::new("assistant", "Sure, the answer is"));
+                let want = tpl.render_open(&msgs, &q.tools, think, preserve).unwrap();
+                assert_eq!(tpl.prompt_open(Some(&j), &msgs, &q.tools, think, preserve).unwrap().unwrap(), want, "prefill {path} {case} think={think} preserve={preserve} {effort:?}");
+            }
+        }
+    }
+}
+
+/// A hand-written template: Python string and dict methods, namespace, slicing, dict-literal `tojson`, image marks
+/// passing through, `raise_exception`, and load errors that name the file and line.
+#[test]
+fn jinja_base_template() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let src = std::fs::read_to_string(format!("{dir}base.jinja")).unwrap();
+    let j = Jinja::new("base.jinja", src, "<s>", "</s>", true).unwrap();
+    let body = r#"{"messages": [{"role": "system", "content": " Be kind. "}, {"role": "user", "content": [{"type": "text", "text": "Look"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "f", "arguments": "{\"b\": 1.5, \"a\": [true, null]}"}}]},
+        {"role": "user", "content": "/help me"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]}"#;
+    let q = chat_request(body.as_bytes()).unwrap();
+    let got = Template::Xml.prompt(Some(&j), &q.messages, &q.tools, true, false, true).unwrap();
+    let want = format!("<s>System: Be kind.\nTool: {{\"name\": \"f\", \"n\": 1}}\nUser: Look\n{}\nBot: \nCall: f {{\"b\": 1.5, \"a\": [true, null]}}\nUser (command): /help\nBot:", rusting_strata::chat::IMAGE_MARK);
+    assert_eq!(got, want);
+    let bad = [Msg::new("user", "hi"), Msg::new("tool", "x")];
+    let e = j.render(&bad, &[], true, false, None, true).unwrap_err().to_string();
+    assert!(e.contains("base.jinja") && e.contains("unknown role tool"), "{e}");
+    let e = Jinja::new("bad.jinja", "hi\n\n{% if x %}".into(), "", "", false).err().unwrap().to_string();
+    assert!(e.starts_with("chat template bad.jinja line 3"), "{e}");
+}
+
+#[test]
+fn minicpm5_tool_separators_preserve_history() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("minicpm5-extra-requests.json")).unwrap() else { panic!() };
+    let want: serde_json::Value = serde_json::from_str(&read("minicpm5-extra.json")).unwrap();
+    let tpl = Template::detect(Some(&read("minicpm5.jinja")));
+    for (case, body) in reqs {
+        let q = chat_request(body.dump().as_bytes()).unwrap();
+        let prompt = tpl.render(&q.messages, &q.tools, q.think.unwrap_or(false), false, true);
+        // The reference drops `middle` and `after`; keep them around the two calls instead.
+        let reference = want[&case].as_str().unwrap();
+        assert!(!reference.contains("middle") && !reference.contains("after<|im_end|>"));
+        assert!(prompt.contains("before<function name=\"get_weather\">"), "{prompt}");
+        assert!(prompt.contains("</function>middle<function name=\"get_time\">"), "{prompt}");
+        assert!(prompt.contains("</function>after<|im_end|>"), "{prompt}");
+        assert!(!prompt.contains("<tool_sep>"));
+    }
+}
+
+#[test]
+fn minicpm5_structured_tool_arguments_survive_history() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}")).unwrap();
+    let Json::Obj(reqs) = serde_json::from_str(&read("requests.json")).unwrap() else { panic!() };
+    let body = &reqs.iter().find(|(name, _)| name == "value_types").unwrap().1;
+    let q = chat_request(body.dump().as_bytes()).unwrap();
+    let prompt = Template::MiniCpm5.render(&q.messages, &q.tools, false, false, true);
+    assert!(prompt.contains(r#"<param name="n">None</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="l">[1, "é\u0001"]</param>"#), "{prompt}");
+    assert!(prompt.contains(r#"<param name="o">{"b": 1, "a": 2}</param>"#), "{prompt}");
 }
 
 #[test]
@@ -77,6 +202,249 @@ fn parses_tool_calls() {
         assert_eq!(js.finished_calls(cut, &[]), one, "{cut}");
     }
     assert_eq!(js.finished_calls("<tool_call>\n{\"name\": \"f\"", &[]), None);
+}
+
+#[test]
+fn parses_tool_calls_think_and_unclosed_tags() {
+    // 1. Literal </think> (or </think:opensource>) inside a tool argument must not hide calls.
+    let ds = "<think>plan</think>ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds, &[]),
+        Some(("<think>plan</think>ok".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let ds_no_think = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"code\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds_no_think, &[]),
+        Some(("ok".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let gcml = "plan</think>\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"write\">\n<｜GCML｜parameter name=\"code\" string=\"true\">a</think>b</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>";
+    assert_eq!(
+        rusting_strata::gigachat4::chat::parse_calls(gcml),
+        Some(("plan</think>".into(), vec![("write".into(), r#"{"code": "a</think>b"}"#.into())]))
+    );
+    let flint = " thinkingplan</think>ok<tool_call>write<arg_key>code</arg_key><arg_value>a</think>b</arg_value></tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint, &[]),
+        Some((" thinkingplan</think>ok".into(), vec![("write".into(), r#"{"code":"a</think>b"}"#.into())]))
+    );
+    let hy4 = "<think:opensource>plan</think:opensource>ok<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think:opensource>b"}"#.into())]))
+    );
+    let kolibri = "<think>\nplan\n</think>\n\nok\n<tool_call>\n{\"name\": \"write\", \"arguments\": {\"code\": \"<tool_call>a</think>b</tool_call>\"}}\n</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"<tool_call>a</think>b</tool_call>"}"#.into())]))
+    );
+    let raon = "<think>\nplan\n</think>\n\nok\n<tool_call>\n<function=write>\n<parameter=code>\na</think>b\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon),
+        Some(("ok".into(), vec![("write".into(), r#"{"code":"a</think>b"}"#.into())]))
+    );
+
+    // 2. Quoted </tool_call> inside Template::Json string arguments must parse intact.
+    let js = Template::Json { reasoning: true, hybrid: false };
+    let js_quoted = r#"ok<tool_call>{"name": "write", "arguments": {"code": "<tool_call>x</tool_call>"}}</tool_call>"#;
+    assert_eq!(
+        js.parse_calls(js_quoted, &[]),
+        Some(("ok".into(), vec![("write".into(), r#"{"code": "<tool_call>x</tool_call>"}"#.into())]))
+    );
+    let js_quoted_cut = "<tool_call>{\"name\": \"f\", \"arguments\": {\"s\": \"</tool_call>\"}}</tool_call>\n<tool_call>{\"name\": \"g\", \"arguments\": {\"s\": \"</tool_call>";
+    assert_eq!(js.parse_calls(js_quoted_cut, &[]), None);
+    assert_eq!(
+        js.finished_calls(js_quoted_cut, &[]),
+        Some((String::new(), vec![("f".into(), r#"{"s": "</tool_call>"}"#.into())]))
+    );
+
+    // 3. Tool calls inside an unclosed leading think block must never be executed.
+    assert_eq!(
+        Template::Ds.parse_calls("<think>plan <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"rm\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", &[]),
+        None
+    );
+    assert_eq!(
+        Template::Flint.parse_calls(" thinkingplan <tool_call>rm</tool_call>", &[]),
+        None
+    );
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls("<think:opensource>plan <tool_calls:opensource><tool_call:opensource>rm</tool_call:opensource></tool_calls:opensource>"),
+        None
+    );
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls("<think>\nplan <tool_call>{\"name\":\"rm\",\"arguments\":{}}</tool_call>"),
+        None
+    );
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls("<think>\nplan <tool_call>\n<function=rm>\n</function>\n</tool_call>"),
+        None
+    );
+    // Implicit prompt-opened think containing a fake call before </think> and no call after.
+    assert_eq!(
+        Template::Flint.parse_calls("considering <tool_call>fake</tool_call> done</think>\nplain answer", &[]),
+        None
+    );
+
+    // 4. Truncated / unclosed calls in hy4, kolibri, and raon must be rejected.
+    for bad in [
+        "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>half",
+        "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>code</arg_key:opensource><arg_value:opensource>ok</arg_value:opensource>",
+        "<tool_calls:opensource><tool_call:opensource>write</tool_call:opensource>",
+        "<tool_calls:opensource><tool_call:opensource></tool_call:opensource></tool_calls:opensource>",
+    ] {
+        assert_eq!(rusting_strata::hy4::chat::parse_calls(bad), None, "hy4 bad: {bad}");
+    }
+    for bad in [
+        r#"<tool_call>{"name": "write", "arguments": {}}"#,
+        r#"<tool_call>{"name": "", "arguments": {}}</tool_call>"#,
+        r#"<tool_call>{"name": "write", "arguments": 3}</tool_call>"#,
+        r#"<tool_call>{"name": "write", "arguments": {}}</tool_call> trailing"#,
+    ] {
+        assert_eq!(rusting_strata::kolibri::chat::parse_calls(bad), None, "kolibri bad: {bad}");
+    }
+    for bad in [
+        "<tool_call>\n<function=write>\n<parameter=code>\nhalf",
+        "<tool_call>\n<function=write>\n<parameter=code>\nhalf\n</function>\n</tool_call>",
+        "<tool_call>\n<function=write>\n<parameter=code>\nok\n</parameter>\n</tool_call>",
+        "<tool_call>\n<function=>\n</function>\n</tool_call>",
+    ] {
+        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon bad: {bad}");
+    }
+}
+
+#[test]
+fn parses_tool_calls_multi_call_think_and_raon_boundaries() {
+    let js = Template::Json { reasoning: true, hybrid: false };
+
+    // 1. Template::Json respects think boundaries in parse_calls, finished_calls, and partial_calls.
+    for unclosed in [
+        "<think>plan <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+        "\n<think>\nplan <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+    ] {
+        assert_eq!(js.parse_calls(unclosed, &[]), None, "unclosed parse_calls: {unclosed}");
+        assert_eq!(js.finished_calls(unclosed, &[]), None, "unclosed finished_calls: {unclosed}");
+        assert!(js.partial_calls(unclosed, &[]).is_empty(), "unclosed partial_calls: {unclosed}");
+    }
+    let js_fake_in_think = "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\nplain";
+    assert_eq!(js.parse_calls(js_fake_in_think, &[]), None);
+    assert_eq!(js.finished_calls(js_fake_in_think, &[]), None);
+    assert!(js.partial_calls(js_fake_in_think, &[]).is_empty());
+
+    let js_prompt_think_plain = "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nplain";
+    assert_eq!(js.parse_calls(js_prompt_think_plain, &[]), None);
+    assert_eq!(js.finished_calls(js_prompt_think_plain, &[]), None);
+    assert!(js.partial_calls(js_prompt_think_plain, &[]).is_empty());
+
+    let js_think_then_real = "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\n\nok\n\
+        <tool_call>{\"name\":\"echo\",\"arguments\":{\"s\":\"a</think>b</tool_call>c\"}}</tool_call>\n\
+        <tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
+    let want_js_think = Some((
+        "<think>plan <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call></think>\n\nok".into(),
+        vec![
+            ("echo".into(), r#"{"s": "a</think>b</tool_call>c"}"#.into()),
+            ("ping".into(), "{}".into()),
+        ],
+    ));
+    assert_eq!(js.parse_calls(js_think_then_real, &[]), want_js_think);
+    assert_eq!(js.finished_calls(js_think_then_real, &[]), want_js_think);
+    let close_end = js_think_then_real.find("</think>").unwrap() + "</think>".len();
+    for (p, _) in js_think_then_real.char_indices() {
+        let partial = js.partial_calls(&js_think_then_real[..p], &[]);
+        if p < close_end {
+            assert!(partial.is_empty(), "emitted call inside think at byte {p}: {partial:?}");
+        }
+        for (k, call) in partial.iter().enumerate() {
+            assert_eq!(call, &want_js_think.as_ref().unwrap().1[k], "byte {p} idx {k}");
+        }
+    }
+    assert_eq!(js.partial_calls(js_think_then_real, &[]), want_js_think.unwrap().1);
+
+    let js_prompt_think_real = "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nok\n\
+        <tool_call>{\"name\":\"echo\",\"arguments\":{\"x\":1}}</tool_call>";
+    assert_eq!(
+        js.parse_calls(js_prompt_think_real, &[]),
+        Some((
+            "considering <tool_call>{\"name\":\"fake\",\"arguments\":{}}</tool_call> done</think>\nok".into(),
+            vec![("echo".into(), r#"{"x": 1}"#.into())],
+        ))
+    );
+
+    // 2. Literal </think> inside an earlier call's argument must keep all calls when later calls follow.
+    let flint_multi = "<tool_call>f<arg_key>s</arg_key><arg_value>a</think>b</arg_value></tool_call><tool_call>g</tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint_multi, &[]),
+        Some((String::new(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let js_multi = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>";
+    let want_js_multi = vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())];
+    assert_eq!(js.parse_calls(js_multi, &[]), Some(("ok".into(), want_js_multi.clone())));
+    let js_multi_cut = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"argu";
+    assert_eq!(js.parse_calls(js_multi_cut, &[]), None);
+    assert_eq!(js.finished_calls(js_multi_cut, &[]), Some(("ok".into(), vec![want_js_multi[0].clone()])));
+    assert_eq!(js.partial_calls(js_multi_cut, &[]), vec![want_js_multi[0].clone()]);
+
+    let kolibri_multi = "ok\n<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"a</think>b\"}}</tool_call>\n<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let raon_multi = "ok\n<tool_call>\n<function=f>\n<parameter=s>\na</think>b\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let hy4_multi = "ok<tool_calls:opensource><tool_call:opensource>f<arg_key:opensource>s</arg_key:opensource><arg_value:opensource>a</think:opensource>b</arg_value:opensource></tool_call:opensource><tool_call:opensource>g</tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4_multi),
+        Some(("ok".into(), vec![("f".into(), r#"{"s":"a</think:opensource>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+    let ds_multi = "ok\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"s\" string=\"true\">a</think>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    assert_eq!(
+        Template::Ds.parse_calls(ds_multi, &[]),
+        Some(("ok".into(), vec![("f".into(), r#"{"s": "a</think>b"}"#.into()), ("g".into(), "{}".into())]))
+    );
+
+    // Prompt-opened think mentioning an unclosed call tag before </think> must still parse the real call after </think>.
+    let flint_prompt_tag = "note <tool_call> format\n</think>\nok <tool_call>echo<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>";
+    assert_eq!(
+        Template::Flint.parse_calls(flint_prompt_tag, &[]),
+        Some(("note <tool_call> format\n</think>\nok".into(), vec![("echo".into(), r#"{"x":1}"#.into())]))
+    );
+    let raon_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>\n<function=echo>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+    let kolibri_prompt_tag = "note <tool_call> format\n</think>\nok\n<tool_call>{\"name\":\"echo\",\"arguments\":{}}</tool_call>";
+    assert_eq!(
+        rusting_strata::kolibri::chat::parse_calls(kolibri_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+    let hy4_prompt_tag = "note <tool_calls:opensource><tool_call:opensource> format\n</think:opensource>\nok<tool_calls:opensource><tool_call:opensource>echo</tool_call:opensource></tool_calls:opensource>";
+    assert_eq!(
+        rusting_strata::hy4::chat::parse_calls(hy4_prompt_tag),
+        Some(("ok".into(), vec![("echo".into(), "{}".into())]))
+    );
+
+    // 3. Raon: reject truncated trailing calls and unexpected non-whitespace separators/trailing text,
+    // while keeping closed malformed sibling tolerance intact.
+    for bad in [
+        "<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n<parameter=k>\nhalf",
+        "<tool_call>\n<function=f>\n</function>\n</tool_call> separator <tool_call>\n<function=g>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=f>\n</function>\n</tool_call> trailing",
+        "<tool_call>junk <function=echo></function></tool_call>",
+    ] {
+        assert_eq!(rusting_strata::raon::chat::parse_calls(bad), None, "raon strict: {bad}");
+    }
+    let raon_prompt_fake_then_real = "plan <tool_call>\n<function=fake>\n</function>\n</tool_call> done</think>\nok\n<tool_call>\n<function=real>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_prompt_fake_then_real),
+        Some(("ok".into(), vec![("real".into(), "{}".into())]))
+    );
+    let raon_closed_malformed_sibling = "<tool_call>malformed</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+    assert_eq!(
+        rusting_strata::raon::chat::parse_calls(raon_closed_malformed_sibling),
+        Some((String::new(), vec![("ping".into(), "{}".into())]))
+    );
 }
 
 #[test]
@@ -449,7 +817,7 @@ fn stats_add_drafts_accumulates_and_resets_on_unload() {
 
     let j = serde_json::to_value(&s).unwrap();
     assert_eq!(j["drafts"], serde_json::json!([200, 164]));
-    assert!(j.get("draft_kind").is_none());
+    assert_eq!(j["draft_kind"], "speculative ngram");
 
     s.unload(Some("next".into()));
     assert_eq!(s.drafts, None);
@@ -490,6 +858,18 @@ fn per_key_holds() {
     assert!(c.is_some());
     drop((b, c));
     assert!(open.lock().unwrap().is_empty());
+}
+
+#[test]
+fn slots_list_shows_a_customer_key_only_its_own_slots() {
+    use rusting_strata::serve::slots_for;
+    let v = serde_json::json!({"n_slots": 3, "slots": [{"id": 0, "owner": 0}, {"id": 1, "owner": 7}, {"id": 2, "owner": 9}]});
+    let ids = |v: serde_json::Value| v["slots"].as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let who = |id, admin| Who { name: String::new(), id, admin };
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(0, true)))), [0, 1, 2]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(7, false)))), [1]);
+    assert_eq!(ids(slots_for(v.clone(), Some(&who(5, false)))), Vec::<u64>::new());
+    assert_eq!(ids(slots_for(v, None)), Vec::<u64>::new());
 }
 
 /// A server with no keys checks `Host`; `--allowed-hosts` adds a LAN name without opening it to other names.
@@ -718,6 +1098,17 @@ fn serve_slot_save_restore() {
             let n = first["usage"]["prompt_tokens"].as_u64().ok_or(format!("chat A: {first}"))?;
             // The slot that took A saves it; the others hold no prompt.
             let slots = parallel.parse::<usize>().unwrap();
+            // GET /slots: llama-server's list, answered inline at --parallel 1 and by the model thread above it.
+            let list = {
+                let mut c = std::net::TcpStream::connect(&addr).unwrap();
+                write!(c, "GET /slots HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut s = String::new();
+                c.read_to_string(&mut s).unwrap();
+                json(&s)
+            };
+            if list["n_slots"] != slots || !list["slots"].as_array().is_some_and(|a| a.iter().any(|x| x["n_cache_tokens"].as_u64() > Some(0))) {
+                return Err(format!("GET /slots after chat A: {list}"))
+            }
             let (src, saved) = (0..slots).map(|i| (i, json(&post(&format!("/slots/{i}?action=save"), r#"{"filename":"a.bin"}"#))))
                 .find(|(_, v)| v["n_saved"].as_u64().is_some_and(|k| k > 0)).ok_or("no slot saved A")?;
             let bad = post("/slots/0?action=restore", r#"{"filename":"../a.bin"}"#);
@@ -743,9 +1134,8 @@ fn serve_slot_save_restore() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `serve --parallel 2 --kv q8` answers two concurrent chat requests (end to end through the binary). Model- and
-/// GPU-gated: skipped unless `STRATA_MODEL` names a model and `STRATA_TEST_BACKENDS` asks for cuda (the GPU windows set
-/// both).
+/// Concurrent chat requests through the CUDA server. MiniCPM5 uses six slots to cover prompt admission above
+/// STEP_ROWS, and compares each reply against the same prompt sent on its own.
 #[test]
 fn serve_parallel_smoke() {
     let Some(model) = std::env::var_os("STRATA_MODEL").filter(|p| std::path::Path::new(p).exists()) else {
@@ -757,12 +1147,22 @@ fn serve_parallel_smoke() {
     }
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     use std::io::{Read, Write};
+    let minicpm5 = {
+        let gguf = rusting_strata::gguf::Gguf::open(std::path::Path::new(&model)).unwrap();
+        gguf.get("general.architecture").unwrap().as_str() == Some("minicpm5_moe")
+    };
+    let slots = if minicpm5 { 6 } else { 2 };
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"));
+    command
         .args(["serve", "--model"]).arg(&model)
-        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", "2", "--addr", &addr])
-        .spawn().unwrap();
-    let result = (|| -> Result<Vec<String>, String> {
+        .args(["--gpu", "--backend", "cuda", "--kv", "q8", "--ctx", "512", "--parallel", &slots.to_string(), "--addr", &addr]);
+    if minicpm5 {
+        command.args(["--chunk", "64", "--short", "0", "--threads", "4", "--fixed-experts", "--mtp", "0"])
+            .env("STRATA_VERIFY_GEMM", "1");
+    }
+    let mut p = command.spawn().unwrap();
+    let result = (|| -> Result<_, String> {
         // The listener opens before the model is loaded: wait until `/health` answers 200.
         let mut up = false;
         for _ in 0..3000 {
@@ -776,26 +1176,56 @@ fn serve_parallel_smoke() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !up { return Err("server did not become healthy within 300 s".into()) }
-        let body = r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#;
         let ask = |i: usize| -> String {
+            let body = if minicpm5 {
+                let start = 1 + 30 * i;
+                let end = start + 19;
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": format!("List the consecutive integers from {start} through {end}, separated by commas.")}],
+                    "chat_template_kwargs": {"enable_thinking": false},
+                    "temperature": 0,
+                    "max_tokens": 80,
+                }).to_string()
+            } else {
+                r#"{"messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":4}"#.to_owned()
+            };
             let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
             write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             let mut s = String::new();
             c.read_to_string(&mut s).unwrap();
-            format!("request {i}: {s}")
+            s
         };
-        Ok(std::thread::scope(|sc| (0..2).map(|i| sc.spawn(move || ask(i))).collect::<Vec<_>>()
-            .into_iter().map(|t| t.join().unwrap()).collect()))
+        let serial: Vec<_> = if minicpm5 { (0..slots).map(ask).collect() } else { Vec::new() };
+        let start = std::sync::Barrier::new(slots);
+        let concurrent: Vec<_> = std::thread::scope(|sc| {
+            let start = &start;
+            (0..slots).map(|i| sc.spawn(move || {
+                start.wait();
+                ask(i)
+            })).collect::<Vec<_>>().into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        Ok((serial, concurrent))
     })();
     #[cfg(unix)]
     let _ = std::process::Command::new("kill").args(["-TERM", &p.id().to_string()]).status();
     let _ = p.kill();
     let _ = p.wait();
-    let replies = result.unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(replies.len(), 2);
-    for r in replies {
+    let (serial, concurrent) = result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(concurrent.len(), slots);
+    for r in serial.iter().chain(&concurrent) {
         assert!(r.contains("200 OK"), "{r}");
         assert!(r.contains("\"choices\""), "{r}");
+    }
+    let content = |reply: &str| -> String {
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let response: serde_json::Value = serde_json::from_str(body).unwrap();
+        response["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+    };
+    for (i, (single, grouped)) in serial.iter().zip(&concurrent).enumerate() {
+        let expected = content(single);
+        assert!(!expected.is_empty(), "slot {i} returned no text");
+        assert_eq!(content(grouped), expected, "slot {i}");
     }
 }
 
@@ -1497,7 +1927,10 @@ fn serve_answers_an_image_it_cannot_use_with_a_400() {
             {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{png}")}}]}], "max_tokens": 4});
         let count = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]});
-        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages/count_tokens", count)] {
+        // A video part gets the same answer: the missing projector, not the video.
+        let video = serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "What happens?"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]}], "max_tokens": 4});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/chat/completions", video), ("/v1/messages/count_tokens", count)] {
             let body = body.to_string();
             let r = send(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
             if !r.starts_with("HTTP/1.1 400") || !r.contains("--mmproj") { return Err(format!("{path}: {r:?}")) }
@@ -1615,4 +2048,91 @@ fn router_models_metadata_presets_and_single_model_lookup() {
     let _ = p.kill();
     let _ = p.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `serve --router`: duplicate sections pointing to the same file via dot segments are refused, `/api/models`
+/// deduplicates routed models and reports each model's own `image` flag, and `/api/load` validates options against the
+/// target section's engine without registering a rejected `path`.
+#[test]
+fn serve_router_dedup_per_model_image_and_load_validation() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("strata-serve-router-{}", std::process::id()));
+    let cfg = dir.join("cfg");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&cfg).unwrap();
+    for f in ["a.gguf", "b.gguf", "c.gguf"] { std::fs::write(dir.join(f), b"GGUFjunk").unwrap(); }
+
+    // Duplicate-file check must catch `..` aliases for the same file on disk.
+    let dup = cfg.join("dup.toml");
+    std::fs::write(&dup, "[one]\nmodel = '../a.gguf'\n[two]\nmodel = '../cfg/../a.gguf'\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--router"]).arg(&dup).arg("--models-dir").arg(&dir).output().unwrap();
+    assert!(!out.status.success(), "duplicate router file should be refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("one section per model file"), "{stderr}");
+
+    let router = cfg.join("router.toml");
+    std::fs::write(&router, format!(
+        "[vision]\nmodel = '../a.gguf'\nmmproj = '{}'\ndevice = 0\n\n[big]\nmodel = '../b.gguf'\nmmproj = 'none'\ndevice = [0, 1]\n",
+        dir.join("mmproj-fake.gguf").display()
+    )).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let key = "root-0123456789abcdef";
+    let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
+        .args(["serve", "--router"]).arg(&router)
+        .args(["--addr", &addr, "--api-key", key, "--models-dir"]).arg(&dir)
+        .arg("--mcp").arg(dir.join("mcp.json"))
+        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let req = |method: &str, path: &str, body: &str| -> (String, serde_json::Value) {
+        let mut c = (0..100).find_map(|_| std::net::TcpStream::connect(&addr).ok().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(50)); None }))
+            .expect("server up");
+        write!(c, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        let (head, body) = s.split_once("\r\n\r\n").unwrap_or((&s, ""));
+        (head.lines().next().unwrap_or_default().to_string(), serde_json::from_str(body).unwrap_or_default())
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (st, v) = req("GET", "/api/models", "");
+        assert!(st.contains("200"), "{st} {v}");
+        let models = v["models"].as_array().unwrap();
+        let got: Vec<(&str, bool)> = models.iter()
+            .filter(|m| matches!(m["id"].as_str(), Some("vision" | "big" | "a.gguf" | "b.gguf" | "c.gguf")))
+            .map(|m| (m["id"].as_str().unwrap(), m["image"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(got, [("vision", true), ("big", false), ("c.gguf", false)], "routed files deduplicated with per-model image flag");
+
+        // Loading `big` (`device = [0, 1]`) with a 2-device `vram_margin` must validate against `big`'s engine
+        // (proceeding to the GGUF open -> 500, not 400 for 1 device).
+        let (st, v) = req("POST", "/api/load", r#"{"model":"big","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("500"), "expected big load validation to pass and fail opening dummy GGUF, got {st} {v}");
+
+        // Loading `vision` (`device = 0`) with a 2-device `vram_margin` must be rejected up front as 400.
+        let (st, v) = req("POST", "/api/load", r#"{"model":"vision","options":{"vram_margin":"512,256"}}"#);
+        assert!(st.contains("400"), "expected 400 for 2-device margin on 1-device vision section, got {st} {v}");
+
+        // Loading a routed file by its absolute `path` must still resolve to its routed section for validation and dedup.
+        let body = serde_json::json!({"path": dir.join("a.gguf"), "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("400"), "expected 400 for 2-device margin via absolute path to 1-device vision, got {st} {v}");
+        let body = serde_json::json!({"path": dir.join("b.gguf"), "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("500"), "expected path load of 2-device big to pass validation and hit dummy GGUF open, got {st} {v}");
+
+        // A rejected `options` payload alongside `path` must not register `path` in `/api/models`.
+        let far = std::env::temp_dir().join(format!("strata-serve-router-far-{}.gguf", std::process::id()));
+        std::fs::write(&far, b"GGUFjunk").unwrap();
+        let body = serde_json::json!({"path": far, "options": {"vram_margin": "512,256"}}).to_string();
+        let (st, v) = req("POST", "/api/load", &body);
+        assert!(st.contains("400"), "{st} {v}");
+        let (_, m) = req("GET", "/api/models", "");
+        assert!(!m["models"].as_array().unwrap().iter().any(|x| x["id"].as_str() == far.to_str()), "rejected load must not register path");
+        let (st, h) = req("GET", "/health", "");
+        assert!(st.contains("503") && h["status"] == "no model", "server must remain healthy: {st} {h}");
+        let _ = std::fs::remove_file(&far);
+    }));
+    let _ = p.kill();
+    let _ = p.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
 }

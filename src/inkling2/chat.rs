@@ -42,7 +42,6 @@ impl Inkling2Opts {
         };
         let mut m = Inkling2Model::new_with_ctx(g, self.max_ctx)?;
         m.dspark = dspark;
-        m.init_dspark_gpu();
         // DSpark drafts 3 unless --spec-draft-n-max says otherwise (16 is its default): a `--spec-type` alone must not
         // lengthen them, 8-row verifies cost a bandwidth-bound iGPU more than the extra drafts return (#154).
         m.spec_draft_max = if self.ngram_cfg.draft_max != 16 { self.ngram_cfg.draft_max } else { 3 };
@@ -329,7 +328,7 @@ pub fn decode_with(
         if i < n {
             if let Some(t) = pending.pop_front() {
                 next = t;
-            } else if m.has_spec() && smp.limit.is_none() {
+            } else if m.has_spec() && stops.is_empty() && smp.limit.is_none() {
                 let budget_cap = if part == Some(Part::Think) && thinking_budget > 0 {
                     thinking_budget.saturating_sub(think_tokens)
                 } else {
@@ -515,11 +514,14 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     // reused only when the images that start in it are the same ones. `encoded` keeps the last request's encodings.
     let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
     let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
+    let mut req_seq = 0u64;
     Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+        req_seq += 1;
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
         let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
         let mut fresh = std::collections::HashMap::new();
         for src in q.messages.iter().flat_map(|msg| &msg.images) {
+            anyhow::ensure!(crate::chat::video_source(src).is_none(), "video input is not supported for inkling2");
             let h = { use std::hash::{Hash, Hasher}; let mut s = std::collections::hash_map::DefaultHasher::new(); src.hash(&mut s); s.finish() };
             let e = match encoded.get(&h).or_else(|| fresh.get(&h)) {
                 Some(e) => e.clone(),
@@ -596,7 +598,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
         });
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
-            let mut c = json!({"id": format!("call_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
+            let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
             if q.stream { c["index"] = k.into(); }
             c
         }).collect();

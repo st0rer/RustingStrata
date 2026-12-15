@@ -65,7 +65,8 @@ unsafe impl Plain for u64 {}
 /// Pointer arguments are device addresses; strides are in floats unless named otherwise.
 /// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
 /// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (hipSetDevice runs once, in `Gpu::new`), so a split over two cards would run both layers on the first one.
+/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
+/// cards would run both layers on the first one.
 pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
     if kind == Some("hip") && devices.len() > 1 {
         anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
@@ -173,6 +174,28 @@ pub trait DeviceTimer {
     fn elapsed(&self) -> anyhow::Result<std::time::Duration>;
 }
 
+static MARGIN_FLOOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether `--vram-margin` is a floor for every allocation (the default), or only the margin the expert slots leave,
+/// as it was before the floor existed. The command line turns it off when the flag is not given, so a run that never
+/// asked for a margin loads the slots and budgets it always did; a margin the user gave is held everywhere.
+pub fn set_margin_floor(on: bool) { MARGIN_FLOOR.store(on, std::sync::atomic::Ordering::Relaxed) }
+
+/// See `set_margin_floor`.
+pub fn margin_floor() -> bool { MARGIN_FLOOR.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// The `--vram-margin` floor check the backends share. The placement aims to keep the whole margin free; a buffer
+/// the engine makes later (scratch, K/V growth) may take up to half of it, with one warning, so a few MiB short of
+/// the margin does not fail a request. Past half the margin the allocation is refused as out of memory.
+pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<()> {
+    if bytes + margin <= free { return Ok(()) }
+    anyhow::ensure!(bytes + margin / 2 <= free, "out of memory: {} MiB requested with {} MiB of VRAM free would cut into \
+        the {} MiB --vram-margin", bytes >> 20, free >> 20, margin >> 20);
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
+    Ok(())
+}
+
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
     fn name(&self) -> &'static str;
@@ -184,14 +207,25 @@ pub trait Backend: Send {
     }
     /// Zeroed buffer of `bytes` (at least 1).
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf>;
+    /// Keep `bytes` of this device's VRAM free (`--vram-margin`): an `alloc` of 1 MiB or more that would leave less
+    /// fails as out of memory, so the caller's fallback runs instead of the desktop losing its framebuffer. 0, the
+    /// default, sets no floor. Backends that do not check it ignore it.
+    fn set_vram_margin(&self, _bytes: usize) {}
     /// Zeroed buffer of `bytes` in host RAM the device reads over PCIe (CUDA: mapped pinned memory). Backends
     /// without it fall back to device memory.
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc(bytes) }
+    /// `alloc_host` for a cache only the GPU reads (a sparse layer's K/V): the CPU attention never touches it, so
+    /// the memory need not be coherent with the CPU. HIP allocates it non-coherent here, which is measurably cheaper
+    /// to read from the GPU; the default is `alloc_host`.
+    fn alloc_host_gpu_reads(&self, bytes: usize) -> anyhow::Result<Buf> { self.alloc_host(bytes) }
     /// Decode attention of `nt` tokens over a host-RAM cache (`alloc_host`) computed on the CPU, written to `out`
     /// with the output gate `qg` applied. Ok(false): not supported here, use `attn_decode_q`.
     fn attn_host(&self, _q: u64, _kc: u64, _vc: u64, _qg: u64, _out: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()>;
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()>;
+    /// Queue the read of `dst` instead of waiting for it, on the queue `beside` uses when there is one: the caller
+    /// syncs before it reads `dst`. Backends without a second queue copy in place, as `dtoh` does.
+    fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> { self.dtoh(src, off, dst) }
     /// Queue a read of immutable prefill activations beside routing, when supported.
     fn begin_prefill_read(&self, _src: &Buf, _offset: usize, _count: usize) -> anyhow::Result<Option<Box<dyn PrefillRead + '_>>> {
         Ok(None)
@@ -215,6 +249,9 @@ pub trait Backend: Send {
     /// Page-lock `data` (host memory that outlives this backend, such as the mapped model file), so `htod` from it
     /// is a DMA without a copy through a staging buffer. False when the backend does not do that.
     fn pin_host(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
+    /// The same for pages the host writes into too (a prefill buffer evicted to RAM). False unless the backend can
+    /// register those for writes: `pin_host` may have registered them read-only, and a copy into them would fail.
+    fn pin_host_rw(&self, _data: &[u8]) -> anyhow::Result<bool> { Ok(false) }
     /// Release what `pin_host` registered over `data`, so the pages are evictable again. Backends that register
     /// nothing need nothing; a partial overlap with a registration fails silently.
     fn unpin_host(&self, _data: &[u8]) {}
@@ -231,6 +268,8 @@ pub trait Backend: Send {
     /// Free the graph recorded under `key`, if there is one. For a caller whose keys change as it runs (a graph holds
     /// device memory, and CUDA stops recording at a fixed number of them).
     fn graph_drop(&self, _key: u64) -> anyhow::Result<()> { Ok(()) }
+    /// Whether the stream is recording a graph right now: no synchronous call may be issued inside one.
+    fn capturing(&self) -> bool { false }
     /// Free every recorded graph, after buffers they use were replaced (a slot's KV cache grew).
     fn graph_clear(&self) -> anyhow::Result<()> { Ok(()) }
     /// Queue the ops of `f`, none of which reads what another writes, with no ordering among them (Vulkan: no
@@ -259,6 +298,9 @@ pub trait Backend: Send {
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
+    /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
+    /// it does not order against its copies, so a caller that needs every queue to meet must not run inside one.
+    fn beside_active(&self) -> bool { false }
     /// Whether a MoE combine gave up waiting for the CPU worker since the last call (checked after a wait). Its layer
     /// added nothing and the rest of that submission was skipped: the caller waits for the worker and runs the
     /// forward again from that combine. Clears the flag. Backends whose combines never give up return false.
@@ -308,11 +350,11 @@ pub trait Backend: Send {
         Ok(GpuTensor::new(t.ty, t.rows, t.cols, b).with_scale(t.scale))
     }
 
-    /// u16 words of a KV cache row for `n` values in the K format (and, separately, the V format).
-    /// `kv_row_words` is the size of one K row plus one V row.
-    fn kv_words(&self, n: usize) -> usize;
-    fn kv_words_v(&self, n: usize) -> usize { self.kv_words(n) }
-    fn kv_row_words(&self, n: usize) -> usize { self.kv_words(n) + self.kv_words_v(n) }
+    /// u16 words of a KV cache buffer for `n` values at head width `hd` in the K format (and, separately, the V
+    /// format). `kv_row_words` is the size of one K buffer plus one V buffer.
+    fn kv_words(&self, n: usize, hd: usize) -> usize;
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize { self.kv_words(n, hd) }
+    fn kv_row_words(&self, n: usize, hd: usize) -> usize { self.kv_words(n, hd) + self.kv_words_v(n, hd) }
     /// GEMM over a tile list: for each tile, positions m0 .. m0 + cnt get y[m, 0..rows] = W_tile x[xrow[m]] (x row m
     /// when `xrow` is 0). `tiles` is a device array of [w, m0 | cnt << 32]. `act`: 0 stores, 1 computes
     /// y = silu(y) * result (SwiGLU with the gate already in y), 2 adds to y; `| SAME_X` as below. `n_x`: rows of x
@@ -332,9 +374,10 @@ pub trait Backend: Send {
     /// `gemvn` that reads x pre-quantized by `quant_xq` at `xq` (0 = quantize x itself; float weights read x).
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
     /// `gemvq` of `a` into `ya` and of `b` into `yb` on the same x (columns alike; output rows `a.rows` / `b.rows` apart).
-    /// `gemvq2` of one token and then `hc_silu(ya, sc, a.rows)`, in one launch where the backend can (false: nothing
-    /// was run, the caller runs the two).
-    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _ya: u64, _yb: u64, _sc: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `gemvq2` of `nt` tokens (x rows `a.cols` apart, pre-quantized at `xq` when not 0) and then
+    /// `hc_silu(ya, sc, nt * a.rows)`, in one launch where the backend can (false: nothing was run, the caller runs
+    /// the two).
+    fn gemvq2_silu(&self, _a: &GpuTensor, _b: &GpuTensor, _x: u64, _xq: u64, _ya: u64, _yb: u64, _sc: f32, _nt: usize) -> anyhow::Result<bool> { Ok(false) }
     fn gemvq2(&self, a: &GpuTensor, b: &GpuTensor, x: u64, x_stride: usize, xq: u64, ya: u64, yb: u64, nt: usize) -> anyhow::Result<()> {
         self.gemvq(a, x, x_stride, xq, ya, a.rows, nt)?;
         self.gemvq(b, x, x_stride, xq, yb, b.rows, nt)
@@ -372,16 +415,26 @@ pub trait Backend: Send {
     /// `rms_norm` that also writes its output quantized as `quant_xq` does to `xq` (when not 0), and first adds `res`
     /// (rows `x_stride` apart, when not 0) into x in place.
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()>;
-    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`.
-    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32) -> anyhow::Result<()> {
+    /// `rms_norm_streams` that also leaves `out` (rows of hc * n) quantized for the int8 GEMM, so the next GEMM with
+    /// `SAME_X` on it need not. False (and nothing done, not even the norm) when the backend or the shape does not.
+    fn rms_norm_streams_q8(&self, _x: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`. `xq` not 0: the output
+    /// also goes there as `quant_xq` writes nt rows of hc * n.
+    fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {
         for s in 0..hc {
             let o = 4 * (s * n) as u64;
             self.rms_norm(x + o, hc * n, w + o, out + o, hc * n, n, nt, eps)?;
         }
+        if xq != 0 { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
+    /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
+    /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
+    fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
+        Ok(None)
+    }
     /// Row r: vector r % per (n floats) of token r / per, tokens `stride` floats apart.
     fn l2_norm(&self, x: u64, n: usize, per: usize, stride: usize, rows: usize, eps: f32) -> anyhow::Result<()>;
     /// `heads` rows of `stride` floats, `per` per token; token t is at position step[0] + t.
@@ -622,6 +675,25 @@ pub trait Backend: Send {
     }
     /// Causal conv + SiLU over `t` tokens of `ch` channels, then roll the conv state forward (snapshots as in `deltanet`).
     fn conv_seq(&self, qkv: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()>;
+    /// Store one DFlash target layer at [token, layer, channel]. For hyper-connections,
+    /// collapse streams with the same constant gate as decode. Scratch holds one tile.
+    fn dflash_capture(&self, x: &Buf, out: &Buf, gate: &Buf, scratch: &Buf, n: usize, hc: usize, nt: usize, layer: usize, layers: usize) -> anyhow::Result<()> {
+        let tile = if hc == 0 { nt } else { scratch.len() / (4 * n) };
+        for start in (0..nt).step_by(tile) {
+            let rows = tile.min(nt - start);
+            let (src, base) = if hc > 0 {
+                self.hc_mix(x.addr() + (4 * start * hc * n) as u64, gate.addr(), scratch.addr(), n, hc, rows)?;
+                (scratch, 0)
+            } else { (x, start) };
+            self.batch(&mut || {
+                for r in 0..rows {
+                    self.dtod(src, 4 * (base + r) * n, out, 4 * ((start + r) * layers + layer) * n, 4 * n)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
     // Inkling 2 DSpark GPU speculative drafting kernels:
@@ -674,9 +746,14 @@ pub trait Backend: Send {
                            _hd: usize, _scale: f32, _sel: u64, _sst: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA gather prefill not implemented", self.name())
     }
-    /// `attn_prefill_gather` is available: prefill may hand the QSA rows to it at depth. False keeps the tile sweep at
-    /// every depth: Vulkan has no gather kernel, and CUDA compiles it (`KERNELS`) but has no launch for it yet.
+    /// `attn_prefill_gather` is available: prefill may hand eligible QSA rows to it at depth. False keeps the tile
+    /// sweep for unsupported KV layouts or backends without a gather implementation.
     fn has_qsa_gather(&self) -> bool { false }
+    /// First prompt position eligible for QSA gather. Backends may keep this experimental and disabled by default.
+    fn qsa_gather_min(&self) -> Option<usize> {
+        self.has_qsa_gather().then(|| std::env::var("STRATA_QSA_GATHER").ok()
+            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8 * 1024)).filter(|&n| n > 0)
+    }
     /// QSA indexer keys (see `Model::qsa`): pool the blocks of 4 positions that the `t` raw keys (rows of 128) at
     /// positions step[0] .. complete into `pool` (rows of 128 per block: mean, rms norm with `w`, NEOX rope at the
     /// block's first position). `ring`: 4 rows of 128, the raw keys of the incomplete block (row = position % 4).
@@ -689,9 +766,14 @@ pub trait Backend: Send {
     /// `attn_decode_q`, or block masks into `mask` (rows of `mw` words) for `attn_prefill_m`. `top`: blocks kept.
     /// `win` > 0: a sliding K/V window (`kv_reserve`); only the blocks inside a row's last `win` positions compete. An SWA
     /// layer's window is not passed: selection ignores it, as before the K/V window existed.
-    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize) -> anyhow::Result<()> {
+    /// `par` (see `qsa_par_min`): the backend may select with its multi-block kernels. The output is the same either
+    /// way; the launches are not, so a caller that records a graph keys it by `par`.
+    fn qsa_select(&self, _q: u64, _pool: u64, _score: u64, _sel: u64, _mask: u64, _step: u64, _r0: usize, _rows: usize, _nbs: usize, _top: usize, _sst: usize, _mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         anyhow::bail!("{}: QSA sparse attention not implemented", self.name())
     }
+    /// Positions from which a decode or verify step whose rows select may pass `par` to `qsa_select`.
+    /// `usize::MAX`: never (the backend has only the one-block kernel).
+    fn qsa_par_min(&self) -> usize { usize::MAX }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()>;
     fn norm_gate(&self, o: u64, w: u64, z: u64, n: usize, heads: usize, eps: f32) -> anyhow::Result<()>;
     /// `norm_gate`, then either returns 0, or also writes o (all heads of a token as one row) quantized as `quant_xq`
@@ -711,11 +793,18 @@ pub trait Backend: Send {
     fn hc_mix(&self, _xn: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize) -> anyhow::Result<()> { anyhow::bail!("{}: hyper-connections not implemented", self.name()) }
     /// `hc_write` and then `rms_norm_streams` of the streams it wrote (into `xn`), in one launch where the backend can.
     /// `cnt`: `nt` zeroed u32 the fused kernel uses (and leaves zero) to clear `out` after every stream read it.
-    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64) -> anyhow::Result<()> {
+    /// `xq`: as in `rms_norm_streams`.
+    fn hc_write_norm(&self, r: u64, out: u64, inj: u64, w: u64, xn: u64, n: usize, hc: usize, nt: usize, clear: bool, eps: f32, cnt: u64, xq: u64) -> anyhow::Result<()> {
         let _ = cnt;
         self.hc_write(r, out, inj, n, hc, nt, clear)?;
-        self.rms_norm_streams(r, w, xn, n, hc, nt, eps)
+        self.rms_norm_streams(r, w, xn, n, hc, nt, eps, xq)
     }
+    /// Whether `rms_norm_streams` and `hc_write_norm` write `xq` inside their own launch and `gemvq2_silu` reads it:
+    /// the hyper-connection read then asks the norm for it. `n`: the stream width (n_embd).
+    fn hc_norm_xq(&self, _n: usize) -> bool { false }
+    /// `gemvn(up, lo, ..)` (x rows `up.cols` apart) into a scratch g and then `hc_mix_q(xn, g, out, n, hc, nt, xq)`, in
+    /// one launch where the backend can (false: nothing was run, the caller runs the two). The scratch is not written.
+    fn hc_up_mix_q(&self, _up: &GpuTensor, _lo: u64, _xn: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// `hc_mix`, then `quant_xq` of its output into `xq` when `xq` is not 0, in one launch where the backend can.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
         self.hc_mix(xn, g, out, n, hc, nt)?;
@@ -762,6 +851,18 @@ pub trait Backend: Send {
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()>;
     /// Route `t` tokens (logit rows of n, ids / wts rows of k). `sigmoid` selects sigmoid scores instead of softmax.
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()>;
+    /// MiniCPM5's biased selection and unbiased normalized weights for prefill rows.
+    fn minicpm5_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// MiniCPM5 selects sigmoid router scores plus bias, but weights the chosen experts with the unbiased scores.
+    fn minicpm5_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 routing is not implemented", self.name())
+    }
+    /// Multiply an attention output by the sigmoid of a separate, equally sized gate.
+    fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`
@@ -815,6 +916,18 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    /// Whether `dense_prefetch` does anything here (HIP on gfx12 only).
+    fn dense_prefetch_supported(&self) -> bool { false }
+
+    /// While the CPU worker computes this layer's missed experts, read the next layer's dense weights into L2 / the
+    /// Infinity Cache. `ranges`: `nr` pairs (address, bytes) of `u64` on the device. Returns at once when none of
+    /// the `kt` `slots` missed, and stops when the worker's done flag in `mb` shows `step[1]`. `STRATA_DENSE_PREFETCH`,
+    /// a performance knob only. A no-op where `dense_prefetch_supported` is false.
+    fn dense_prefetch(&self, mb: u64, slots: u64, kt: usize, step: u64, ranges: u64, nr: usize) -> anyhow::Result<()> {
+        let _ = (mb, slots, kt, step, ranges, nr);
+        Ok(())
+    }
+
     /// `moe_gemv` of the down experts (`k` slots per token, x pre-quantized at `xq` when not 0) into `ye`, then
     /// `moe_combine` of ye into x.
     fn moe_down_combine(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, slots: u64, k: usize, h: u64, ye: u64, xq: u64,
@@ -846,7 +959,17 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, device_order};
+    use super::{check_devices, check_margin, device_order};
+
+    /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
+    #[test]
+    fn margin_floor_lets_small_buffers_dip_into_half_the_margin() {
+        const M: usize = 1 << 20;
+        assert!(check_margin(22 * M, 751 * M, 768 * M).is_ok());
+        assert!(check_margin(100 * M, 900 * M, 768 * M).is_ok());
+        assert!(check_margin(400 * M, 751 * M, 768 * M).is_err());
+        assert!(check_margin(0, 383 * M, 768 * M).is_err());
+    }
 
     #[test]
     fn hip_refuses_a_device_split_and_nothing_else() {

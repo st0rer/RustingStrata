@@ -3,7 +3,7 @@
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
 use super::{Ffn, GpuModel, HcAt, Mixer};
-use crate::cpu_worker::TMAX;
+use anyhow::Context;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
 use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
@@ -15,7 +15,7 @@ use super::pf_prof::{self, Pp};
 #[derive(Default)]
 pub(super) struct HandOut {
     buf: Option<Box<dyn crate::backend::SharedHost>>,
-    xs: Vec<f32>,
+    pub(super) xs: Vec<f32>,
     pe: Vec<f32>,
     n: usize,
 }
@@ -99,75 +99,117 @@ pub(super) struct Scratch {
     feat: Option<Buf>,
     /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
     dflash_feat: Option<Buf>,
-    /// `[chunk, n_embd]` hc stream mean (hc targets), input to the DFlash capture.
-    dflash_mean: Option<Buf>,
     /// ids | xrow | inv, `chunk * k` each.
     ints: Buf,
     tiles: Buf,
     staging: Buf,
 }
 
-impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
-        let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
+struct Plan { lay: Lay, total: usize, feat: usize, dflash_feat: usize, ints: usize, tiles: usize, staging: usize }
+
+fn plan(m: &Model, chunk: usize) -> Plan {
+    let c = &m.cfg;
+    let mut stage_bytes = 0;
+    let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+    for il in 0..max_il {
+        if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+        let mut b = 0;
+        for name in MATS {
+            if let Ok(t) = m.w.layer(il, name) {
+                b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
             }
-            stage_bytes = stage_bytes.max(b);
         }
-        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
-        let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
-        let q = c.n_head * c.head_dim;
-        let hd = c.hc_n.max(1) * ne;
-        let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
-        let mut at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
-        let mix_end = at;
+        stage_bytes = stage_bytes.max(b);
+    }
+    let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+    let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
+    let q = c.n_head * c.head_dim;
+    let hd = c.hc_n.max(1) * ne;
+    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    let mut at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    let mix_end = at;
+    at = base;
+    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
+    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let mut total = at.max(mix_end);
+    // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
+    let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
+    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    if c.hc_n > 0 {
         at = base;
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
-        let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-        let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-        let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
-        let mut total = at.max(mix_end);
-        // A dense rotated file rotates mixer inputs too, so its "hr" overlaps neither region.
-        let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
-        let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
-        if c.hc_n > 0 {
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
-            total = at;
-        } else if c.mhc_streams > 0 {
-            let md = c.mhc_streams * ne;
-            at = base;
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            xn = take(md);
-            at = at.max(total);
-            let mut take = |n: usize| { let o = at; at += n * chunk; o };
-            (hg, mix, mo) = (take(md), take(ne), take(ne));
-            total = at;
-        }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        total = at;
+    } else if c.mhc_streams > 0 {
+        let md = c.mhc_streams * ne;
+        at = base;
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        xn = take(md);
+        at = at.max(total);
+        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    }
+    let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+    Plan {
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        total,
+        feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
+        dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
+        ints: 4 * chunk * k,
+        tiles: 2 * n_tiles,
+        staging: if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 },
+    }
+}
+
+impl Scratch {
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        Scratch::from_plan(gpu, chunk, gpu.zeros::<f32>(p.total)?, p)
+    }
+
+    pub fn with_slab(m: &Model, gpu: &dyn Backend, chunk: usize, slab: Buf) -> anyhow::Result<Scratch> {
+        let p = plan(m, chunk);
+        anyhow::ensure!(slab.len() >= 4 * p.total, "prefill slab: {} bytes, {} needed for {chunk} tokens", slab.len(), 4 * p.total);
+        gpu.memset(&slab)?;
+        Scratch::from_plan(gpu, chunk, slab, p)
+    }
+
+    fn from_plan(gpu: &dyn Backend, chunk: usize, slab: Buf, p: Plan) -> anyhow::Result<Scratch> {
         Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(4 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { STAGE_GROUPS * STAGE * stage_bytes } else { 0 })?,
+            chunk, lay: p.lay,
+            slab,
+            feat: (p.feat > 0).then(|| gpu.zeros::<f32>(p.feat)).transpose()?,
+            dflash_feat: (p.dflash_feat > 0).then(|| gpu.zeros::<f32>(p.dflash_feat)).transpose()?,
+            ints: gpu.zeros::<i32>(p.ints)?, tiles: gpu.zeros::<u64>(p.tiles)?,
+            staging: gpu.zeros::<u8>(p.staging)?,
         })
+    }
+
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * plan(m, chunk).total }
+
+    pub fn bytes_for(m: &Model, chunk: usize) -> usize {
+        let p = plan(m, chunk);
+        4 * (p.total + p.feat + p.dflash_feat + p.ints) + 8 * p.tiles + p.staging
+    }
+
+    pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
+
+    pub fn fit_chunk(m: &Model, budget: usize, min: usize, max: usize) -> usize {
+        let (mut lo, mut hi, mut best) = (min, max.max(min), min);
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if Scratch::slab_bytes(m, mid) <= budget { best = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        best
     }
 
     /// Bytes of VRAM this scratch takes.
@@ -185,11 +227,11 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
         if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
-            let t0 = std::time::Instant::now();
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
                 crate::say!(
@@ -200,7 +242,10 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()))?;
+        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
+        let r = r?;
+        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -214,8 +259,24 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+        }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
+        if let Err(e) = self.pf_grow(tokens.len()) {
+            let now = self.pf.as_ref().map_or(0, |p| p.chunk);
+            crate::say!("prefill buffer: {e:#}; the prompt takes {now} tokens a pass");
+        }
+        if self.pf_missing() {
+            if let Some((min, _)) = self.pf_chunk_bounds() {
+                if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
+            }
+            if self.pf_missing() { return short(self); }
+        }
+        let chunk = match self.pf_chunk_min() { 0 => chunk, c => c };
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
         // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
         self.kv_reserve(self.pos + tokens.len())?;
@@ -230,11 +291,6 @@ impl GpuModel<'_> {
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
-                // Keep long Windows WDDM prefill queues below the 2s TDR timeout without affecting Linux.
-                #[cfg(target_os = "windows")]
-                if i + 1 < nchunks {
-                    for q in self.parts() { q.gpu.sync()?; }
-                }
                 crate::term::prefilled(ch.len());
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
@@ -284,6 +340,7 @@ impl GpuModel<'_> {
         let pinned = std::env::var("STRATA_PF_PINNED").map_or(true, |v| v != "0");
         let mut pools: Vec<(Option<SyncSender<Pool>>, Option<Receiver<Pool>>)> = Vec::with_capacity(n);
         for part in rest.iter_mut() {
+            if part.hand.iter_mut().any(|b| b.f32s().len() < cap) { part.hand.clear(); }
             // A failed allocation falls back to Vecs for this hop: an early return here would lose the detached parts.
             while pinned && part.hand.len() < 2 {
                 let Ok(Some(b)) = part.gpu.alloc_shared_host(cap) else { break };
@@ -382,6 +439,8 @@ impl GpuModel<'_> {
         let c = &self.m.cfg;
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return Ok(0) };
         if c.mrope_sections.is_none() { return Ok(0); }
+        let min = self.pf_chunk_min();
+        let chunk = if min == 0 { chunk } else { min.min(chunk) }.max(1);
         let n = embs.len().min(chunk).min(pos.len().saturating_sub(1));
         if n < 2 { return Ok(0); }
         let segs = crate::backend::mrope_segments(&pos[..n]);
@@ -414,7 +473,7 @@ impl GpuModel<'_> {
     }
 
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
-    fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
+    pub(super) fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
         if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
             self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
         }
@@ -422,13 +481,13 @@ impl GpuModel<'_> {
     }
 
     /// Move the hot missed experts into VRAM (all parts of a split model). A fully resident cache has no hot missed
-    /// expert to place: skip the scan over all its entries (issue #34 R2).
-    fn adapt_experts(&mut self) -> anyhow::Result<()> {
+    pub(super) fn adapt_experts(&mut self) -> anyhow::Result<()> {
         let (adapt, keep) = (self.adapt_every > 0, self.keep_decode_set);
         let mut p = Some(&mut *self);
         while let Some(q) = p {
+            let big = q.pf_chunk() > q.pf_chunk_bounds().map_or(usize::MAX, |b| b.0);
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
+                if adapt && !big && !cache.fully_resident() { cache.settle(q.m, &*q.gpu, keep)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -449,6 +508,13 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
+        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        if r.is_err() { let _ = self.pf_end(); }
+        r
+    }
+
+    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+        -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
         self.reset_shortlist();
@@ -468,6 +534,8 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
+        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
+        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -482,20 +550,23 @@ impl GpuModel<'_> {
         self.reply_base.clear();
         self.reply_mark = 0;
         // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
-        if self.windowed(self.cur) { self.reset()?; }
+        let win = self.windowed(self.cur);
+        if win { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
-        // The longest parked state this prompt continues, if it beats the saved one and the stash.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids))
+        // Why a request reused nothing (the caller reports only the count): one line per request at STRATA_VERBOSE=1.
+        crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}) | stash {stashed} (owner {} vs {own}) | parked {} {:?}",
+            tokens.len(), self.saved_owner, self.sys_owner, self.parked.len(),
+            self.parked.iter().map(|p| (p.owner, p.ids.len())).collect::<Vec<_>>());
+        // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
+        // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
+        // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
+        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
-            let copy = self.parked[i].sys.then(|| {
-                let mut c = self.parked[i].clone();
-                c.hits = c.hits.saturating_add(1);
-                c
-            });
+            let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }
             n
@@ -503,17 +574,24 @@ impl GpuModel<'_> {
             self.restore_state()?;
             hit
         } else if stashed > 0 {
-            self.park()?;
+            // A kept reply this prompt does not continue (its reasoning dropped, a regenerate): the prompt goes on
+            // from the history before it, so the reply state is not worth a host copy of its KV.
+            if !self.reply_on_stash() { self.park()?; }
             self.unstash()?;
             stashed
         } else {
+            // Park the history before a kept reply rather than the reply: a later prompt that returns to that
+            // conversation renders the reply as its history does, not as it was decoded.
+            if self.reply_on_stash() { self.unstash()?; }
             self.park()?;
             self.reset()?;
             0
         };
+        self.reply_kept = false;
         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
         // brings its own KV, which may have been computed in other chunks.
         if best.is_some() || stashed == 0 && self.sys.as_ref().is_some_and(|s| reused < s.3.len()) { self.sys = None; }
+        crate::detail!("cache_begin: reused {reused} of keep {keep}");
         Ok(reused)
     }
 
@@ -587,12 +665,6 @@ impl GpuModel<'_> {
                 }
             }
         }
-        for &(sl, _, tokens, ..) in jobs {
-            self.use_slot(sl);
-            self.reset_shortlist();
-            self.note_short_tokens(tokens);
-            if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
-        }
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
 
@@ -630,12 +702,14 @@ impl GpuModel<'_> {
 
     /// `prefill_chunk` on this part only. With `out`, the hidden rows and PLE input this part leaves for the next
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
-    fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
+    pub(super) fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
+        anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
-            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
+            if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf_rows_max())?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
         }
         // Missed experts are read from the mapped weights in the order the staging copies take them.
@@ -651,22 +725,14 @@ impl GpuModel<'_> {
                 // the head part, outside its GPU work, and set the whole pipeline's pace.
                 use rayon::prelude::*;
                 let (m, ne) = (&self.m, self.m.cfg.n_embd);
-                let pe: Vec<f32> = match self.ple_ring.is_some() {
-                    false => Vec::new(),
-                    true => {
-                        let (d, heads) = (self.m.cfg.n_embd_ple, self.m.cfg.n_embd / self.m.cfg.n_embd_ple);
-                        let rows: Vec<Vec<u64>> = toks.iter().map(|&tk| self.m.ple_rows(&mut self.ple_prev, tk)).collect();
-                        let mut pe = vec![0f32; toks.len() * d * heads];
-                        pe.par_chunks_mut(d * heads).zip(rows.par_iter()).for_each(|(o, rs)| self.m.ple_read(rs, o));
-                        pe
-                    }
-                };
+                let pe = if self.ple_ring.is_some() { m.ple_batch(&mut self.ple_prev, toks) } else { Vec::new() };
                 let mut e = vec![0f32; toks.len() * ne * hcn];
                 e.par_chunks_mut(ne * hcn).zip(toks.par_iter()).for_each(|(o, &tk)| {
                     let (first, rest) = o.split_at_mut(ne);
                     m.embed_into(tk, first);
                     for h in rest.chunks_mut(ne) { h.copy_from_slice(first); }
                 });
+                for r in &mut self.rpc { r.prefill(self.pos, toks, &mut e)?; }
                 owned = (e, pe);
                 (&owned.0, &owned.1)
             }
@@ -691,24 +757,19 @@ impl GpuModel<'_> {
         let at = |o: usize| base + 4 * o as u64;
         let l = &pf.lay;
         let (x, h) = (at(0), at(l.h));
-        let ha = HcAt { xn: at(l.xn), lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
+        let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
                         pn: at(l.pn), pv: at(l.pv), gemm: true };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
-        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
-        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument. A backend without
-        // a gather launch (Vulkan, CUDA) keeps the sweep at every depth, as with `STRATA_QSA_GATHER=0`.
-        let gather = self.gpu.has_qsa_gather() && match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(0) => false,
-            Some(n) => self.pos + t >= n,
-            None => self.pos + t >= super::QSA_GATHER_MIN,
-        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
+        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+            && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
-        let fill = rows.is_none() && self.mtp_synced() && self.pf_mrope.is_none();
+        let fill = self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
         // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
@@ -727,15 +788,9 @@ impl GpuModel<'_> {
         };
         // A dense rotated file (`config::Hadamard::dense`): the matrices that read h read its rotation (`hm`, region
         // hr), except ssm_beta and ssm_alpha; the attention and ssm_out outputs and the SwiGLU output are rotated
-        // before their matrices. SAME_X never spans h and hr.
-        let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
-        let hm = if dense.is_some() { at(l.hr) } else { h };
-        let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
-            let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(src, 0, s[if n == ne { 0 } else { 1 }].addr(), perm, at(l.hr), n, r.block, t)?;
-            Ok(at(l.hr))
-        };
-        let sx = if dense.is_some() { 0 } else { SAME_X };
+        // before their matrices. SAME_X never spans h and hr. Set per block in the loop: the MTP draft block (il =
+        // n_layer) is stored plain (`config::Hadamard::from_gguf`).
+        let file_dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
         let cpu_enabled = c.hadamard.is_none() && (rows.is_some() || self.m.w.g.moe.prefill_cpu);
         let fixed_cpu_frac = self.m.w.g.moe.cpu_frac
             .filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
@@ -776,6 +831,14 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            let dense = file_dense.filter(|_| il < c.n_layer);
+            let hm = if dense.is_some() { at(l.hr) } else { h };
+            let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
+                let Some((s, r)) = dense else { return Ok(src) };
+                g.hadamard(src, 0, s[if n == ne { 0 } else { 2 }].addr(), perm, at(l.hr), n, r.block, t)?;
+                Ok(at(l.hr))
+            };
+            let sx = if dense.is_some() { 0 } else { SAME_X };
             let cpu_frac = if cpu_enabled { fixed_cpu_frac.unwrap_or(self.cpu_frac) } else { 0.0 };
             let early = if let Some(experts) = ahead.take() {
                 experts
@@ -948,7 +1011,25 @@ impl GpuModel<'_> {
                     g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
+                Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
+                    anyhow::ensure!(rows.is_none(), "MiniCPM5 prefill currently supports one sequence");
+                    let (kk, vv) = (at(l.c), at(l.c + 2 * n * kv));
+                    g.gemm_dense(q, t, hm, ne, at(l.b), nh * hd, 0)?;
+                    g.gemm_dense(k, t, hm, ne, kk, kv, SAME_X)?;
+                    g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                    g.gemm_dense(gate, t, hm, ne, at(l.a), nh * hd, SAME_X)?;
+                    if c.rope_layer.get(il).copied().unwrap_or(true) {
+                        self.rope_chunk(at(l.b), hd, t, nh, rope)?;
+                        self.rope_chunk(kk, hd, t, nkv, rope)?;
+                    }
+                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
+                        1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
+                    g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;
+                    g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact)?;
+                }
                 Mixer::Attn { q, k, v, qn, kn, o, sink, .. } if let Some((_, splits)) = rows => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // As `batch_rows` on a dense model: each row reads and extends its own slot's KV.
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
@@ -963,7 +1044,8 @@ impl GpuModel<'_> {
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
-                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
                     let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
                     let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
@@ -1004,10 +1086,10 @@ impl GpuModel<'_> {
                                     let rows = super::QSA_ROWS.min(t - r0);
                                     if gather {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
-                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw)?;
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, kw, false)?;
                                     } else {
                                         g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool[self.cur].addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw)?;
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, kw, false)?;
                                     }
                                 }
                                 pp.mark(&**g, pf_prof::QSA_SEL)?;
@@ -1019,7 +1101,7 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
+                            let bytes = (g.kv_words((self.pos + t) * kv, hd) * 2).min(sk.len());
                             g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
                             g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
                             (sk.addr(), sv.addr())
@@ -1088,7 +1170,7 @@ impl GpuModel<'_> {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
                 }
-                Ffn::Moe { router, shared } => {
+                Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let ids_d = pf.ints.addr();
                     let read = if cpu_enabled && fixed_cpu_frac != Some(0.0) {
@@ -1100,7 +1182,11 @@ impl GpuModel<'_> {
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
                         Ok(())
                     })?;
-                    g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    if let Some(bias) = bias {
+                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
+                    } else {
+                        g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    }
                     let (sh, sg) = match shared {
                         Some(s) => {
                             g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
@@ -1400,26 +1486,7 @@ impl GpuModel<'_> {
             if il < c.n_layer {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
-                        let n_ids = df.cfg.target_layer_ids.len();
-                        // hc targets (qwen4exp): collapse the hc streams to their plain mean first
-                        // (mirrors llama.cpp's hc_stream_mean); see the step-side note. hc_mix's gate
-                        // buffer holds TMAX rows, so tile over TMAX-position blocks.
-                        if c.hc_n > 0 {
-                            let dfm = pf.dflash_mean.as_ref().expect("dflash_mean with hc");
-                            let mut done = 0;
-                            while done < t {
-                                let rows = (t - done).min(TMAX);
-                                g.hc_mix(pf.slab.addr() + 4 * (done * c.hc_n * ne) as u64, df.dfg.addr(), dfm.addr() + 4 * (done * ne) as u64, ne, c.hc_n, rows)?;
-                                for r in 0..rows {
-                                    g.dtod(dfm, 4 * (done + r) * ne, dff, 4 * ((done + r) * n_ids + idx) * ne, 4 * ne)?;
-                                }
-                                done += rows;
-                            }
-                        } else {
-                            for r in 0..t {
-                                g.dtod(&pf.slab, 4 * r * ne, dff, 4 * (r * n_ids + idx) * ne, 4 * ne)?;
-                            }
-                        }
+                        g.dflash_capture(&pf.slab, dff, &df.dfg, &df.dfm, ne, c.hc_n, t, idx, df.cfg.target_layer_ids.len())?;
                     }
                 }
             }
@@ -1469,8 +1536,7 @@ impl GpuModel<'_> {
             // Row 0 of `x` gets the last hidden state (the draft head's layer above did it when it ran).
             if !fill { g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?; }
         }
-        if rows.is_none()
-            && let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
+        if let (Some(pf), Some(df)) = (&self.pf, &self.dflash)
             && let Some(dff) = &pf.dflash_feat
         {
             let g = &self.gpu;
@@ -1496,7 +1562,7 @@ impl GpuModel<'_> {
                 )?;
             }
         }
-        if rows.is_none() && let Some(df) = self.dflash.as_mut() {
+        if let Some(df) = self.dflash.as_mut() {
             df.pos += t;
             df.pend_ctx = 0;
         }
@@ -1597,6 +1663,7 @@ impl GpuModel<'_> {
             let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
             for (i, ly) in self.layers.iter().enumerate() {
                 let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
+                let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                 let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
                 g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
                 g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
@@ -1631,10 +1698,7 @@ impl GpuModel<'_> {
         };
         let mut q = Some(&mut *self);
         while let Some(p) = q {
-            for &(s, tok, _) in rows {
-                *p.slot_pos(s) += 1;
-                p.note_batched_step_slot(s, tok);
-            }
+            for &(s, ..) in rows { *p.slot_pos(s) += 1; }
             p.row_tokens += t;
             p.after_experts(t, p.row_tokens)?;
             q = p.next.as_deref_mut();
@@ -1687,7 +1751,7 @@ mod tests {
             let addr = self.next_addr.fetch_add(((words.max(1) * 4) as u64).next_multiple_of(256), Ordering::Relaxed);
             Ok((Buf::new(addr, words.max(1) * 4, v), ptr))
         }
-        fn kv_words(&self, n: usize) -> usize { n }
+        fn kv_words(&self, n: usize, _hd: usize) -> usize { n }
         fn kv_rows(&self) -> bool { true }
         fn rms_norm_rope_qk_rows(&self, _q: u64, _qs: usize, _qw: u64, _qo: u64, _nh: usize, _k: u64, _kw: u64, _ko: u64, _nkv: usize, _hd: usize, _eps: f32, _nr: usize, _step: u64, _base: f32, _v: u64, _kvt: u64, _nt: usize) -> anyhow::Result<()> { Ok(()) }
         fn attn_rows(&self, _q: u64, _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize, _scale: f32, _nt: usize, _sink: u64, _win: usize, _kvt: u64, _splits: usize) -> anyhow::Result<()> { Ok(()) }
@@ -2028,5 +2092,210 @@ mod tests {
         assert_eq!(gm1.pos, 2);
         assert_eq!(gm1.mtp.as_ref().unwrap().pos, 1);
         assert!(gm1.mtp_synced());
+    }
+
+    #[test]
+    fn prompt_cache_rejects_directory_or_file_parent_without_binding_path() {
+        let path = write_tiny_mtp_gguf("pc_dir_guard", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("strata_pc_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("regular.bin");
+        std::fs::write(&file, b"not-a-dir").unwrap();
+
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
+        gm.cache_ram = 1 << 20;
+
+        assert!(gm.load_prompt_cache(&dir).is_err(), "passing a directory directly must fail");
+        assert!(gm.prompt_cache_path.is_none(), "failed directory load must not bind prompt_cache_path");
+
+        let under_file = file.join("model.stratapc");
+        assert!(gm.load_prompt_cache(&under_file).is_err(), "passing a file as parent directory must fail");
+        assert!(gm.prompt_cache_path.is_none(), "failed file-parent load must not bind prompt_cache_path");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_per_model_files_survive_model_switch_and_flush_kept_reply() {
+        let path_a = write_tiny_mtp_gguf("pc_model_a", 2);
+        let path_b = write_tiny_mtp_gguf("pc_model_b", 0);
+        let gg_a = Gguf::open(&path_a.0).unwrap();
+        let gg_b = Gguf::open(&path_b.0).unwrap();
+        let m_a = Model::load(&gg_a).unwrap();
+        let m_b = Model::load(&gg_b).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("strata_pc_models_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file_a = dir.join("model_a.stratapc");
+        let file_b = dir.join("model_b.stratapc");
+
+        // Model A prefills, keeps a reply in saved state, and flushes on unload.
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&file_a).unwrap();
+            let (_, reused) = gm_a.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            assert!(file_a.exists());
+            // Simulate a generated reply token kept in GPU state before model switch.
+            gm_a.prefill(&[5]).unwrap();
+            gm_a.save_state().unwrap();
+            (gm_a.saved_ids, gm_a.saved_owner) = (vec![1, 2, 3, 4, 5], gm_a.owner);
+            gm_a.sync_saved_to_prompt_cache().unwrap();
+            // Drafter-off image turn must not overwrite the drafter-enabled cache file.
+            let before = std::fs::read(&file_a).unwrap();
+            let mtp = gm_a.mtp.take();
+            gm_a.drafts_off = Some((mtp, None, None));
+            gm_a.saved_ids = vec![9, 10, 11, 12, 13];
+            gm_a.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&file_a).unwrap(), before);
+        }
+
+        // Switching to Model B (different layout/fingerprint: k=0 vs k=2) writes its own cache file without touching Model A's.
+        {
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm_b.short = 1;
+            gm_b.cache_ram = 8 << 20;
+            gm_b.load_prompt_cache(&file_b).unwrap();
+            let (_, reused) = gm_b.prefill_cached(&[7, 8, 9, 10], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            assert!(file_b.exists());
+            assert!(file_a.exists());
+        }
+
+        // Reloading Model A and Model B restores each model's cached tokens (including A's flushed reply).
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&file_a).unwrap();
+            let (_, reused_a) = gm_a.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            assert_eq!(reused_a, 5, "Model A must reuse its flushed prompt + reply tokens after Model B ran");
+
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm_b.short = 1;
+            gm_b.cache_ram = 8 << 20;
+            gm_b.load_prompt_cache(&file_b).unwrap();
+            let (_, reused_b) = gm_b.prefill_cached(&[7, 8, 9, 11], 0, 3).unwrap();
+            assert_eq!(reused_b, 3, "Model B must reuse its own cached prefix after Model A reloaded");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_keeps_the_history_before_a_kept_reply() {
+        // A kept reply's state supersedes the state at the end of its history, but a next turn that renders the
+        // reply differently (its reasoning dropped) continues only that history. In memory the stash serves it;
+        // after a restart the prompt cache file must too.
+        let path = write_tiny_mtp_gguf("pc_stash", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_stash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("stash.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            gm.load_prompt_cache(&file).unwrap();
+            // History [1, 2, 3] (kept), generation prompt [4], then a reply token 5 kept as the saved state.
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            gm.prefill(&[5]).unwrap();
+            gm.save_reply_state(0).unwrap();
+            (gm.saved_ids, gm.saved_owner, gm.reply_kept) = (vec![1, 2, 3, 4, 5], gm.owner, true);
+            gm.sync_saved_to_prompt_cache().unwrap();
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&file).unwrap();
+        // The next turn renders the reply as 6, not 5: only the history before it is a prefix.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 6, 7, 8], 0, 5).unwrap();
+        assert_eq!(reused, 3, "the history before the kept reply must survive a restart");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
+        let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
+        let path_b = write_tiny_mtp_gguf("pc_nobind_b", 0);
+        let gg_a = Gguf::open(&path_a.0).unwrap();
+        let gg_b = Gguf::open(&path_b.0).unwrap();
+        let m_a = Model::load(&gg_a).unwrap();
+        let m_b = Model::load(&gg_b).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("strata_pc_nobind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Unrelated non-STRATAPC file must not be bound or overwritten.
+        let unrelated = dir.join("notes.txt");
+        let sentinel = b"important user notes";
+        std::fs::write(&unrelated, sentinel).unwrap();
+        {
+            let mut gm = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            assert!(gm.load_prompt_cache(&unrelated).is_err());
+            assert!(gm.prompt_cache_path.is_none(), "non-STRATAPC load error must not bind prompt_cache_path");
+            gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&unrelated).unwrap(), sentinel);
+        }
+
+        // 2. Truncated/corrupt STRATAPC file must not be bound or overwritten.
+        let corrupt = dir.join("corrupt.stratapc");
+        let corrupt_bytes = b"STRATAPC\x01\x00\x00\x00";
+        std::fs::write(&corrupt, corrupt_bytes).unwrap();
+        {
+            let mut gm = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm.short = 1;
+            gm.cache_ram = 8 << 20;
+            assert!(gm.load_prompt_cache(&corrupt).is_err());
+            assert!(gm.prompt_cache_path.is_none(), "corrupt file load error must not bind prompt_cache_path");
+            gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            gm.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&corrupt).unwrap(), corrupt_bytes);
+        }
+
+        // 3. Incompatible fingerprint (Model B loading Model A's file) must not bind or clobber Model A's cache.
+        let shared = dir.join("shared.stratapc");
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&shared).unwrap();
+            gm_a.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert!(shared.exists());
+        }
+        let saved_a = std::fs::read(&shared).unwrap();
+        {
+            let mut gm_b = GpuModel::load(&m_b, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            gm_b.short = 1;
+            gm_b.cache_ram = 8 << 20;
+            assert!(gm_b.load_prompt_cache(&shared).is_err());
+            assert!(gm_b.prompt_cache_path.is_none(), "fingerprint mismatch must not bind prompt_cache_path");
+            gm_b.prefill_cached(&[7, 8, 9, 10], 0, 3).unwrap();
+            gm_b.sync_saved_to_prompt_cache().unwrap();
+            assert_eq!(std::fs::read(&shared).unwrap(), saved_a, "rejected cache file must remain intact");
+        }
+        // Model A can still reload its intact cache after Model B refused it.
+        {
+            let mut gm_a = GpuModel::load(&m_a, StubBackend::new(), 32, 4, 0, 2).unwrap();
+            gm_a.short = 1;
+            gm_a.cache_ram = 8 << 20;
+            gm_a.load_prompt_cache(&shared).unwrap();
+            let (_, reused) = gm_a.prefill_cached(&[1, 2, 3, 5], 0, 3).unwrap();
+            assert_eq!(reused, 3);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
