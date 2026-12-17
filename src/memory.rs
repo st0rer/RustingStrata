@@ -36,6 +36,63 @@ pub fn total_ram() -> Option<u64> {
     None
 }
 
+/// One `/proc/pressure/memory` line (Linux PSI): stall percentages over 10/60/300 s and total stall microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PressureLine { pub avg10: f32, pub avg60: f32, pub avg300: f32, pub total_us: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemoryPressure { pub some: PressureLine, pub full: Option<PressureLine> }
+
+fn parse_pressure_line(line: &str) -> Option<PressureLine> {
+    let mut p = PressureLine::default();
+    for tok in line.split_whitespace() {
+        let (k, v) = tok.split_once('=')?;
+        match k {
+            "avg10" => p.avg10 = v.parse().ok()?,
+            "avg60" => p.avg60 = v.parse().ok()?,
+            "avg300" => p.avg300 = v.parse().ok()?,
+            "total" => p.total_us = v.parse().ok()?,
+            _ => {}
+        }
+    }
+    Some(p)
+}
+
+/// Parse `/proc/pressure/memory` (`some ...` and optional `full ...` lines).
+pub fn parse_pressure(text: &str) -> Option<MemoryPressure> {
+    let mut some = None;
+    let mut full = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("some ") { some = parse_pressure_line(rest); }
+        else if let Some(rest) = line.strip_prefix("full ") { full = parse_pressure_line(rest); }
+    }
+    Some(MemoryPressure { some: some?, full })
+}
+
+/// Current Linux memory pressure, or `None` when unavailable (non-Linux or PSI not exposed).
+pub fn read_memory_pressure() -> Option<MemoryPressure> {
+    #[cfg(target_os = "linux")]
+    {
+        let t = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+        return parse_pressure(&t);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Whether OS memory pressure is high enough to shrink host caches: PSI `some avg10` >= `STRATA_PSI_PCT` (default 10
+/// percent; 0 disables). Magnitude lowers its cache budget on a pressure event; this reads the same Linux signal
+/// when a cache decision is made.
+pub fn memory_pressure_high() -> bool {
+    let pct: f32 = std::env::var("STRATA_PSI_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    pct > 0.0 && read_memory_pressure().is_some_and(|p| p.some.avg10 >= pct)
+}
+
+/// Host cache budget under memory pressure: halved while the OS reports a high stall share.
+pub fn effective_parked_budget(cache_ram: usize, pressure: bool) -> usize {
+    if pressure { cache_ram / 2 } else { cache_ram }
+}
+
 /// RAM that programs can still take (Linux MemAvailable or Windows ullAvailPhys), or `None`.
 pub fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -453,4 +510,16 @@ mod tests {
         assert_eq!(&*big, payload.as_slice());
         assert_eq!(&*big.clone(), payload.as_slice());
     }
+    #[test]
+    fn parses_psi_memory_and_halves_budget_under_pressure() {
+        let txt = "some avg10=12.34 avg60=0.45 avg300=0.00 total=123456\nfull avg10=1.00 avg60=0.20 avg300=0.00 total=42\n";
+        let p = super::parse_pressure(txt).unwrap();
+        assert!((p.some.avg10 - 12.34).abs() < 1e-4);
+        assert_eq!(p.some.total_us, 123456);
+        assert!((p.full.unwrap().avg10 - 1.0).abs() < 1e-4);
+        assert_eq!(super::effective_parked_budget(1000, false), 1000);
+        assert_eq!(super::effective_parked_budget(1000, true), 500);
+        assert!(super::parse_pressure("some avg10=x").is_none());
+    }
+
 }

@@ -257,9 +257,19 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, /// Times a request resumed from this state (prefix-cache worth).
     hits: u32 }
 
+/// One KV copy: an owned buffer that may be a shared prefix of a longer state's buffer (`data` holds `rows*row` bytes,
+/// only the first `used` bytes belong to this state). A stash then shares its parent's rows by `Arc` instead of copying.
+#[derive(Clone)]
+struct KvCopy { data: std::sync::Arc<Vec<u8>>, used: usize, row: usize }
+
+impl KvCopy {
+    fn len(&self) -> usize { self.used }
+    fn slice(&self) -> &[u8] { &self.data[..self.used] }
+}
+
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
-struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+struct PartCopy { ple_prev: [i64; 2], slot: Vec<std::sync::Arc<Vec<u8>>>, kv: Vec<KvCopy> }
 
 /// Which parked state to drop when host memory is over budget: the least worth per byte, where worth is the prefill
 /// tokens it saves weighted by how often a request resumed from it (`(1 + hits) * tokens`); system-prompt states are
@@ -281,7 +291,7 @@ pub(crate) fn eviction_victim(entries: &[(usize, u32, usize, bool)]) -> Option<u
 }
 
 impl Parked {
-    fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    fn bytes(&self) -> usize { self.parts.iter().map(|p| p.slot.iter().map(|v| v.len()).sum::<usize>() + p.kv.iter().map(KvCopy::len).sum::<usize>()).sum() }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
@@ -294,9 +304,8 @@ impl Parked {
             && self.parts.iter().zip(&other.parts).all(|(x, y)| {
                 x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
                     && x.kv.len() == y.kv.len()
-                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % self.ids.len() == 0
-                        && n.len() % other.ids.len() == 0
-                        && m.len() / self.ids.len() == n.len() / other.ids.len())
+                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.row == n.row
+                        && m.used == m.row * self.ids.len() && n.used == n.row * other.ids.len())
             })
     }
 }
@@ -824,7 +833,7 @@ struct Seq { pos: usize, rope: i32, saved: Vec<(Buf, Buf)>, saved_pos: usize, sa
              ple_prev: [i64; 2], saved_ple_prev: [i64; 2], ple_undo: ([i64; 2], Vec<u32>) }
 
 /// See `GpuModel::sys`.
-type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
+type Stash = (Vec<std::sync::Arc<Vec<u8>>>, usize, [i64; 2], Vec<u32>);
 
 /// Maximum number of intermediate DeltaNet + conv state snapshots written during a multi-token verify pass.
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
@@ -2256,7 +2265,10 @@ impl<'a> GpuModel<'a> {
             let Some(m) = q.next() else { return false };
             let (slot, kv) = (m.slot_lens(), m.kv_bufs());
             slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| {
+                    let row = b.len() / r;
+                    d.row == row && d.used == row * n && d.data.len() >= d.used
+                })
         })
     }
 
@@ -3242,7 +3254,7 @@ impl<'a> GpuModel<'a> {
             let (ids, owner) = (self.saved_ids.clone(), self.saved_owner);
             let mut p = Some(&mut *self);
             while let Some(q) = p {
-                let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+                let data: Vec<_> = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len()).map(std::sync::Arc::new)).collect::<anyhow::Result<_>>()?;
                 q.sys = Some((data, q.saved_pos, q.saved_ple_prev, ids.clone()));
                 q.sys_owner = owner;
                 p = q.next.as_deref_mut();
@@ -3291,7 +3303,7 @@ impl<'a> GpuModel<'a> {
         }
         let mut p = Some(&mut *self);
         while let Some(q) = p {
-            let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
+            let data: Vec<_> = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len()).map(std::sync::Arc::new)).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
             (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
@@ -3341,8 +3353,11 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(self);
         while let Some(q) = p {
             let g = &q.gpu;
-            let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
+            let slot: Vec<_> = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len()).map(std::sync::Arc::new)).collect::<anyhow::Result<_>>()?;
+            let kv: Vec<_> = q.kv_bufs().iter().map(|(b, r)| {
+                let (row, used) = (b.len() / r, b.len() / r * n);
+                g.get::<u8>(b, 0, used).map(|data| KvCopy { data: std::sync::Arc::new(data), used, row })
+            }).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
@@ -3361,8 +3376,11 @@ impl<'a> GpuModel<'a> {
             pk.hits = h;
         }
         self.parked.insert(0, pk);
+        let pressure = crate::memory::memory_pressure_high();
+        let budget = crate::memory::effective_parked_budget(self.cache_ram, pressure);
+        if pressure && self.cache_ram > 0 { crate::detail!("park: OS memory pressure, host cache budget {} -> {budget} B", self.cache_ram); }
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
-        while total > self.cache_ram {
+        while total > budget {
             let meta: Vec<(usize, u32, usize, bool)> = self.parked.iter()
                 .map(|p| (p.ids.len(), p.hits, p.bytes(), p.sys)).collect();
             match eviction_victim(&meta) {
@@ -3370,7 +3388,7 @@ impl<'a> GpuModel<'a> {
                 None => break,
             }
         }
-        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
+        crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), budget);
     }
 
     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
@@ -3472,12 +3490,12 @@ impl<'a> GpuModel<'a> {
                 w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
                 for s in &part.slot {
                     w.write_all(&(s.len() as u64).to_le_bytes())?;
-                    w.write_all(s)?;
+                    w.write_all(s.as_slice())?;
                 }
                 w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
                 for k in &part.kv {
-                    w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
+                    w.write_all(&(k.used as u64).to_le_bytes())?;
+                    w.write_all(k.slice())?;
                 }
             }
         }
@@ -3580,7 +3598,7 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    slot.push(buf);
+                    slot.push(std::sync::Arc::new(buf));
                 }
                 r.read_exact(&mut u4)?;
                 let n_kv = u32::from_le_bytes(u4) as usize;
@@ -3591,7 +3609,9 @@ impl<'a> GpuModel<'a> {
                     ensure!(len <= file_len, "truncated or corrupt");
                     let mut buf = vec![0u8; len];
                     r.read_exact(&mut buf)?;
-                    kv.push(buf);
+                    ensure!(ids.is_empty() || len % ids.len() == 0, "pickled KV copy length {len} is not a whole number of rows");
+                    let row = if ids.is_empty() { len } else { len / ids.len() };
+                    kv.push(KvCopy { data: std::sync::Arc::new(buf), used: len, row });
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
@@ -3610,7 +3630,10 @@ impl<'a> GpuModel<'a> {
         let (mut parts, mut p) = (vec![], Some(self));
         while let Some(q) = p {
             let s = q.sys.as_ref().context("stash missing in a part")?;
-            let kv = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
+            let kv: Vec<_> = pk.parts[parts.len()].kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| {
+                let row = b.len() / r;
+                KvCopy { data: d.data.clone(), used: row * n, row }
+            }).collect();
             parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
@@ -3681,8 +3704,8 @@ impl<'a> GpuModel<'a> {
         let mut q = Some(&mut *self);
         for c in p.parts {
             let Some(m) = q else { break };
-            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
-            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
+            for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d.as_slice(), b, 0)?; }
+            for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d.slice(), b, 0)?; }
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner);
             q = m.next.as_deref_mut();
         }
@@ -3695,7 +3718,7 @@ impl<'a> GpuModel<'a> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             let s = q.sys.as_ref().ok_or_else(|| anyhow::anyhow!("unstash without stash"))?;
-            for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d, b, 0)?; }
+            for (b, d) in q.slot().iter().zip(&s.0) { q.gpu.put(d.as_slice(), b, 0)?; }
             (q.saved_pos, q.saved_ple_prev, q.saved_ids, q.saved_owner) = (s.1, s.2, s.3.clone(), q.sys_owner);
             p = q.next.as_deref_mut();
         }
@@ -5895,8 +5918,9 @@ mod tests {
     fn parked_shape_is_the_buffers_not_the_token_count() {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
         let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false, hits: 0,
-            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
-                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+            parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| std::sync::Arc::new(vec![0u8; n])).collect(),
+                kv: kv.iter().map(|&n| super::KvCopy { data: std::sync::Arc::new(vec![0u8; n]), used: n,
+                    row: if ids > 0 { n / ids } else { n } }).collect() }] };
         let base = parked(10, &[4], &[80]);
         assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
         assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
