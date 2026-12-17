@@ -4356,7 +4356,7 @@ extern "C" __global__ void vit_attn(const float* q, const float* k, const float*
 // columns. hd % 4 == 0 (float4 loads). Other GPUs, and HIP, run the scalar vit_attn (the launcher picks).
 template <int HP>
 __device__ __forceinline__ void vit_attn_tc_t(const float* q, const float* k, const float* v, float* out, int n, int nh, int hd, float scale) {
-#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+#if !STRATA_HIP && __CUDA_ARCH__ >= 750 && !MMA_FMA
     constexpr int BQ = 64, BK = 32, PQ = HP + 8;
     __shared__ __align__(16) u16 qs[BQ * PQ], ks[BK * PQ], vs[BK * PQ];
     const int h = blockIdx.y, q0 = blockIdx.x * BQ, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -6567,7 +6567,7 @@ extern "C" __global__ void __launch_bounds__(192) ink_attn_prefill_128_tc(
         const u16* kc, const u16* vc, const u16* kc_new, const u16* vc_new,
         const float* bias, float* outp,
         int pos, int nt, int nh, int nkv, int nr, int ext, int ring, int win) {
-#if !STRATA_HIP && __CUDA_ARCH__ >= 800
+#if !STRATA_HIP && __CUDA_ARCH__ >= 750 && !MMA_FMA
     constexpr int HD = 128, PQ = HD + 8, BK = 32, TS = 49;
     __shared__ __align__(16) u16 ks[BK * PQ], vs[BK * PQ];
     __shared__ float ts[6][16 * TS];

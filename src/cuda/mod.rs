@@ -222,6 +222,8 @@ pub struct Gpu {
     dp4a_gemm: bool,
     /// Turing sm_75 with tensor cores: dual `m8n8k16` INT8 prefill GEMM (`gemmi_*`/`gemmis_*`).
     turing_i8: bool,
+    /// Turing sm_75 with FP16 tensor cores (`!MMA_FMA`): enables `vit_attn_tc_*` and `ink_attn_prefill_128_tc`.
+    turing_tc: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
     q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
@@ -514,6 +516,14 @@ fn attn_prefill_smem(hd: usize) -> usize { attn_prefill_smem_bk(hd, FA_BK) }
 pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
     let pq = hd + ATTN_SMEM_PAD;
     2 * (FA_BQ + 2 * bk) * pq + 2 * FA_BQ * (bk + ATTN_SMEM_PAD)
+}
+
+/// Dynamic shared memory requested by `mla_attn_tc` (32 heads/block) and SIMT `mla_attn` (4 heads/block).
+pub(crate) const fn mla_attn_tc_smem(hd: usize) -> usize {
+    4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64)
+}
+pub(crate) const fn mla_attn_simt_smem(hd: usize) -> usize {
+    4 * 4 * hd + 128 * (hd / 2 + 1)
 }
 
 /// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
@@ -965,6 +975,7 @@ impl Gpu {
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         if turing_i8 { crate::detail!("cuda device {device}: Turing sm_75 INT8 tensor-core prefill GEMM (m8n8k16) enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
+        let turing_tc = turing && !mma_fma;
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
@@ -1010,7 +1021,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, env, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, turing_tc, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, env, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1647,6 +1658,7 @@ impl Backend for Gpu {
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             turing_i8: self.turing_i8,
+            turing_tc: self.turing_tc,
             q8,
             prefill_input: Default::default(),
             moe_gate_q8: Default::default(),
@@ -1910,9 +1922,14 @@ impl Backend for Gpu {
     }
 
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.store(false, Relaxed); }
+        }
         self.in_copy.store(true, Relaxed);
+        let _reset = Reset(&self.in_copy);
         let r = f();
-        self.in_copy.store(false, Relaxed);
+        drop(_reset);
         *self.copy_ev.lock().unwrap() = Some(self.copy.record_event(None)?);
         r
     }
@@ -2424,7 +2441,7 @@ impl Backend for Gpu {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(matches!(hd, 32 | 64 | 128), "ink_attn_prefill: unsupported hd={hd}");
         let g = nh / nkv.max(1);
-        if hd == 128 && self.kv_mode == 0 && self.flags.attn_tc && self.int8_mma && nr == 16 && nkv > 0 && nh % nkv == 0 && g <= 3 && !self.flags.attn_old {
+        if hd == 128 && self.kv_mode == 0 && self.flags.attn_tc && (self.int8_mma || self.turing_tc) && nr == 16 && nkv > 0 && nh % nkv == 0 && g <= 3 && !self.flags.attn_old {
             launch!(self, "ink_attn_prefill_128_tc", cfg((nt.div_ceil(32) as u32, nkv as u32), (64 * g) as u32, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, ring.max(1) as i32, win as i32);
@@ -2593,11 +2610,14 @@ impl Backend for Gpu {
     }
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
-        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && !self.env.mla_simt;
+        // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`) when its shared memory fits
+        // the device (Turing sm_75 caps at 64 KiB, so DeepSeek hd=576/640 falls back cleanly to SIMT `mla_attn` on GPU
+        // instead of failing the launch and falling back to CPU).
+        let tc_smem = mla_attn_tc_smem(hd);
+        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && !self.env.mla_simt && tc_smem <= self.max_smem as usize;
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
         let hb = if tc { 32 } else { 4 };
-        let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
+        let smem = if tc { tc_smem } else { mla_attn_simt_smem(hd) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
         // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
         let blocks = nt * nh / hb;
@@ -2629,9 +2649,9 @@ impl Backend for Gpu {
     }
 
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
-        // sm_80+: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps the scalar one).
+        // sm_75+ with tensor cores: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps scalar).
         let tc = [80, 128].into_iter().find(|&p| hd <= p);
-        if let Some(p) = tc.filter(|_| self.int8_mma && hd % 4 == 0 && !self.env.vit_scalar) {
+        if let Some(p) = tc.filter(|_| (self.int8_mma || self.turing_tc) && hd % 4 == 0 && !self.env.vit_scalar) {
             let kn = if p == 80 { "vit_attn_tc_80" } else { "vit_attn_tc_128" };
             launch!(self, kn, cfg((n.div_ceil(64) as u32, nh as u32), 128, 0),
                 q, k, v, out, n as i32, nh as i32, hd as i32, scale);
@@ -3199,6 +3219,18 @@ mod tests {
     fn device_log_names_turing_not_volta() {
         assert!(super::device_log(0, "x", "sm_75", (7, 5), false).contains("Turing"));
         assert!(super::device_log(0, "x", "sm_70", (7, 0), false).contains("Volta"));
+    }
+
+    #[test]
+    fn mla_attn_smem_turing_64k_falls_back_to_simt() {
+        const TURING_SMEM: usize = 64 << 10;
+        const AMPERE_SMEM: usize = 99 << 10;
+        for hd in [576usize, 640] {
+            assert!(super::mla_attn_tc_smem(hd) > TURING_SMEM, "hd={hd}: tc exceeds Turing 64 KiB");
+            assert!(super::mla_attn_simt_smem(hd) <= TURING_SMEM, "hd={hd}: SIMT must fit Turing 64 KiB");
+            assert!(super::mla_attn_tc_smem(hd) <= AMPERE_SMEM, "hd={hd}: tc must fit Ampere 99 KiB");
+        }
+        assert!(super::mla_attn_tc_smem(448) <= TURING_SMEM, "smaller hd still fits tc on Turing");
     }
 
     #[test]
