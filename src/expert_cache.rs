@@ -162,6 +162,10 @@ pub struct ExpertCache {
     /// The experts are read in place from the mapped model file (`map_experts`): no pools, every expert resident.
     mapped: bool,
     arena: bool,
+    /// Reused scratch buffers for `swap` (avoids per-adapt Vec allocations across 10K+ experts).
+    swap_hot: Vec<usize>,
+    swap_cold: Vec<usize>,
+    swap_touched: Vec<usize>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -346,7 +350,7 @@ impl ExpertCache {
         }
         let prompt = vec![0.0; counts.len()];
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped };
+            arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -738,28 +742,64 @@ impl ExpertCache {
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
+        let mut plan: Vec<(usize, usize, usize)> = Vec::new(); // (p, h, slot)
+        self.swap_touched.clear();
         for p in 0..self.pools.len() {
-            let mut hot: Vec<usize> = (0..self.counts.len())
-                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
-            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
-            smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
-            let mut touched = Vec::new();
-            for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+            if self.pools[p].owner.is_empty() || max_swaps == 0 { continue; }
+            self.swap_hot.clear();
+            for i in 0..self.counts.len() {
+                if self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0) {
+                    self.swap_hot.push(i);
+                }
+            }
+            if self.swap_hot.is_empty() { continue; }
+            let counts = &self.counts;
+            smallest(&mut self.swap_hot, max_swaps, |&a, &b| counts[b].total_cmp(&counts[a]));
+            self.swap_cold.clear();
+            self.swap_cold.extend(0..self.pools[p].owner.len());
+            let owners = &self.pools[p].owner;
+            smallest(&mut self.swap_cold, max_swaps, |&a, &b| {
+                let (ila, ea) = owners[a];
+                let (ilb, eb) = owners[b];
+                counts[ila * n + ea].total_cmp(&counts[ilb * n + eb])
+            });
+            for (&h, &slot) in self.swap_hot.iter().zip(&self.swap_cold).take(max_swaps) {
+                let (oil, oe) = self.pools[p].owner[slot];
+                if self.counts[h] < 1.5 * self.counts[oil * n + oe] + 2.0 { break; }
+                plan.push((p, h, slot));
+            }
+        }
+        if plan.is_empty() { return Ok(()); }
+        // Pipeline all H2D expert transfers onto the dedicated copy stream (pinned DMA / ring without pageable
+        // staging on the compute stream), then join on the GPU before publishing updated `table_dev` entries.
+        let copy_res = gpu.copy_beside(&mut || {
+            for &(p, h, slot) in &plan {
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
-                touched.extend([oil, h / n]);
+                self.swap_touched.push(oil);
+                self.swap_touched.push(h / n);
                 self.swaps += 1;
             }
-            touched.sort();
-            touched.dedup();
-            for il in touched { self.sync_table(gpu, il)?; }
-        }
-        Ok(())
+            Ok(())
+        });
+        let join_res = gpu.copy_join();
+        self.swap_touched.sort_unstable();
+        self.swap_touched.dedup();
+        let touched = std::mem::take(&mut self.swap_touched);
+        let sync_res = if join_res.is_ok() {
+            (|| -> anyhow::Result<()> {
+                for &il in &touched { self.sync_table(gpu, il)?; }
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        self.swap_touched = touched;
+        copy_res?;
+        join_res?;
+        sync_res
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -1023,7 +1063,8 @@ mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false };
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
+            swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1058,6 +1099,7 @@ mod tests {
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

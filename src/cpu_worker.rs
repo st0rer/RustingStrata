@@ -124,9 +124,89 @@ pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
 static BMASS_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
 static BMASS_TAU: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 static BMASS_MINK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-/// `--parallel` shares one step's expert picks across slots, so speculative BMASS pruning is not allowed there
+/// MoE-Spec (2026): hard cap on extra unique CPU experts per inner layer during speculative verification (`t >= 1`),
+/// on top of anchor token `t == 0`'s CPU experts which are always preserved 100%. `0` (default) disables the cap.
+static MOE_SPEC_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// `--parallel` shares one step's expert picks across slots, so speculative BMASS/MoE-Spec pruning is not allowed there
 /// (set from main when the server resolves its slot count).
 static BMASS_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn moe_spec_budget() -> usize {
+    *MOE_SPEC_BUDGET.get_or_init(|| {
+        std::env::var("STRATA_MOE_SPEC_BUDGET")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// MoE-Spec expert budgeting for speculative verification (`nt = kt / k >= 2`):
+/// preserves every CPU pick of anchor token `t == 0` (and any `t >= 1` pick sharing those same experts at zero extra
+/// DRAM read cost), then caps the remaining distinct `t >= 1` CPU experts to the top `budget` by survival-weighted
+/// routing mass `sum(0.85^t * w)`. Zero heap allocations for up to 256 unique experts.
+pub fn moe_spec_budget_apply(v: &[u32], kt: usize, k: usize, budget: usize, keep: &mut [bool]) {
+    if budget == 0 || k == 0 || kt <= k { return; }
+    let w = |j: usize| f32::from_bits(v[kt + j]);
+    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
+    // Collect distinct CPU experts already paid for by anchor token `t == 0`.
+    let mut anchor_stack = [0u32; 64];
+    let mut n_anchor = 0usize;
+    let mut anchor_ov: Option<Vec<u32>> = None;
+    for j in 0..k {
+        if !cpu(j) || !keep[j] { continue; }
+        let id = v[j];
+        if let Some(ov) = anchor_ov.as_mut() {
+            if !ov.contains(&id) { ov.push(id); }
+        } else if !anchor_stack[..n_anchor].contains(&id) {
+            if n_anchor < anchor_stack.len() { anchor_stack[n_anchor] = id; n_anchor += 1; }
+            else { let mut ov = anchor_stack.to_vec(); ov.push(id); anchor_ov = Some(ov); }
+        }
+    }
+    let anchor_ids: &[u32] = match anchor_ov.as_deref() { Some(ov) => ov, None => &anchor_stack[..n_anchor] };
+    // Aggregate survival-weighted mass for extra distinct CPU experts requested by speculative tokens `t >= 1`.
+    let mut extra_stack = [(0u32, 0.0f32); 256];
+    let mut n_extra = 0usize;
+    let mut extra_ov: Option<Vec<(u32, f32)>> = None;
+    let mut pow_t = 0.85f32;
+    let mut cur_t = 1usize;
+    for j in k..kt {
+        if !cpu(j) || !keep[j] { continue; }
+        let id = v[j];
+        if anchor_ids.contains(&id) { continue; }
+        let t = j / k;
+        while cur_t < t { pow_t *= 0.85f32; cur_t += 1; }
+        let mass = pow_t * w(j);
+        if let Some(ov) = extra_ov.as_mut() {
+            if let Some(e) = ov.iter_mut().find(|x| x.0 == id) { e.1 += mass; }
+            else { ov.push((id, mass)); }
+        } else if let Some(e) = extra_stack[..n_extra].iter_mut().find(|x| x.0 == id) {
+            e.1 += mass;
+        } else if n_extra < extra_stack.len() {
+            extra_stack[n_extra] = (id, mass);
+            n_extra += 1;
+        } else {
+            let mut ov = extra_stack.to_vec();
+            ov.push((id, mass));
+            extra_ov = Some(ov);
+        }
+    }
+    let total_extra = extra_ov.as_ref().map_or(n_extra, Vec::len);
+    if total_extra <= budget { return; }
+    let extra_slice: &mut [(u32, f32)] = match extra_ov.as_deref_mut() {
+        Some(ov) => ov,
+        None => &mut extra_stack[..n_extra],
+    };
+    extra_slice.select_nth_unstable_by(budget - 1, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let kept_extra = &extra_slice[..budget];
+    for j in k..kt {
+        if !cpu(j) || !keep[j] { continue; }
+        let id = v[j];
+        if anchor_ids.contains(&id) { continue; }
+        if !kept_extra.iter().any(|&(e, _)| e == id) {
+            keep[j] = false;
+        }
+    }
+}
 
 /// Enable or disable BMASS independent of `STRATA_MOE_BMASS` (false under `--parallel`).
 pub fn set_bmass_allowed(on: bool) { BMASS_ALLOWED.store(on, std::sync::atomic::Ordering::Relaxed); }
@@ -194,11 +274,12 @@ pub fn bmass_keep(v: &[u32], kt: usize, k: usize, min_k: usize, tau: f32) -> Vec
 }
 
 /// Which picks of the current request run, choosing BMASS on speculative inner layers when enabled
-/// (`STRATA_MOE_BMASS=1` or `--tail-skip > 0`) and `tail_keep` otherwise.
+/// (`STRATA_MOE_BMASS=1` or `--tail-skip > 0`), applying `STRATA_MOE_SPEC_BUDGET` if set, and `tail_keep` otherwise.
 pub(crate) fn tail_select_layer_into(v: &[u32], kt: usize, k: usize, inner_layer: bool, keep: &mut Vec<bool>) {
     let rank = TAIL_SKIP.load(Ordering::Relaxed);
     let nt = if k > 0 { kt / k } else { 0 };
-    let use_bmass = inner_layer && nt >= 2 && bmass_enabled(rank);
+    let spec_ok = inner_layer && nt >= 2 && BMASS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed);
+    let use_bmass = spec_ok && bmass_enabled(rank);
     if use_bmass {
         let tau = *BMASS_TAU.get_or_init(|| std::env::var("STRATA_BMASS_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.20));
         let min_k = BMASS_MINK
@@ -209,7 +290,11 @@ pub(crate) fn tail_select_layer_into(v: &[u32], kt: usize, k: usize, inner_layer
     } else {
         tail_keep_into(v, kt, k, rank, keep);
     }
-    if rank > 0 || use_bmass {
+    let budget = if spec_ok { moe_spec_budget() } else { 0 };
+    if budget > 0 {
+        moe_spec_budget_apply(v, kt, k, budget, keep);
+    }
+    if rank > 0 || use_bmass || budget > 0 {
         let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
         let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
         TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
@@ -933,5 +1018,26 @@ mod tests {
         // All CPU picks dropped -> safe fallback 1.0 (zero result, no division by zero).
         let v_all = words(&[(0, 0.5, -1), (1, 0.5, -1)]);
         assert_eq!(tail_renorm_scales(&v_all, 2, 2, &[false, false]), vec![1.0]);
+    }
+
+    #[test]
+    fn moe_spec_budget_preserves_anchor_and_keeps_top_survival_mass_extras() {
+        // k = 2, nt = 3:
+        // t=0 (anchor): CPU experts 10, 11 -> ALWAYS kept (and free for t>=1).
+        // t=1 (0.85):   expert 10 (shared with anchor, free), expert 20 (mass 0.85 * 0.40 = 0.34).
+        // t=2 (0.7225): expert 30 (mass 0.7225 * 0.90 = 0.65025), expert 40 (mass 0.7225 * 0.20 = 0.1445).
+        // With budget = 1 extra distinct CPU expert: keep {30}, drop {20, 40}, keep anchor {10, 11} and shared 10.
+        let v = words(&[
+            (10, 0.6, -1), (11, 0.4, -1),
+            (10, 0.6, -1), (20, 0.4, -1),
+            (30, 0.9, -1), (40, 0.2, -1),
+        ]);
+        let mut keep = vec![true; 6];
+        moe_spec_budget_apply(&v, 6, 2, 1, &mut keep);
+        assert_eq!(keep, [true, true, true, false, true, false]);
+        // Budget = 2 keeps {30, 20} and drops only {40}.
+        let mut keep2 = vec![true; 6];
+        moe_spec_budget_apply(&v, 6, 2, 2, &mut keep2);
+        assert_eq!(keep2, [true, true, true, true, true, false]);
     }
 }

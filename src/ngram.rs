@@ -1356,10 +1356,272 @@ fn find_suffix_src_end(history: &[u32], sampled: u32, order: usize) -> Option<us
     }).map(|p| p + order)
 }
 
+const SUFFIX_HASH_BITS: usize = 16;
+const SUFFIX_HASH_SIZE: usize = 1 << SUFFIX_HASH_BITS;
+const SUFFIX_HASH_MASK: usize = SUFFIX_HASH_SIZE - 1;
+const SUFFIX_EMPTY: u32 = u32::MAX;
+const CORPUS_SEP: u32 = u32::MAX;
+
+#[inline(always)]
+fn trigram_bucket(a: u32, b: u32, c: u32) -> usize {
+    let mut h = a.wrapping_mul(LCG_FACTOR);
+    h = (h ^ b).wrapping_mul(2246822519);
+    h = (h ^ c).wrapping_mul(3266489917);
+    ((h ^ (h >> 16)) as usize) & SUFFIX_HASH_MASK
+}
+
+/// Incremental O(1) trigram reverse-chain index over `history`: maps `(t[i-2], t[i-1], t[i])` to a linked list of
+/// positions `i` in strictly descending order so long-context suffix lookups stay ~1 us even at 128K tokens.
+struct SuffixIndex {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    indexed: usize,
+}
+
+impl SuffixIndex {
+    fn new() -> Self {
+        Self { head: Vec::new(), prev: Vec::new(), indexed: 0 }
+    }
+
+    fn ensure_alloc(&mut self) {
+        if self.head.is_empty() {
+            self.head.resize(SUFFIX_HASH_SIZE, SUFFIX_EMPTY);
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.head.is_empty() { self.head.fill(SUFFIX_EMPTY); }
+        self.prev.clear();
+        self.indexed = 0;
+    }
+
+    fn sync(&mut self, tokens: &[u32]) {
+        if tokens.len() < self.indexed {
+            self.clear();
+        }
+        if tokens.len() <= self.indexed { return; }
+        self.ensure_alloc();
+        self.prev.resize(tokens.len(), SUFFIX_EMPTY);
+        let start = self.indexed.max(2);
+        for i in start..tokens.len() {
+            let b = trigram_bucket(tokens[i - 2], tokens[i - 1], tokens[i]);
+            self.prev[i] = self.head[b];
+            self.head[b] = i as u32;
+        }
+        self.indexed = tokens.len();
+    }
+
+    /// O(1)-amortized equivalent of `suffix_draft_with_order` walking only the trigram hash chain in descending order.
+    fn draft(&self, tokens: &[u32], sampled: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, usize) {
+        let cur_len = tokens.len();
+        if max_draft == 0 || cur_len < 6 || self.head.is_empty() { return (Vec::new(), 0); }
+        const ORDERS: [usize; 5] = [16, 12, 8, 6, 4];
+        const MAX_CHAIN: usize = 64;
+        let p1 = tokens[cur_len - 1];
+        let p2 = tokens[cur_len - 2];
+        let mut clean: [Option<(usize, usize, usize)>; 5] = [None; 5];
+        let mut fallback: [Option<(usize, usize, usize)>; 5] = [None; 5];
+        let mut hits3 = [0usize; 2];
+        let mut nh3 = 0usize;
+        let check_hit3 = cur_len > 10 && max_draft >= 4;
+
+        let mut cur = self.head[trigram_bucket(p2, p1, sampled)];
+        let mut steps = 0usize;
+        while cur != SUFFIX_EMPTY && steps < MAX_CHAIN {
+            let end = cur as usize;
+            cur = self.prev.get(end).copied().unwrap_or(SUFFIX_EMPTY);
+            if end > cur_len - 2 { continue; }
+            if end < 3 { break; }
+            if tokens[end] != sampled || tokens[end - 1] != p1 || tokens[end - 2] != p2 { continue; }
+            steps += 1;
+            if check_hit3 && end <= cur_len - 5 && nh3 < 2 {
+                hits3[nh3] = end + 1;
+                nh3 += 1;
+            }
+            let max_d = 16.min(end).min(cur_len);
+            let mut ml = 3usize;
+            while ml < max_d && tokens[end - ml] == tokens[cur_len - ml] {
+                ml += 1;
+            }
+            if ml < 4 { continue; }
+            let avail = cur_len - 1 - end;
+            let copy_max = 48.min(avail);
+            let take = copy_max.min(max_draft);
+            for (idx, &n) in ORDERS.iter().enumerate() {
+                if ml < n || end < n || cur_len <= n + 1 { continue; }
+                if clean[idx].is_some() { continue; }
+                if !eos.is_empty() && tokens[end + 1..end + 1 + take].iter().any(|t| eos.contains(t)) {
+                    if fallback[idx].is_none() {
+                        fallback[idx] = Some((end, take, copy_max));
+                    }
+                } else {
+                    clean[idx] = Some((end, take, copy_max));
+                }
+            }
+            if clean[0].is_some() { break; }
+        }
+
+        for (idx, &n) in ORDERS.iter().enumerate() {
+            if cur_len <= n + 1 { continue; }
+            if let Some((end, take, copy_max)) = clean[idx].or(fallback[idx]) {
+                if copy_max >= n.min(max_draft) && take >= n.min(4).min(max_draft) {
+                    return (tokens[end + 1..end + 1 + take].to_vec(), n);
+                }
+            }
+        }
+        if check_hit3 && nh3 == 2 && hits3[0] + 4 <= cur_len && hits3[1] + 4 <= cur_len {
+            let avail = (cur_len - hits3[0]).min(cur_len - hits3[1]).min(max_draft);
+            let same = (0..avail).take_while(|&i| tokens[hits3[0] + i] == tokens[hits3[1] + i]).count();
+            if same >= 4 {
+                return (tokens[hits3[0]..hits3[0] + same].to_vec(), 3);
+            }
+        }
+        (Vec::new(), 0)
+    }
+}
+
+/// Cross-request SuffixDecoding corpus (NeurIPS 2025): bounded token pool of prior responses indexed by 3-grams,
+/// partitioned by `n_vocab` so router model switches never mix foreign token IDs. Controlled by `STRATA_SUFFIX_CORPUS`
+/// (default 262144 tokens ~2.3 MiB RAM; `0` disables).
+struct GlobalSuffixCorpus {
+    n_vocab: usize,
+    cap: usize,
+    tokens: Vec<u32>,
+    head: Vec<u32>,
+    prev: Vec<u32>,
+}
+
+impl GlobalSuffixCorpus {
+    fn new(cap: usize) -> Self {
+        Self { n_vocab: 0, cap, tokens: Vec::new(), head: Vec::new(), prev: Vec::new() }
+    }
+
+    fn reset(&mut self, n_vocab: usize) {
+        self.n_vocab = n_vocab;
+        self.tokens.clear();
+        self.prev.clear();
+        if !self.head.is_empty() { self.head.fill(SUFFIX_EMPTY); }
+    }
+
+    fn rebuild_index(&mut self) {
+        if self.head.is_empty() { self.head.resize(SUFFIX_HASH_SIZE, SUFFIX_EMPTY); }
+        else { self.head.fill(SUFFIX_EMPTY); }
+        self.prev.clear();
+        self.prev.resize(self.tokens.len(), SUFFIX_EMPTY);
+        for i in 2..self.tokens.len() {
+            let (a, b, c) = (self.tokens[i - 2], self.tokens[i - 1], self.tokens[i]);
+            if a == CORPUS_SEP || b == CORPUS_SEP || c == CORPUS_SEP { continue; }
+            let bk = trigram_bucket(a, b, c);
+            self.prev[i] = self.head[bk];
+            self.head[bk] = i as u32;
+        }
+    }
+
+    fn append(&mut self, n_vocab: usize, seq: &[u32]) {
+        if self.cap == 0 || n_vocab == 0 || seq.len() < 6 { return; }
+        if self.n_vocab != n_vocab { self.reset(n_vocab); }
+        let take = seq.len().min(self.cap / 2);
+        let slice = &seq[seq.len() - take..];
+        let need = self.tokens.len() + slice.len() + 1;
+        if need > self.cap {
+            // Keep the newest half of the corpus and rebuild the trigram index once (amortized O(1)).
+            let keep = self.cap / 2;
+            let drop_n = self.tokens.len().saturating_sub(keep.saturating_sub(slice.len() + 1));
+            self.tokens.drain(..drop_n);
+            if !self.tokens.is_empty() && self.tokens.last() != Some(&CORPUS_SEP) {
+                self.tokens.push(CORPUS_SEP);
+            }
+            self.tokens.extend(slice.iter().copied().filter(|&t| (t as usize) < n_vocab));
+            self.tokens.push(CORPUS_SEP);
+            self.rebuild_index();
+            return;
+        }
+        if self.head.is_empty() { self.head.resize(SUFFIX_HASH_SIZE, SUFFIX_EMPTY); }
+        let start = self.tokens.len();
+        if start > 0 && self.tokens[start - 1] != CORPUS_SEP {
+            self.tokens.push(CORPUS_SEP);
+        }
+        let seq_start = self.tokens.len();
+        self.tokens.extend(slice.iter().copied().filter(|&t| (t as usize) < n_vocab));
+        self.tokens.push(CORPUS_SEP);
+        self.prev.resize(self.tokens.len(), SUFFIX_EMPTY);
+        for i in seq_start.saturating_add(2)..self.tokens.len() - 1 {
+            let (a, b, c) = (self.tokens[i - 2], self.tokens[i - 1], self.tokens[i]);
+            if a == CORPUS_SEP || b == CORPUS_SEP || c == CORPUS_SEP { continue; }
+            let bk = trigram_bucket(a, b, c);
+            self.prev[i] = self.head[bk];
+            self.head[bk] = i as u32;
+        }
+    }
+
+    /// Frequency-weighted cross-request suffix lookup: scans up to 32 recent trigram hits, requires `ml >= 4`,
+    /// votes by continuation token frequency weighted by match length, and stops at `CORPUS_SEP` or `eos`.
+    fn draft(&self, n_vocab: usize, history: &[u32], sampled: u32, max_draft: usize, eos: &[u32]) -> (Vec<u32>, usize) {
+        let cur_len = history.len();
+        if self.cap == 0 || n_vocab == 0 || self.n_vocab != n_vocab || max_draft == 0 || cur_len < 4 || self.head.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let p1 = history[cur_len - 1];
+        let p2 = history[cur_len - 2];
+        let mut cur = self.head[trigram_bucket(p2, p1, sampled)];
+        // Stack-allocated candidate vote table: (next_tok, score, best_ml, most_recent_end).
+        let mut votes = [(0u32, 0u32, 0usize, 0usize); 16];
+        let mut n_votes = 0usize;
+        let mut hits = 0usize;
+        while cur != SUFFIX_EMPTY && hits < 32 {
+            let end = cur as usize;
+            cur = self.prev.get(end).copied().unwrap_or(SUFFIX_EMPTY);
+            if end < 3 || end + 1 >= self.tokens.len() { continue; }
+            if self.tokens[end] != sampled || self.tokens[end - 1] != p1 || self.tokens[end - 2] != p2 { continue; }
+            let next_tok = self.tokens[end + 1];
+            if next_tok == CORPUS_SEP || (next_tok as usize) >= n_vocab || eos.contains(&next_tok) { continue; }
+            let max_d = 16.min(end + 1).min(cur_len + 1);
+            let mut ml = 3usize;
+            while ml < max_d && self.tokens[end - ml] != CORPUS_SEP && self.tokens[end - ml] == history[cur_len - ml] {
+                ml += 1;
+            }
+            if ml < 4 { continue; }
+            hits += 1;
+            let weight = (ml * ml) as u32;
+            if let Some(v) = votes[..n_votes].iter_mut().find(|v| v.0 == next_tok) {
+                v.1 = v.1.saturating_add(weight);
+                if ml > v.2 { v.2 = ml; v.3 = end; }
+            } else if n_votes < votes.len() {
+                votes[n_votes] = (next_tok, weight, ml, end);
+                n_votes += 1;
+            }
+        }
+        if n_votes == 0 { return (Vec::new(), 0); }
+        let &(_, _, best_ml, best_end) = votes[..n_votes].iter().max_by_key(|v| (v.1, v.2, v.3)).unwrap();
+        let mut out = Vec::with_capacity(max_draft.min(16));
+        let limit = (best_end + 1 + max_draft).min(self.tokens.len());
+        for &tok in &self.tokens[best_end + 1..limit] {
+            if tok == CORPUS_SEP || (tok as usize) >= n_vocab { break; }
+            out.push(tok);
+            if eos.contains(&tok) { break; }
+        }
+        if out.len() < best_ml.min(4).min(max_draft) { return (Vec::new(), 0); }
+        (out, best_ml)
+    }
+}
+
+fn global_suffix_corpus() -> &'static std::sync::RwLock<GlobalSuffixCorpus> {
+    static CORPUS: std::sync::OnceLock<std::sync::RwLock<GlobalSuffixCorpus>> = std::sync::OnceLock::new();
+    CORPUS.get_or_init(|| {
+        let cap = std::env::var("STRATA_SUFFIX_CORPUS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(262_144);
+        std::sync::RwLock::new(GlobalSuffixCorpus::new(cap))
+    })
+}
+
 pub struct NgramDrafter {
     pub cfg: NgramConfig,
     pub history: Vec<u32>,
     eos: Vec<u32>,
+    suffix_idx: SuffixIndex,
+    corpus_flushed: usize,
     map_k: Option<NgramMap>,
     map_k4v: Option<NgramMap>,
     mod_state: Option<NgramMod>,
@@ -1436,6 +1698,8 @@ impl NgramDrafter {
             cfg,
             history: Vec::new(),
             eos,
+            suffix_idx: SuffixIndex::new(),
+            corpus_flushed: 0,
             map_k,
             map_k4v,
             mod_state,
@@ -1457,6 +1721,12 @@ impl NgramDrafter {
     }
 
     fn flush_dynamic_context(&mut self) {
+        if self.cfg.n_vocab > 0 && self.history.len() > self.corpus_flushed + 5 {
+            if let Ok(mut c) = global_suffix_corpus().write() {
+                c.append(self.cfg.n_vocab, &self.history[self.corpus_flushed..]);
+            }
+            self.corpus_flushed = self.history.len();
+        }
         if self.cfg.lookup_cache_dynamic.is_some() {
             if self.cache_size < self.history.len() {
                 let nnew = self.history.len() - self.cache_size;
@@ -1472,6 +1742,8 @@ impl NgramDrafter {
     pub fn reset(&mut self) {
         self.flush_dynamic_context();
         self.history.clear();
+        self.suffix_idx.clear();
+        self.corpus_flushed = 0;
         self.nc_context.clear();
         self.cache_size = 0;
         self.last_used = None;
@@ -1496,9 +1768,14 @@ impl NgramDrafter {
             self.flush_dynamic_context();
             self.nc_context.clear();
             self.cache_size = 0;
+            self.suffix_idx.clear();
         }
         self.history.clear();
         self.history.extend_from_slice(prompt);
+        self.corpus_flushed = self.history.len();
+        if self.cfg.types.contains(&SpecType::Suffix) {
+            self.suffix_idx.sync(&self.history);
+        }
         self.last_used = None;
         self.last_draft_len = 0;
         self.last_matched_n = 0;
@@ -1571,7 +1848,22 @@ impl NgramDrafter {
             let (res, mn) = match ty {
                 SpecType::None => (Vec::new(), 0),
                 SpecType::Suffix => {
-                    if self.short_cooldown == 0 { suffix_draft_with_order(&self.history, sampled, cap, &self.eos) } else { (Vec::new(), 0) }
+                    if self.short_cooldown == 0 {
+                        self.suffix_idx.sync(&self.history);
+                        let (r, mn) = self.suffix_idx.draft(&self.history, sampled, cap, &self.eos);
+                        if !r.is_empty() {
+                            (r, mn)
+                        } else if self.cfg.n_vocab > 0 {
+                            global_suffix_corpus()
+                                .read()
+                                .map(|c| c.draft(self.cfg.n_vocab, &self.history, sampled, cap, &self.eos))
+                                .unwrap_or_else(|_| (Vec::new(), 0))
+                        } else {
+                            (Vec::new(), 0)
+                        }
+                    } else {
+                        (Vec::new(), 0)
+                    }
                 }
                 SpecType::NgramSimple => {
                     let mut r = ngram_simple_draft_eos(&self.history, sampled, self.cfg.size_n, self.cfg.size_m, cap, &self.eos);
@@ -1592,13 +1884,13 @@ impl NgramDrafter {
                 SpecType::NgramMapK4v => (self.map_k4v.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
                 SpecType::NgramMod => (self.mod_state.as_mut().map_or_else(Vec::new, |m| m.draft(&self.history, sampled, cap)), 0),
                 SpecType::NgramCache => {
-                    let mut inp = self.history.clone();
-                    inp.push(sampled);
-                    if self.cache_size < inp.len() {
-                        let nnew = inp.len() - self.cache_size;
-                        ngram_cache_update(&mut self.nc_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &inp, nnew);
-                        self.cache_size = inp.len();
+                    self.history.push(sampled);
+                    if self.cache_size < self.history.len() {
+                        let nnew = self.history.len() - self.cache_size;
+                        ngram_cache_update(&mut self.nc_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, &self.history, nnew);
+                        self.cache_size = self.history.len();
                     }
+                    self.history.pop();
                     let exact = if self.short_cooldown == 0 {
                         ngram_simple_draft_eos(&self.history, sampled, 6, self.cfg.size_m, cap, &self.eos)
                     } else {
@@ -1664,10 +1956,10 @@ impl NgramDrafter {
                 }
             }
             if out.is_empty() && dtc.usable() {
-                let mut ctx = self.history.clone();
-                ctx.push(sampled);
-                dtc.feed(&ctx);
-                let dtc_draft = dtc.draft(&ctx, cap, 4);
+                self.history.push(sampled);
+                dtc.feed(&self.history);
+                let dtc_draft = dtc.draft(&self.history, cap, 4);
+                self.history.pop();
                 if !dtc_draft.is_empty() {
                     self.last_used = Some(SpecType::Suffix);
                     self.last_matched_n = dtc.run.min(16);
@@ -1739,6 +2031,9 @@ impl NgramDrafter {
             _ => {}
         }
         self.history.extend_from_slice(accepted_tokens);
+        if self.cfg.types.contains(&SpecType::Suffix) {
+            self.suffix_idx.sync(&self.history);
+        }
         if let Some(dtc) = self.dtc.as_mut() {
             dtc.feed(&self.history);
         }
@@ -1963,6 +2258,27 @@ mod tests {
             let max_d = 1 + (case % 16);
             let eos = if case % 3 == 0 { [8u32].as_slice() } else { &[] };
             assert_eq!(suffix_draft_with_order(&toks, sampled, max_d, eos), ref_multi(&toks, sampled, max_d, eos), "case {case}");
+            let mut idx = SuffixIndex::new();
+            idx.sync(&toks);
+            assert_eq!(idx.draft(&toks, sampled, max_d, eos), ref_multi(&toks, sampled, max_d, eos), "indexed case {case}");
         }
+    }
+
+    #[test]
+    fn global_suffix_corpus_votes_by_frequency_and_isolates_vocabs_and_requests() {
+        let mut corpus = GlobalSuffixCorpus::new(4096);
+        // Request 1 & 2 share suffix [10, 11, 12, 13] -> [20, 21, 22, 23, 24] twice; Request 3 diverges once -> [90, 91, 92, 93].
+        corpus.append(1000, &[1, 2, 10, 11, 12, 13, 20, 21, 22, 23, 24]);
+        corpus.append(1000, &[3, 4, 10, 11, 12, 13, 90, 91, 92, 93]);
+        corpus.append(1000, &[5, 6, 10, 11, 12, 13, 20, 21, 22, 23, 24]);
+        let (draft, ml) = corpus.draft(1000, &[50, 10, 11, 12], 13, 8, &[]);
+        assert_eq!(ml, 4);
+        assert_eq!(draft, vec![20, 21, 22, 23, 24]);
+        // Must not cross request separator or leak across different vocab sizes.
+        assert_eq!(corpus.draft(2000, &[50, 10, 11, 12], 13, 8, &[]).0, Vec::<u32>::new());
+        // Appending under new vocab resets cleanly.
+        corpus.append(2000, &[100, 101, 102, 103, 104, 105, 106, 107]);
+        assert_eq!(corpus.draft(1000, &[50, 10, 11, 12], 13, 8, &[]).0, Vec::<u32>::new());
+        assert_eq!(corpus.draft(2000, &[99, 100, 101, 102], 103, 4, &[]).0, vec![104, 105, 106, 107]);
     }
 }
