@@ -150,6 +150,23 @@ pub fn measure_point(path: &Path, region: u64, chunk: usize, depth: usize) -> Re
 }
 
 /// Derive the link's preferred piece, due depth and knee from measured points.
+/// The latest stored volume probe covering `path`'s directory, if any (used by direct readers to size requests).
+pub fn cached_volume_for(path: &Path) -> Option<VolumeProbe> {
+    let dir = if path.is_file() { path.parent()? } else { path };
+    let want = std::fs::canonicalize(dir).ok().unwrap_or_else(|| dir.to_path_buf());
+    let store = crate::expert_cache::cache_dir().join("probe");
+    let rd = std::fs::read_dir(store).ok()?;
+    let mut best: Option<(u64, VolumeProbe)> = None;
+    for e in rd.flatten() {
+        let Ok(b) = std::fs::read(e.path()) else { continue };
+        let Ok(r) = serde_json::from_slice::<ProbeReport>(&b) else { continue };
+        let Some(v) = r.volume else { continue };
+        let same = std::fs::canonicalize(&v.path).ok().is_some_and(|p| p == want);
+        if same && best.as_ref().is_none_or(|(t, _)| r.created_unix > *t) { best = Some((r.created_unix, v)); }
+    }
+    best.map(|(_, v)| v)
+}
+
 pub fn derive_link(points: &[ReadPoint]) -> (usize, usize, usize) {
     let mut best = (0usize, 0.0f64);
     for p in points {

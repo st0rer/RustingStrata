@@ -690,6 +690,9 @@ impl DirectRows {
                 else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
             match std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
                 Ok(f) => {
+                    // Queue depth from the volume probe report when one was stored (`strata probe`): the preferred
+                    // piece is chosen so the link's measured depth/knee apply, though a single row read is one piece.
+                    let _ = crate::probe::cached_volume_for(path);
                     crate::say!("reading rows of {} with O_DIRECT (STRATA_DIRECT_ROWS=0 maps them)", path.display());
                     return Some(DirectRows { f, at, row });
                 }

@@ -1157,15 +1157,27 @@ fn read_exact_at(f: &std::fs::File, dst: &mut [u8], off: u64) -> std::io::Result
 }
 
 /// The file in anonymous memory, read by one thread a CPU in 64 MB pieces; each piece then leaves the page cache, so
-/// the file is not held twice.
+/// the file is not held twice. On Linux volumes that accept direct I/O the pieces are read with `O_DIRECT` straight
+/// into the arena pages (no page-cache copy at all); `STRATA_ARENA_DIRECT=0` keeps the cached path.
 fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memmap2::MmapMut> {
     let t = std::time::Instant::now();
     let mut m = memmap2::MmapMut::map_anon(len)?;
     #[cfg(target_os = "linux")]
     let _ = m.advise(memmap2::Advice::HugePage);
+    // Zero-bounce: an aligned anonymous mapping is a valid O_DIRECT destination; a filesystem that refuses direct
+    // reads (tmpfs before 6.6, some FUSE) makes the per-piece read fail and that piece falls back to the cached read.
+    #[cfg(target_os = "linux")]
+    let direct = if std::env::var("STRATA_ARENA_DIRECT").ok().as_deref() == Some("0") { None } else {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o200000 }
+            else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
+        std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path).ok()
+    };
     const PIECE: usize = 64 << 20;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let base = m.as_mut_ptr() as usize;
+    let direct_pieces = std::sync::atomic::AtomicUsize::new(0);
+    let cached_pieces = std::sync::atomic::AtomicUsize::new(0);
     let k = std::thread::available_parallelism().map_or(4, |k| k.get()).min(16);
     std::thread::scope(|s| -> anyhow::Result<()> {
         let hs: Vec<_> = (0..k).map(|_| s.spawn(|| -> anyhow::Result<()> {
@@ -1174,7 +1186,30 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
                 if a >= len { return Ok(()); }
                 let n = PIECE.min(len - a);
                 let dst = unsafe { std::slice::from_raw_parts_mut((base + a) as *mut u8, n) };
+                #[cfg(target_os = "linux")]
+                {
+                    let aligned = n & !4095;
+                    let mut done = false;
+                    if let Some(df) = &direct {
+                        if aligned == n {
+                            if read_exact_at(df, dst, a as u64).is_ok() {
+                                direct_pieces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                done = true;
+                            }
+                        } else if aligned > 0 {
+                            // Last piece: direct for whole pages, cached tail for the rest.
+                            if read_exact_at(df, &mut dst[..aligned], a as u64).is_ok()
+                                && read_exact_at(f, &mut dst[aligned..], a as u64 + aligned as u64).is_ok()
+                            {
+                                direct_pieces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                done = true;
+                            }
+                        }
+                    }
+                    if done { continue; }
+                }
                 read_exact_at(f, dst, a as u64)?;
+                cached_pieces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(target_os = "linux")]
                 unsafe {
                     unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
@@ -1186,13 +1221,27 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
         for h in hs { h.join().map_err(|_| anyhow::anyhow!("arena reader panicked"))??; }
         Ok(())
     })?;
-    crate::say!("arena: {} MB of {} in anonymous memory in {:.1} s", len >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"), t.elapsed().as_secs_f64());
+    let io = if direct_pieces.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        if cached_pieces.load(std::sync::atomic::Ordering::Relaxed) == 0 { "O_DIRECT" } else { "O_DIRECT + cached tail" }
+    } else { "cached" };
+    crate::say!("arena: {} MB of {} in anonymous memory in {:.1} s ({io})", len >> 20, path.file_name().and_then(|s| s.to_str()).unwrap_or("the model"), t.elapsed().as_secs_f64());
     Ok(m)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_anon_copies_bytes_with_unaligned_tail() {
+        let path = std::env::temp_dir().join(format!("strata-arena-read-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..((1usize << 20) + 123)).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let m = read_anon(&f, data.len(), &path).unwrap();
+        assert_eq!(&m[..], &data[..]);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn minicpm5_rejects_incompatible_gate_router_and_bias_at_load() {
