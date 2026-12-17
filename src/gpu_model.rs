@@ -669,6 +669,15 @@ struct MtpHead {
     adapt_window: u16,
     /// Remaining plain/one-token bypass steps before probing MTP/EAGLE3 again after low acceptance.
     adapt_skip: u8,
+    /// EMA of one chained draft step (ns), for the cost-aware width search (`STRATA_MTP_COST=1`).
+    draft_ns: f64,
+    /// EMA of a verify-forward duration (ns) and its row count, to fit `V(rows)`.
+    verify_ns: f64,
+    verify_rows: f64,
+    /// EMA of one plain decode step (ns), the `width = 0` baseline of the round price.
+    plain_ns: f64,
+    /// EMA of the fraction of drafts accepted (per-position conditional acceptance estimate).
+    accept_ema: f64,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
     /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
@@ -704,6 +713,46 @@ fn adaptive_draft_len(k: usize, hits12: u32, hits6: u32, partially_resident: boo
         hits12 <= 2 && hits6 == 0
     };
     if low { 1 } else { k }
+}
+
+fn ema_ns(prev: f64, sample: f64) -> f64 {
+    if prev > 0.0 && sample.is_finite() && sample > 0.0 { 0.8 * prev + 0.2 * sample } else if sample.is_finite() && sample > 0.0 { sample } else { prev }
+}
+
+/// Expected committed tokens of a speculative round verifying `width` drafts at per-position conditional acceptance
+/// `sigma`: `E[a(w) + 1] = 1 + sum_{j=1..w} sigma^j`.
+pub(crate) fn expected_round_tokens(width: usize, sigma: f64) -> f64 {
+    let s = sigma.clamp(0.0, 1.0);
+    let (mut surv, mut tokens) = (1.0, 1.0);
+    for _ in 0..width {
+        surv *= s;
+        tokens += surv;
+    }
+    tokens
+}
+
+/// Cost-aware draft depth (opt-in `STRATA_MTP_COST=1`): maximizes expected committed tokens per estimated round
+/// nanosecond over widths `0..=k`, where width 0 is plain decode (`plain_ns`), following the round price
+/// `tok_s(w) = E[a(w)+1] / (w * draft_ns + V(w + 1))`. `V(rows)` is fit through plain decode (rows = 1, `plain_ns`)
+/// and the measured verify EMA (`verify_ns` at `verify_rows`): flat when verify rows are free (GPU bandwidth-bound)
+/// and steep when wider rows spill CPU experts. Returns 0 to bypass drafting this round. The default acceptance and
+/// round-price form follow Magnitude's `cost-model/speculative.rs`; a 1% margin keeps the choice from flapping.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cost_optimal_draft_len(k: usize, sigma: f64, draft_ns: f64, verify_ns: f64, verify_rows: f64, plain_ns: f64, margin: f64) -> usize {
+    if k == 0 { return 0; }
+    if !(draft_ns > 0.0 && verify_ns > 0.0 && verify_rows > 1.0 && plain_ns > 0.0) || !sigma.is_finite() { return k; }
+    if sigma <= 0.0 { return 0; }
+    let slope = ((verify_ns - plain_ns) / (verify_rows - 1.0)).max(0.0);
+    let verify_cost = |rows: usize| plain_ns.max(1.0) + slope * rows.saturating_sub(1) as f64;
+    let plain_rate = 1.0 / plain_ns.max(1.0);
+    let (mut best_w, mut best_rate) = (0usize, plain_rate);
+    for w in 1..=k {
+        let tokens = expected_round_tokens(w, sigma);
+        let dur = w as f64 * draft_ns + verify_cost(w + 1);
+        let rate = tokens / dur.max(1.0);
+        if rate > best_rate * (1.0 + margin.max(0.0)) { best_rate = rate; best_w = w; }
+    }
+    best_w
 }
 
 /// The acceptance gate's ceiling (`STRATA_DFLASH_GATE`): `--mtp` drafts, never more than the block can carry
@@ -1527,6 +1576,11 @@ impl<'a> GpuModel<'a> {
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
+                    draft_ns: 0.0,
+                    verify_ns: 0.0,
+                    verify_rows: 0.0,
+                    plain_ns: 0.0,
+                    accept_ema: 0.72,
                     short: None,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(false),
@@ -1553,6 +1607,11 @@ impl<'a> GpuModel<'a> {
                     pend: vec![],
                     adapt_window: 0x0FFF,
                     adapt_skip: 0,
+                    draft_ns: 0.0,
+                    verify_ns: 0.0,
+                    verify_rows: 0.0,
+                    plain_ns: 0.0,
+                    accept_ema: 0.72,
                     short,
                     short_oob: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
@@ -4660,38 +4719,57 @@ impl<'a> GpuModel<'a> {
         let hp = h.pos + nf - 1;
         let hits12 = (h.adapt_window & 0x0FFF).count_ones();
         let hits6 = (h.adapt_window & 0x3F).count_ones();
+        // Cost-aware width search (opt-in `STRATA_MTP_COST=1`): reprices every width against measured draft/verify/
+        // plain-step times, so CPU-expert overflow at wider verifies shortens drafts earlier than acceptance alone.
+        let cost_on = std::env::var("STRATA_MTP_COST").ok().as_deref() == Some("1");
+        let cost_w = if adaptive && cost_on {
+            cost_optimal_draft_len(k, h.accept_ema, h.draft_ns, h.verify_ns, h.verify_rows, h.plain_ns, 0.01)
+        } else {
+            usize::MAX
+        };
         // `k` 0 (`decode` near its token limit): the head takes the tokens, nothing is drafted.
-        if k == 0 || adaptive && h.adapt_skip > 0 {
-            if k > 0 { h.adapt_skip -= 1; }
+        if k == 0 || adaptive && (h.adapt_skip > 0 || cost_w == 0) {
+            if k > 0 && h.adapt_skip > 0 { h.adapt_skip -= 1; }
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
+            let plain_t0 = std::time::Instant::now();
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
                 self.step_sampled(t, smp)?
             };
+            let plain_dt = plain_t0.elapsed().as_nanos() as f64;
+            let hm = self.tail_mut().mtp.as_mut().unwrap();
+            hm.plain_ns = ema_ns(hm.plain_ns, plain_dt);
             return Ok((vec![t], next, 0));
         }
         let is_eagle = h.eagle.is_some();
         let k_eff = if adaptive {
-            adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle)
+            if cost_on && cost_w != usize::MAX { cost_w.clamp(1, k) }
+            else { adaptive_draft_len(k, hits12, hits6, partially_resident, is_eagle) }
         } else {
             k
         };
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
+        let (mut draft_ns_total, mut draft_calls) = (0.0f64, 0usize);
         for i in 0..k_eff {
+            let draft_t0 = std::time::Instant::now();
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
+            draft_ns_total += draft_t0.elapsed().as_nanos() as f64;
+            draft_calls += 1;
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
         }
         let start = self.pos;
+        let verify_t0 = std::time::Instant::now();
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             self.verify_spec_sampled(&toks, smp)?
         };
+        let verify_dt = verify_t0.elapsed().as_nanos() as f64;
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
         if n < k_eff { self.rollback(start, n + 1)?; }
@@ -4700,6 +4778,10 @@ impl<'a> GpuModel<'a> {
         h.pos = hp + 1;
         h.pend = toks[1..=n].to_vec();
         h.adapt_window = ((h.adapt_window << 1) | u16::from(n > 0)) & 0x0FFF;
+        if draft_calls > 0 { h.draft_ns = ema_ns(h.draft_ns, draft_ns_total / draft_calls as f64); }
+        h.verify_ns = ema_ns(h.verify_ns, verify_dt);
+        h.verify_rows = if h.verify_rows > 0.0 { 0.8 * h.verify_rows + 0.2 * (k_eff + 1) as f64 } else { (k_eff + 1) as f64 };
+        h.accept_ema = 0.8 * h.accept_ema + 0.2 * (n as f64 / k_eff.max(1) as f64);
         if adaptive && n == 0
             && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
         {
@@ -5754,7 +5836,8 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, dflash_gate_max, graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
+        adaptive_draft_len, adaptive_pause_after_miss, cost_optimal_draft_len, dflash_gate_max, expected_round_tokens,
+        graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
     use crate::gguf::Gguf;
@@ -5996,6 +6079,24 @@ mod tests {
         assert_eq!(graded_draft_len(3, 6, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 5, 7, 5), 2);
         assert_eq!(graded_draft_len(3, 4, 7, 5), 1);
+    }
+
+    #[test]
+    fn cost_aware_draft_width_prices_rounds_against_plain_decode() {
+        // E[a(w)+1] = 1 + s + s^2 + ...; s = 0.72: w=1 -> 1.72, w=2 -> 2.2384.
+        assert!((expected_round_tokens(1, 0.72) - 1.72).abs() < 1e-12);
+        assert!((expected_round_tokens(2, 0.72) - 2.2384).abs() < 1e-12);
+        assert_eq!(expected_round_tokens(0, 0.9), 1.0);
+        // Cheap drafts, verify rows free (GPU bandwidth-bound: V(5) == V(1)): all four drafts pay.
+        assert_eq!(cost_optimal_draft_len(4, 0.72, 5.0, 1000.0, 5.0, 1000.0, 0.01), 4);
+        // CPU-expert overflow: verify at 5 rows costs 5 plain steps, so drafting loses and plain decode (0) wins.
+        assert_eq!(cost_optimal_draft_len(4, 0.72, 5.0, 5000.0, 5.0, 1000.0, 0.01), 0);
+        // Verify grows steeply (1500 ns at 2 rows -> 500 ns per extra row): width 1 pays, wider does not.
+        assert_eq!(cost_optimal_draft_len(4, 0.72, 5.0, 1500.0, 2.0, 1000.0, 0.01), 1);
+        // Unmeasured timings keep the configured width; zero acceptance bypasses.
+        assert_eq!(cost_optimal_draft_len(4, 0.72, 0.0, 0.0, 0.0, 0.0, 0.01), 4);
+        assert_eq!(cost_optimal_draft_len(4, 0.0, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
+        assert_eq!(cost_optimal_draft_len(0, 0.72, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
     }
 
     #[test]

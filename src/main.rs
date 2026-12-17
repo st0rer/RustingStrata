@@ -2073,6 +2073,21 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
+    /// Probe CPU/memory and a storage volume read curve; store the result under the cache directory for tuning.
+    Probe {
+        /// A file on the storage volume to measure, or the folder for the test file [default: current directory].
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Test file size in MiB (written, read, then removed).
+        #[arg(long, default_value_t = 16)]
+        size_mb: u64,
+        /// Label of the GPU this report is for (stored in the fingerprint; not queried here).
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Also print the JSON report.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print model config and tensor type histogram.
     Info {
         #[arg(long)]
@@ -2676,7 +2691,9 @@ fn start() -> anyhow::Result<()> {
         && sm.value_source("ctx") == Some(clap::parser::ValueSource::CommandLine) {
         rusting_strata::CTX.store(n, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some((_, sm)) = m.subcommand() && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine) {
+    if let Some((_, sm)) = m.subcommand() && sm.try_contains_id("device").unwrap_or(false)
+        && sm.value_source("device") == Some(clap::parser::ValueSource::CommandLine)
+    {
         DEVICE_GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Read by `Gguf::open`, which every command calls before it looks at its engine flags.
@@ -2747,6 +2764,25 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let opts = rusting_strata::gpu_model::rpc::WorkerOpts { kv: format!("{k}/{v}"), llama_numerics: engine.llama_numerics,
                 fixed_experts: engine.fixed_experts, vram_margin: margin };
             rusting_strata::gpu_model::rpc::serve_worker(&m, &open, &opts, l)?;
+        }
+        Cmd::Probe { file, size_mb, gpu, json } => {
+            let dir = file.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let report = rusting_strata::probe::run_report(&dir, size_mb.saturating_mul(1 << 20), gpu.as_deref(), true)?;
+            let path = rusting_strata::probe::report_path(&report.fingerprint);
+            rusting_strata::probe::write_report(&path, &report)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("probe: {}", report.fingerprint);
+                println!("cpu: {} ({} threads, avx2={} f16c={} avx512f={})", report.cpu.brand, report.cpu.logical, report.cpu.avx2, report.cpu.f16c, report.cpu.avx512f);
+                println!("memory: {:.1} GB", report.memory_total_bytes as f64 / 1e9);
+                if let Some(v) = &report.volume {
+                    let knee = if v.knee_bytes >= 1 << 20 { format!("{} MiB", v.knee_bytes / (1 << 20)) } else { format!("{} KiB", v.knee_bytes / 1024) };
+                    println!("volume {}: preferred {} KiB, depth {}, knee {knee}", v.path, v.preferred_bytes / 1024, v.due_depth);
+                    for p in &v.points { println!("  {:>7} KiB x{}: {:.2} GB/s", p.bytes / 1024, p.depth, p.gb_per_s); }
+                }
+                println!("written to {}", path.display());
+            }
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;

@@ -1,0 +1,260 @@
+//! Machine probes for tuning and the storage link: CPU/memory facts, and a volume read curve (throughput by request
+//! size and queue depth). Results are stored under the cache directory keyed by a stable machine fingerprint, so a
+//! later `serve`/`calibrate` can plan I/O depth without repeating the measurement. The volume curve follows the
+//! Magnitude `probe_volume` idea (every point and the derived knee); it reads with plain positional reads here.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CpuInfo {
+    pub brand: String,
+    pub arch: String,
+    pub logical: usize,
+    pub avx2: bool,
+    pub f16c: bool,
+    pub avx512f: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReadPoint {
+    pub bytes: usize,
+    pub depth: usize,
+    pub gb_per_s: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VolumeProbe {
+    pub path: String,
+    pub size_bytes: u64,
+    pub points: Vec<ReadPoint>,
+    /// Request size with the best single-stream throughput (the link's preferred piece).
+    pub preferred_bytes: usize,
+    /// Queue depth with the best aggregate throughput at `preferred_bytes`.
+    pub due_depth: usize,
+    /// `preferred_bytes * due_depth`: the bytes in flight the link keeps busy before read-ahead stops.
+    pub knee_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProbeReport {
+    pub schema: u32,
+    pub created_unix: u64,
+    pub fingerprint: String,
+    pub cpu: CpuInfo,
+    pub memory_total_bytes: u64,
+    #[serde(default)]
+    pub gpu: Option<String>,
+    #[serde(default)]
+    pub volume: Option<VolumeProbe>,
+}
+
+fn cpu_brand_and_flags() -> (String, Option<String>) {
+    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else { return (String::new(), None) };
+    let brand = text.lines().find_map(|l| l.strip_prefix("model name")).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let flags = text.lines().find_map(|l| l.strip_prefix("flags")).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string());
+    (brand, flags)
+}
+
+fn memory_total_bytes() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024)
+    }).unwrap_or(0)
+}
+
+pub fn cpu_info() -> CpuInfo {
+    let (brand, flags) = cpu_brand_and_flags();
+    let has = |name: &str| flags.as_deref().is_some_and(|f| f.split_whitespace().any(|x| x == name));
+    CpuInfo {
+        brand: if brand.is_empty() { std::env::consts::ARCH.to_string() } else { brand },
+        arch: std::env::consts::ARCH.to_string(),
+        logical: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        avx2: cfg!(target_feature = "avx2") || has("avx2"),
+        f16c: cfg!(target_feature = "f16c") || has("f16c"),
+        avx512f: cfg!(target_feature = "avx512f") || has("avx512f"),
+    }
+}
+
+pub fn fnv1a64(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub fn fingerprint(cpu: &CpuInfo, gpu: Option<&str>) -> String {
+    format!("{}|{}|{}|{}|{}", cpu.brand, cpu.arch, cpu.logical, env!("CARGO_PKG_VERSION"), gpu.unwrap_or("-"))
+}
+
+/// Where a probe result for `fingerprint` lives: `<cache>/probe/<fnv1a64>.json`.
+pub fn report_path(fingerprint: &str) -> PathBuf {
+    crate::expert_cache::cache_dir().join("probe").join(format!("{:016x}.json", fnv1a64(fingerprint)))
+}
+
+pub fn read_report(path: &Path) -> Result<Option<ProbeReport>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub fn write_report(path: &Path, r: &ProbeReport) -> Result<()> {
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read `len` bytes at `start` in pieces of `chunk`; returns bytes read.
+fn read_pieces(path: &Path, start: u64, len: u64, chunk: usize) -> Result<u64> {
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; chunk];
+    let mut done = 0u64;
+    while done < len {
+        let want = ((len - done) as usize).min(chunk);
+        f.read_exact(&mut buf[..want])?;
+        done += want as u64;
+    }
+    Ok(done)
+}
+
+/// Sequential throughput (GB/s) for one request size at one queue depth over the middle `region` bytes of `path`.
+pub fn measure_point(path: &Path, region: u64, chunk: usize, depth: usize) -> Result<f64> {
+    let depth = depth.max(1);
+    let t0 = Instant::now();
+    std::thread::scope(|s| -> Result<()> {
+        let mut hs = Vec::new();
+        for w in 0..depth {
+            let per = region / depth as u64;
+            let start = w as u64 * per;
+            hs.push(s.spawn(move || read_pieces(path, start, per, chunk)));
+        }
+        for h in hs { h.join().map_err(|_| anyhow::anyhow!("probe reader panicked"))??; }
+        Ok(())
+    })?;
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    let bytes = (region / depth as u64) * depth as u64;
+    Ok(bytes as f64 / 1e9 / secs)
+}
+
+/// Derive the link's preferred piece, due depth and knee from measured points.
+pub fn derive_link(points: &[ReadPoint]) -> (usize, usize, usize) {
+    let mut best = (0usize, 0.0f64);
+    for p in points {
+        if p.gb_per_s > best.1 { best = (p.bytes, p.gb_per_s); }
+    }
+    let preferred = if best.0 == 0 { 1 << 20 } else { best.0 };
+    let mut depth = (1usize, 0.0f64);
+    for p in points.iter().filter(|p| p.bytes == preferred) {
+        if p.gb_per_s > depth.1 { depth = (p.depth, p.gb_per_s); }
+    }
+    let due_depth = depth.0.max(1);
+    (preferred, due_depth, preferred * due_depth)
+}
+
+/// Probe a filesystem volume at `dir` by writing a `size_bytes` test file, reading it at several request sizes and
+/// queue depths, then removing it. The file is filled with data (not sparse) so holes do not fake the rate.
+pub fn probe_volume(dir: &Path, size_bytes: u64) -> Result<VolumeProbe> {
+    let size_bytes = size_bytes.max(1 << 20);
+    let dir = if dir.is_file() { dir.parent().unwrap_or(Path::new(".")) } else { dir };
+    let file = dir.join(format!(".strata-probe-{}-{}.bin", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let result = (|| -> Result<VolumeProbe> {
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(&file)?;
+            let mut w = std::io::BufWriter::new(f);
+            let block = vec![0xA5u8; 1 << 20];
+            let mut left = size_bytes;
+            while left > 0 {
+                let n = (left as usize).min(block.len());
+                w.write_all(&block[..n])?;
+                left -= n as u64;
+            }
+            w.flush()?;
+        }
+        let region = (size_bytes / 2).max(1 << 20);
+        let mut points = Vec::new();
+        let mut sizes: Vec<usize> = [64 << 10, 256 << 10, 1 << 20, 4 << 20].into_iter()
+            .filter(|&b| (b as u64) <= region).collect();
+        if sizes.is_empty() { sizes.push(64 << 10); }
+        for &bytes in &sizes {
+            let rate = measure_point(&file, region, bytes, 1)?;
+            points.push(ReadPoint { bytes, depth: 1, gb_per_s: rate });
+        }
+        let preferred = points.iter().max_by(|a, b| a.gb_per_s.total_cmp(&b.gb_per_s)).map_or(1 << 20, |p| p.bytes);
+        let max_depth = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        for depth in 2..=max_depth {
+            if region / depth as u64 >= 64 << 10 {
+                let rate = measure_point(&file, region, preferred, depth)?;
+                points.push(ReadPoint { bytes: preferred, depth, gb_per_s: rate });
+            }
+        }
+        let (preferred_bytes, due_depth, knee_bytes) = derive_link(&points);
+        Ok(VolumeProbe { path: dir.display().to_string(), size_bytes, points, preferred_bytes, due_depth, knee_bytes })
+    })();
+    let _ = std::fs::remove_file(&file);
+    result
+}
+
+pub fn run_report(dir: &Path, size_bytes: u64, gpu: Option<&str>, with_volume: bool) -> Result<ProbeReport> {
+    let cpu = cpu_info();
+    let fp = fingerprint(&cpu, gpu);
+    let volume = if with_volume { Some(probe_volume(dir, size_bytes)?) } else { None };
+    Ok(ProbeReport {
+        schema: SCHEMA,
+        created_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        fingerprint: fp,
+        cpu,
+        memory_total_bytes: memory_total_bytes(),
+        gpu: gpu.map(str::to_string),
+        volume,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_link_picks_best_size_and_depth() {
+        let pts = vec![
+            ReadPoint { bytes: 65_536, depth: 1, gb_per_s: 1.0 },
+            ReadPoint { bytes: 1 << 20, depth: 1, gb_per_s: 2.0 },
+            ReadPoint { bytes: 1 << 20, depth: 2, gb_per_s: 3.5 },
+            ReadPoint { bytes: 1 << 20, depth: 4, gb_per_s: 2.2 },
+        ];
+        assert_eq!(derive_link(&pts), (1 << 20, 2, 2 << 20));
+    }
+
+    #[test]
+    fn report_roundtrips_and_fingerprint_is_stable() {
+        let cpu = CpuInfo { brand: "test-cpu".into(), arch: "x86_64".into(), logical: 8, avx2: true, f16c: true, avx512f: false };
+        let fp = fingerprint(&cpu, Some("CMP 50HX"));
+        assert_eq!(fp, fingerprint(&cpu, Some("CMP 50HX")));
+        assert_ne!(fp, fingerprint(&cpu, None));
+        let dir = std::env::temp_dir().join(format!("strata-probe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{:016x}.json", fnv1a64(&fp)));
+        let r = ProbeReport {
+            schema: SCHEMA, created_unix: 1, fingerprint: fp, cpu, memory_total_bytes: 1 << 30,
+            gpu: Some("CMP 50HX".into()),
+            volume: Some(VolumeProbe { path: "/tmp".into(), size_bytes: 1 << 20, points: vec![],
+                preferred_bytes: 1 << 20, due_depth: 1, knee_bytes: 1 << 20 }),
+        };
+        write_report(&path, &r).unwrap();
+        assert_eq!(read_report(&path).unwrap(), Some(r));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
