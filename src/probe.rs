@@ -93,6 +93,14 @@ pub fn fingerprint(cpu: &CpuInfo, gpu: Option<&str>) -> String {
     format!("{}|{}|{}|{}|{}", cpu.brand, cpu.arch, cpu.logical, env!("CARGO_PKG_VERSION"), gpu.unwrap_or("-"))
 }
 
+/// Stable tuning key: CPU brand/ISA/thread count + GPU label, without the crate version, so rebuilding the binary
+/// keeps stored calibration results (as Magnitude keys tuning by device and driver, not by build).
+pub fn machine_id(gpu: Option<&str>) -> String {
+    let c = cpu_info();
+    format!("{}|{}|{}|avx2={}|f16c={}|avx512f={}|{}", c.brand, c.arch, c.logical,
+        u8::from(c.avx2), u8::from(c.f16c), u8::from(c.avx512f), gpu.unwrap_or("-"))
+}
+
 /// Where a probe result for `fingerprint` lives: `<cache>/probe/<fnv1a64>.json`.
 pub fn report_path(fingerprint: &str) -> PathBuf {
     crate::expert_cache::cache_dir().join("probe").join(format!("{:016x}.json", fnv1a64(fingerprint)))

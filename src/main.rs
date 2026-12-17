@@ -1889,7 +1889,14 @@ fn calibrated_split(v: &serde_json::Value, devices: &[usize], gpus: &[String]) -
 /// Whether calibration file `v` may be used on `gpu` (`Backend::device`). A file names the GPU it was measured on;
 /// one without a name (written before that was recorded, or the driver gave none) is accepted.
 fn calibration_fits(v: &serde_json::Value, gpu: &str) -> bool {
-    v["gpu"].as_str().is_none_or(|g| g.is_empty() || gpu.is_empty() || g == gpu)
+    if !v["gpu"].as_str().is_none_or(|g| g.is_empty() || gpu.is_empty() || g == gpu) { return false; }
+    // A file measured on another CPU (thread count/ISA in `machine`) does not carry over: its `threads`/chunk search
+    // was fitted to that machine. Files without the key predate it and stay accepted.
+    if let Some(m) = v["machine"].as_str().filter(|m| !m.is_empty()) {
+        let cur = rusting_strata::probe::machine_id(if gpu.is_empty() { None } else { Some(gpu) });
+        if m != cur { return false; }
+    }
+    true
 }
 
 /// Values a calibrated chunk may write to the environment. An explicit value set by the user must win, so the
@@ -4891,6 +4898,7 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
     v["schema"] = json!(2);
     v["arch"] = json!(arch);
     v["gpu"] = json!(gpu);
+    v["machine"] = json!(rusting_strata::probe::machine_id(if gpu.is_empty() { None } else { Some(gpu) }));
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
@@ -4918,6 +4926,7 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
+    v["machine"] = json!(rusting_strata::probe::machine_id(if gpu.is_empty() { None } else { Some(gpu) }));
     if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
@@ -4944,6 +4953,7 @@ fn merge_spec_calibration(mut old: serde_json::Value, spec: &serde_json::Value, 
     old["schema"] = json!(2);
     old["arch"] = json!(arch);
     old["gpu"] = json!(gpu);
+    old["machine"] = json!(rusting_strata::probe::machine_id(if gpu.is_empty() { None } else { Some(gpu) }));
     old["bytes"] = json!(bytes);
     old["spec"] = spec.clone();
     old
@@ -7485,6 +7495,12 @@ mod flag_tests {
         assert!(!super::calibration_fits(&v, "NVIDIA GeForce RTX 3060"));
         assert!(super::calibration_fits(&serde_json::json!({"chunk": 4096}), "NVIDIA GeForce RTX 3060"));  // older file
         assert!(super::calibration_fits(&v, ""));  // the driver gave no name
+        let mut m = v.clone();
+        m["machine"] = serde_json::json!(rusting_strata::probe::machine_id(Some("NVIDIA GeForce RTX 5080")));
+        assert!(super::calibration_fits(&m, "NVIDIA GeForce RTX 5080"));
+        assert!(!super::calibration_fits(&m, "NVIDIA GeForce RTX 3060"));
+        m["machine"] = serde_json::json!("Other-CPU|x86_64|1|avx2=false|f16c=false|avx512f=false|NVIDIA GeForce RTX 5080");
+        assert!(!super::calibration_fits(&m, "NVIDIA GeForce RTX 5080"));
     }
 
     #[test]

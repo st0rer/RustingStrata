@@ -566,6 +566,7 @@ impl GpuModel<'_> {
             .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
             .filter(|&(_, n)| n > stashed && !(extends && n <= hit));
         let reused = if let Some((i, n)) = best {
+            self.parked[i].hits = self.parked[i].hits.saturating_add(1);
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
             self.unpark(i)?;
             if let Some(c) = copy { self.insert_parked(c); }

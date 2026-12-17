@@ -254,11 +254,31 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
 #[derive(Clone)]
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, /// Times a request resumed from this state (prefix-cache worth).
+    hits: u32 }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+
+/// Which parked state to drop when host memory is over budget: the least worth per byte, where worth is the prefill
+/// tokens it saves weighted by how often a request resumed from it (`(1 + hits) * tokens`); system-prompt states are
+/// protected, and among equal scores the oldest (last inserted) goes. Mirrors Magnitude's prefix-cache victim rule
+/// (worth per byte, no time decay) without its cross-entry marginal-token accounting.
+pub(crate) fn eviction_victim(entries: &[(usize, u32, usize, bool)]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, &(tokens, hits, bytes, sys)) in entries.iter().enumerate() {
+        if sys { continue; }
+        let score = (tokens as f64) * (1.0 + f64::from(hits)) / (bytes.max(1) as f64);
+        // Strictly lower replaces; equal ties go to the later (older) entry, which is dropped.
+        if best.is_none_or(|(_, s)| score <= s) { best = Some((i, score)); }
+    }
+    if best.is_none() {
+        // All parked entries are protected system-prompt states: drop the oldest as before.
+        return entries.iter().rposition(|e| !e.3).or(entries.len().checked_sub(1));
+    }
+    best.map(|(i, _)| i)
+}
 
 impl Parked {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
@@ -3326,7 +3346,7 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, hits: 0 }))
     }
 
     fn insert_parked(&mut self, mut pk: Parked) {
@@ -3336,10 +3356,19 @@ impl<'a> GpuModel<'a> {
         pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
+        // Carry the hit count of a state this one replaces/supersedes (same owner and exact prefix id list).
+        if let Some(h) = self.parked.iter().find(|old| old.owner == pk.owner && old.ids == pk.ids).map(|old| old.hits).filter(|h| *h > pk.hits) {
+            pk.hits = h;
+        }
         self.parked.insert(0, pk);
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
         while total > self.cache_ram {
-            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+            let meta: Vec<(usize, u32, usize, bool)> = self.parked.iter()
+                .map(|p| (p.ids.len(), p.hits, p.bytes(), p.sys)).collect();
+            match eviction_victim(&meta) {
+                Some(i) => { let p = self.parked.remove(i); total -= p.bytes(); dropped += 1; }
+                None => break,
+            }
         }
         crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
@@ -3566,7 +3595,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys: false });
+            loaded.push(Parked { ids, owner, parts, sys: false, hits: 0 });
         }
         Ok(loaded)
     }
@@ -3585,7 +3614,7 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: s.2, slot: s.0.clone(), kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false }))
+        Ok(Some(Parked { ids: s.3.clone(), owner: pk.owner, parts, sys: false, hits: pk.hits }))
     }
 
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
@@ -5836,7 +5865,7 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, cost_optimal_draft_len, dflash_gate_max, expected_round_tokens,
+        adaptive_draft_len, adaptive_pause_after_miss, cost_optimal_draft_len, dflash_gate_max, eviction_victim, expected_round_tokens,
         graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
@@ -5865,7 +5894,7 @@ mod tests {
     #[test]
     fn parked_shape_is_the_buffers_not_the_token_count() {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
-        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false,
+        let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false, hits: 0,
             parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
                 kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
         let base = parked(10, &[4], &[80]);
@@ -6097,6 +6126,17 @@ mod tests {
         assert_eq!(cost_optimal_draft_len(4, 0.72, 0.0, 0.0, 0.0, 0.0, 0.01), 4);
         assert_eq!(cost_optimal_draft_len(4, 0.0, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
         assert_eq!(cost_optimal_draft_len(0, 0.72, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
+    }
+
+    #[test]
+    fn parked_eviction_drops_least_worth_per_byte_and_protects_system() {
+        // 100 tokens never hit (0.1/byte) vs 1000 tokens hit 4x (5/byte); the system state is protected.
+        let meta = [(100, 0, 1000, false), (1000, 4, 1000, false), (5000, 0, 1000, true)];
+        assert_eq!(eviction_victim(&meta), Some(0));
+        // Equal worth per byte: the older (later) entry is dropped.
+        assert_eq!(eviction_victim(&[(100, 0, 100, false), (100, 0, 100, false)]), Some(1));
+        // Only system states: the oldest is still dropped to respect the budget.
+        assert_eq!(eviction_victim(&[(1, 0, 1, true)]), Some(0));
     }
 
     #[test]
