@@ -3271,17 +3271,39 @@ pub fn float_dot(ty: GgmlType) -> Option<fn(&[u8], &[f32]) -> f32> {
     }
 }
 
+/// Read once: `int_dot`, `int_dot4`, `int_dot2`, `int_dot8`, and `rows_x8_into` run per matrix (and inside
+/// parallel matmul loops), where querying process env vars on Windows contends on the PEB lock across all 18 cores.
+fn use_scalar() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STRATA_SCALAR").is_some())
+}
+
+fn use_avx512() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STRATA_AVX512").is_some())
+}
+
+fn use_tq_f32() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("STRATA_TQ_F32").is_some())
+}
+
+fn use_q4k_x8() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0"))
+}
+
 /// Read once: `int_dot` and `int_dot4` ask per matrix, on every token and layer.
 fn prefer_shared_int() -> bool {
     static PREFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PREFER.get_or_init(|| std::env::var("STRATA_CPU_SHARED_INT").as_deref() == Ok("1")
-        || (!cfg!(target_feature = "avx2") && std::env::var_os("STRATA_SCALAR").is_none()))
+        || (!cfg!(target_feature = "avx2") && !use_scalar()))
 }
 
 pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
+        if !use_scalar() {
             if let Some(dot) = affine_dot1::<true>(ty) { return Some(dot); }
         }
         if let Some(dot) = affine_dot1::<false>(ty) { return Some(dot); }
@@ -3289,7 +3311,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
     // Opt-in: these kernels add the block sums in a different order than the AVX2 ones, so their results differ in the
     // last bits, and that is enough to make a drafted run and a plain greedy run pick different tokens at a near tie.
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
+    if !use_scalar() && use_avx512() {
         match ty {
             GgmlType::Q8_0 => return Some(avx512::dot_q8_0),
             GgmlType::Q4_0 => return Some(avx512::dot_q4::<2>),
@@ -3308,7 +3330,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_TQ_F32").is_none() {
+    if !use_scalar() && !use_tq_f32() {
         // Same bits as dot_tq_i; picked at run time, so a binary built without AVX-512 still uses it where it exists.
         if avx2::has_avx512_tq() {
             match ty {
@@ -3325,7 +3347,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && avx2::z::has() {
+    if !use_scalar() && avx2::z::has() {
         match ty {
             GgmlType::IQ2XXS => return Some(avx2::z::dot_iq2xxs),
             GgmlType::IQ2XS => return Some(avx2::z::dot_iq2xs),
@@ -3334,7 +3356,7 @@ pub fn int_dot(ty: GgmlType) -> Option<fn(&[u8], &[Q8K]) -> f32> {
         }
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
+    if !use_scalar() {
         return match ty { GgmlType::IQ2XS => Some(avx2::dot_iq2xs), GgmlType::IQ3XXS => Some(avx2::dot_iq3xxs), GgmlType::IQ4XS => Some(avx2::dot_iq4xs), GgmlType::IQ4NL => Some(avx2::dot_iq4nl), GgmlType::IQ3S => Some(avx2::dot_iq3s), GgmlType::Q6K => Some(avx2::dot_q6k), GgmlType::Q5K => Some(avx2::dot_q5k), GgmlType::Q8_0 => Some(avx2::dot_q8_0), GgmlType::IQ2XXS => Some(avx2::dot_iq2xxs), GgmlType::IQ2S => Some(avx2::dot_iq2s), GgmlType::IQ1S => Some(avx2::dot_iq1s), GgmlType::IQ1M => Some(avx2::dot_iq1m), GgmlType::Q2K => Some(avx2::dot_q2k), GgmlType::Q3K => Some(avx2::dot_q3k), GgmlType::Q4K => Some(avx2::dot_q4k), GgmlType::Q2_0 => Some(avx2::dot_q2_0), GgmlType::TQ1_0 => Some(avx2::dot_tq1_0), GgmlType::PTQ1_0 => Some(avx2::dot_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot_ptq1r), GgmlType::NVFP4 => Some(avx2::dot_nvfp4), GgmlType::Q4_0 => Some(avx2::dot_q4::<2>), GgmlType::Q4_1 => Some(avx2::dot_q4::<3>), GgmlType::Q5_0 => Some(avx2::dot_q4::<6>), GgmlType::Q5_1 => Some(avx2::dot_q4::<7>), _ => affine_dot1::<true>(ty) };
     }
     match ty { GgmlType::IQ2XS => Some(dot_iq2xs), GgmlType::IQ3XXS => Some(dot_iq3xxs), GgmlType::IQ4XS => Some(dot_iq4xs), GgmlType::IQ4NL => Some(dot_iq4nl), GgmlType::IQ3S => Some(dot_iq3s), GgmlType::Q6K => Some(dot_q6k), GgmlType::Q5K => Some(dot_q5k), GgmlType::Q8_0 => Some(dot_q8_0), GgmlType::IQ2XXS => Some(dot_iq2xxs), GgmlType::IQ2S => Some(dot_iq2s), GgmlType::IQ1S => Some(dot_iq1s), GgmlType::IQ1M => Some(dot_iq1m), GgmlType::Q2K => Some(dot_q2k), GgmlType::Q3K => Some(dot_q3k), GgmlType::Q4K => Some(dot_q4k), GgmlType::Q2_0 => Some(dot_q2_0), GgmlType::TQ1_0 => Some(dot_tq1_0), GgmlType::NVFP4 => Some(dot_nvfp4), GgmlType::Q4_0 => Some(dot_q4::<2>), GgmlType::Q4_1 => Some(dot_q4::<3>), GgmlType::Q5_0 => Some(dot_q4::<6>), GgmlType::Q5_1 => Some(dot_q4::<7>), _ => affine_dot1::<false>(ty) }
@@ -3353,13 +3375,13 @@ fn default_affine4<const SIMD: bool>(ty: GgmlType) -> Option<AffineDot<4>> {
 pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
     if prefer_shared_int() {
         #[cfg(target_feature = "avx2")]
-        if std::env::var_os("STRATA_SCALAR").is_none() {
+        if !use_scalar() {
             if let Some(dot) = affine_kernel::<4, true>(ty) { return Some(dot); }
         }
         if let Some(dot) = affine_kernel::<4, false>(ty) { return Some(dot); }
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi"))]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_some() {
+    if !use_scalar() && use_avx512() {
         return match ty {
             GgmlType::Q8_0 => Some(avx512::dot4_q8_0),
             GgmlType::IQ4NL => Some(avx512::dot4_iq4nl),
@@ -3370,8 +3392,8 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         };
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none()
-        && (std::env::var_os("STRATA_AVX512").is_none() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
+    if !use_scalar()
+        && (!use_avx512() || matches!(ty, GgmlType::PTQ1_0 | GgmlType::PTQ1R)) {
         // Same kernels with AVX-512VL/VNNI codegen where the CPU has it (a no-op in a native build that already has it).
         let vl = avx2::has_avx512_vl();
         if vl && avx2::z::has() {
@@ -3384,7 +3406,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
         return match ty { GgmlType::Q8_0 => k!(dot4_q8_0), GgmlType::IQ4NL => k!(dot4_iq4nl), GgmlType::Q5K => k!(dot4_q5k), GgmlType::Q6K => k!(dot4_q6k), GgmlType::Q4K => k!(dot4_q4k), GgmlType::Q2K => k!(dot4_q2k), GgmlType::Q3K => k!(dot4_q3k), GgmlType::IQ2XXS => k!(dot4_iq2xxs), GgmlType::IQ2XS => k!(dot4_iq2xs), GgmlType::IQ2S => k!(dot4_iq2s), GgmlType::IQ3XXS => k!(dot4_iq3xxs), GgmlType::IQ3S => k!(dot4_iq3s), GgmlType::IQ1S => k!(dot4_iq1s), GgmlType::IQ1M => k!(dot4_iq1m), GgmlType::Q2_0 => k!(dot4_q2_0), GgmlType::IQ4XS => k!(dot4_iq4xs), GgmlType::PTQ1_0 => Some(avx2::dot4_ptq1_0), GgmlType::PTQ1R => Some(avx2::dot4_ptq1r), _ => default_affine4::<true>(ty) };
     }
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() {
+    if !use_scalar() {
         return default_affine4::<true>(ty);
     }
     default_affine4::<false>(ty)
@@ -3394,7 +3416,7 @@ pub fn int_dot4(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 4]) -> [f32; 4]> {
 /// registers on Haswell/Zen without AVX-512VL; the grid types use AVX-512VL for extra register headroom.
 pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && !prefer_shared_int() {
+    if !use_scalar() && !use_avx512() && !prefer_shared_int() {
         let vl = avx2::has_avx512_vl();
         if vl && avx2::z::has() {
             return match ty {
@@ -3425,9 +3447,9 @@ pub fn int_dot8(ty: GgmlType) -> Option<fn(&[u8], [&[Q8K]; 8]) -> [f32; 8]> {
 /// Two rows with one activation at once, sharing `xq` loads and hiding DDR3 latency on Haswell AVX2 (`dot2_*`).
 pub fn int_dot2(ty: GgmlType) -> Option<fn(&[u8], &[u8], &[Q8K]) -> [f32; 2]> {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none()
+    if !use_scalar()
         && !prefer_shared_int()
-        && !(cfg!(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")) && std::env::var_os("STRATA_AVX512").is_some())
+        && !(cfg!(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vnni", target_feature = "avx512vbmi")) && use_avx512())
     {
         return match ty {
             GgmlType::IQ4XS => Some(avx2::dot2_iq4xs),
@@ -3517,20 +3539,22 @@ struct WorkLane {
     end: usize,
 }
 
-fn make_work_lanes(total_units: usize, n_threads: usize) -> Vec<WorkLane> {
-    if total_units == 0 { return Vec::new(); }
+fn fill_work_lanes(lanes: &mut Vec<WorkLane>, total_units: usize, n_threads: usize) -> usize {
+    if total_units == 0 { return 0; }
     let n_lanes = n_threads.max(1).min(total_units);
+    if lanes.len() < n_lanes {
+        lanes.resize_with(n_lanes, || WorkLane { next: std::sync::atomic::AtomicUsize::new(0), end: 0 });
+    }
     let base = total_units / n_lanes;
     let rem = total_units % n_lanes;
     let mut off = 0usize;
-    (0..n_lanes)
-        .map(|i| {
-            let len = base + usize::from(i < rem);
-            let lane = WorkLane { next: std::sync::atomic::AtomicUsize::new(off), end: off + len };
-            off += len;
-            lane
-        })
-        .collect()
+    for (i, lane) in lanes[..n_lanes].iter_mut().enumerate() {
+        let len = base + usize::from(i < rem);
+        lane.next.store(off, std::sync::atomic::Ordering::Relaxed);
+        lane.end = off + len;
+        off += len;
+    }
+    n_lanes
 }
 
 #[inline(always)]
@@ -3569,9 +3593,28 @@ fn dispatch_units<S: Send + Sync>(
         for u in 0..total_units { f(&mut state, u); }
         return;
     }
-    let lanes = make_work_lanes(total_units, n_threads);
+    let n_lanes = n_threads.min(total_units);
     let fallback = std::sync::atomic::AtomicUsize::new(0);
-    on_pool(|| run_work_lanes(&lanes, &fallback, init(), |s, u| f(s, u)));
+    if n_lanes <= 32 {
+        let base = total_units / n_lanes;
+        let rem = total_units % n_lanes;
+        let mut off = 0usize;
+        let lanes: [WorkLane; 32] = std::array::from_fn(|i| {
+            if i < n_lanes {
+                let len = base + usize::from(i < rem);
+                let lane = WorkLane { next: std::sync::atomic::AtomicUsize::new(off), end: off + len };
+                off += len;
+                lane
+            } else {
+                WorkLane { next: std::sync::atomic::AtomicUsize::new(0), end: 0 }
+            }
+        });
+        on_pool(|| run_work_lanes(&lanes[..n_lanes], &fallback, init(), |s, u| f(s, u)));
+    } else {
+        let mut lanes = Vec::with_capacity(n_lanes);
+        fill_work_lanes(&mut lanes, total_units, n_threads);
+        on_pool(|| run_work_lanes(&lanes[..n_lanes], &fallback, init(), |s, u| f(s, u)));
+    }
 }
 
 pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32]) -> bool {
@@ -3580,7 +3623,7 @@ pub fn rows_x8(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &
 
 fn rows_x8_into(ty: GgmlType, w: &[u8], rb: usize, xq: &[Vec<Q8K>], sc: f32, o: &mut [f32], tile: &mut Vec<u8>) -> bool {
     #[cfg(target_feature = "avx2")]
-    if std::env::var_os("STRATA_SCALAR").is_none() && std::env::var_os("STRATA_AVX512").is_none() && std::env::var("STRATA_Q4K_X8").as_deref() != Ok("0") {
+    if !use_scalar() && !use_avx512() && use_q4k_x8() {
         return if avx2::has_avx512_vl() { avx2::vl::rows_x8_into(ty, w, rb, xq, sc, o, tile) } else { avx2::rows_x8_into::<false>(ty, w, rb, xq, sc, o, tile) };
     }
     let _ = (ty, w, rb, xq, sc, o, tile);
@@ -3607,7 +3650,7 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
 /// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
 #[cfg(target_feature = "avx2")]
 fn ptq1r_tiles(ty: GgmlType) -> bool {
-    cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
+    cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && !use_scalar() && !prefer_shared_int()
 }
 
 pub(crate) fn matvec_q8k(t: &Tensor, xq: &[Q8K], y: &mut [f32], dot: fn(&[u8], &[Q8K]) -> f32) {
@@ -4045,6 +4088,7 @@ pub struct DecodeExpertScratch {
     rot_h: Vec<f32>,
     left: Vec<PaddedAtomic>,
     down_chunks: Vec<PaddedAtomic>,
+    lanes: Vec<WorkLane>,
 }
 
 impl DecodeExpertScratch {
@@ -4052,6 +4096,7 @@ impl DecodeExpertScratch {
         Self {
             gate_up: Vec::new(), output: Vec::new(), combined: Vec::new(),
             input: Vec::new(), activation: Vec::new(), rot_h: Vec::new(), left: Vec::new(), down_chunks: Vec::new(),
+            lanes: Vec::new(),
         }
     }
 
@@ -4092,7 +4137,8 @@ impl DecodeExpertScratch {
         for counter in left { counter.store(ga, Relaxed); }
         for counter in down_chunks { counter.store(usize::MAX, Relaxed); }
         let (ap, op, aq) = (SendPtr(self.gate_up.as_mut_ptr()), SendPtr(self.output.as_mut_ptr()), SendPtr(self.activation.as_mut_ptr()));
-        let gu_lanes = make_work_lanes(k * ga, n_threads);
+        let n_lanes = fill_work_lanes(&mut self.lanes, k * ga, n_threads);
+        let gu_lanes = &self.lanes[..n_lanes];
         let gu_fallback = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         let abort = LaneAbort::new();
@@ -4246,6 +4292,7 @@ pub struct VerifyExpertScratch {
     act_q: Vec<Q8K>,
     left: Vec<PaddedAtomic>,
     down_chunks: Vec<PaddedAtomic>,
+    lanes: Vec<WorkLane>,
 }
 
 impl VerifyExpertScratch {
@@ -4255,7 +4302,7 @@ impl VerifyExpertScratch {
             glens: Vec::new(), eids: Vec::new(), loc: Vec::new(),
             tmp: Vec::new(), dtmp: Vec::new(), out: Vec::new(),
             xq: Vec::new(), xqf: Vec::new(), act_q: Vec::new(),
-            left: Vec::new(), down_chunks: Vec::new(),
+            left: Vec::new(), down_chunks: Vec::new(), lanes: Vec::new(),
         }
     }
 
@@ -4345,12 +4392,14 @@ impl VerifyExpertScratch {
             SendPtr(self.dtmp.as_mut_ptr()),
             SendPtr(self.act_q.as_mut_ptr()),
         );
-        let gu_lanes = make_work_lanes(ng * ga, n_threads);
+        let n_lanes = fill_work_lanes(&mut self.lanes, ng * ga, n_threads);
+        let gu_lanes = &self.lanes[..n_lanes];
         let gu_fallback = AtomicUsize::new(0);
         let (rbg, rbd) = (gate.row_bytes(), down.row_bytes());
         let (toks_all, starts, glens, eids) = (&self.toks[..], &self.starts[..], &self.glens[..], &self.eids[..]);
         let (left, down_chunks) = (&self.left[..ng], &self.down_chunks[..ng]);
         let abort = LaneAbort::new();
+        const SEQ_IDX: [usize; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
         on_pool(|| {
             let (tp, dp, aqp) = (tp, dp, aqp);
             let mut idx_buf: Vec<usize> = Vec::new();
@@ -4417,6 +4466,20 @@ impl VerifyExpertScratch {
                 if gl == 1 {
                     let x1 = unsafe { std::slice::from_raw_parts(aqp.0.add(at * act_blocks), act_blocks) };
                     unsafe { dot_row_range(&de.data, rbd, de.scale, s_d, e_d, x1, dp.0.add(ne * at), dd, dd2); }
+                } else if gl <= SEQ_IDX.len() {
+                    let mut xs_stack: [&[Q8K]; 32] = [&[]; 32];
+                    for j in 0..gl {
+                        xs_stack[j] = unsafe { std::slice::from_raw_parts(aqp.0.add((at + j) * act_blocks), act_blocks) };
+                    }
+                    let xs = &xs_stack[..gl];
+                    let idxs = &SEQ_IDX[..gl];
+                    for r in s_d..e_d {
+                        if r + 2 < e_d {
+                            unsafe { prefetch_row(de.data.as_ptr().add((r + 2) * rbd), rbd); }
+                        }
+                        let o = unsafe { std::slice::from_raw_parts_mut(dp.0.add(ne * at + r * gl), gl) };
+                        row_group(&de.data[r * rbd..(r + 1) * rbd], idxs, xs, o, de.scale, dd, dd4, dd8, None, dd16);
+                    }
                 } else {
                     if idx_buf.len() != gl { idx_buf.clear(); idx_buf.extend(0..gl); }
                     xs_buf.clear();

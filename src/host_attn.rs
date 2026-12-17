@@ -67,8 +67,12 @@ fn fexp(x: f32) -> f32 {
 /// Opt-in fast AVX2+FMA+F16C path for Q8 host KV (`STRATA_HA_Q8_FAST=1`): uses 8-lane FMA, tiled V
 /// accumulation, and a `-88` softmax zero-cutoff (skipping DRAM V reads for zero weights), so outputs
 /// can differ in the last bits from `chunk_generic`. Off by default so `STRATA_KV_HOST` stays bit-exact.
+#[inline]
 fn q8_fast_enabled() -> bool {
-    std::env::var_os("STRATA_HA_Q8_FAST").is_some_and(|v| v != "0")
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("STRATA_HA_Q8_FAST").is_some_and(|v| v != "0")
+    });
+    *ON
 }
 
 fn fast_q8_supported(a: &HostAttn) -> bool {
@@ -319,10 +323,16 @@ fn chunk1(a: &HostAttn, q: &[f32], p0: usize, p1: usize) -> (Vec<f32>, Vec<f32>,
 
 static PROF: std::sync::Mutex<(u32, f64, usize, f64)> = std::sync::Mutex::new((0, 0.0, 0, 0.0));
 
+#[inline]
+fn ha_prof_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_HA_PROF").is_some());
+    *ON
+}
+
 pub fn run(a: &HostAttn) {
-    let t0 = std::time::Instant::now();
+    let t0 = ha_prof_enabled().then(std::time::Instant::now);
     run_inner(a, pool(), q8_fast_enabled());
-    if std::env::var_os("STRATA_HA_PROF").is_some() {
+    if let Some(t0) = t0 {
         let mut p = PROF.lock().unwrap();
         p.0 += 1; p.1 += t0.elapsed().as_secs_f64(); p.2 += a.nt;
         if p.0 % 320 == 0 {
@@ -340,7 +350,12 @@ fn pool() -> &'static rayon::ThreadPool {
     P.get_or_init(|| {
         let n = std::env::var("STRATA_HA_THREADS").ok().and_then(|v| v.parse().ok())
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
-        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("host-attn-{i}")).build().unwrap()
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(|i| format!("host-attn-{i}"))
+            .start_handler(|_| crate::ops::enable_ftz_daz())
+            .build()
+            .unwrap()
     })
 }
 
@@ -374,7 +389,17 @@ fn q8_head_width(a: &HostAttn, n: usize, threads: usize) -> usize {
 
 fn run_inner(a: &HostAttn, workers: &rayon::ThreadPool, q8_fast: bool) {
     let (nh, hd, nt) = (a.nh, a.hd, a.nt);
-    let lim: Vec<usize> = (0..nt).map(|t| unsafe { *(a.step as *const i32).add(2 * t) } as usize).collect();
+    let mut lim_stack = [0usize; 64];
+    let mut lim_heap = Vec::new();
+    let lim: &[usize] = if nt <= lim_stack.len() {
+        for t in 0..nt {
+            lim_stack[t] = unsafe { *(a.step as *const i32).add(2 * t) } as usize;
+        }
+        &lim_stack[..nt]
+    } else {
+        lim_heap.extend((0..nt).map(|t| unsafe { *(a.step as *const i32).add(2 * t) } as usize));
+        &lim_heap[..]
+    };
     let q0 = unsafe { std::slice::from_raw_parts(a.q as *const f32, nt * nh * hd) };
     // Only Q4 changes the order of components within a head.
     let mut permuted;
@@ -425,13 +450,21 @@ pub unsafe extern "C" fn callback(user: *mut std::ffi::c_void) {
     run(unsafe { &*(user as *const HostAttn) });
 }
 
-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
-pub fn on_host(il: usize) -> bool {
-    match std::env::var("STRATA_KV_HOST").ok().as_deref() {
-        None | Some("") => false,
-        Some("all") => true,
-        Some(v) => v.parse::<usize>().is_ok_and(|n| il >= n),
+fn parse_kv_host(v: Option<&str>) -> Option<usize> {
+    match v {
+        None | Some("") => None,
+        Some("all") => Some(0),
+        Some(s) => s.parse::<usize>().ok(),
     }
+}
+
+/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
+/// Cached once per process: called on every attention layer of every decode/verify step.
+#[inline]
+pub fn on_host(il: usize) -> bool {
+    static START: std::sync::LazyLock<Option<usize>> =
+        std::sync::LazyLock::new(|| parse_kv_host(std::env::var("STRATA_KV_HOST").ok().as_deref()));
+    START.is_some_and(|n| il >= n)
 }
 
 /// The CPU side of the `ha_post`/`ha_wait` mailbox at host address `mb` (u32 words: request at 0, context pointer
@@ -975,6 +1008,16 @@ mod tests {
                 assert!(md_o < 1e-5, "nt={nt} [{p0}..{p1}] max rel o diff {md_o}");
             }
         }
+    }
+
+    #[test]
+    fn parse_kv_host_handles_off_all_and_layer_threshold() {
+        assert_eq!(parse_kv_host(None), None);
+        assert_eq!(parse_kv_host(Some("")), None);
+        assert_eq!(parse_kv_host(Some("off")), None);
+        assert_eq!(parse_kv_host(Some("all")), Some(0));
+        assert_eq!(parse_kv_host(Some("0")), Some(0));
+        assert_eq!(parse_kv_host(Some("24")), Some(24));
     }
 
     #[test]

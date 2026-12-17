@@ -1983,15 +1983,15 @@ fn router_models_metadata_presets_and_single_model_lookup() {
     write_hdr(&dir.join("Qwen-Next.gguf"), "qwen4exp", 262144, 23); // IQ3_XXS
     write_hdr(&dir.join("Qwen4-35B.gguf"), "qwen35moe", 131072, 17); // Q5_K_M
 
-    let preset_path = dir.join("models.ini");
-    std::fs::write(&preset_path, "[Qwen4-35B]\nalias = \"qwen4-hermes\"\nctx = 98304\nmax_tokens = 12288\n").unwrap();
+    let router_path = dir.join("router.toml");
+    std::fs::write(&router_path, "ctx = 65536\n[qwen4-hermes]\nmodel = \"Qwen4-35B.gguf\"\nctx = 98304\n").unwrap();
 
     let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut p = std::process::Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
-        .args(["serve", "--addr", &addr, "--ctx", "65536", "--api-key", "root-0123456789abcdef", "--api-keys"])
+        .args(["serve", "--addr", &addr, "--api-key", "root-0123456789abcdef", "--api-keys"])
         .arg(dir.join("keys.txt"))
         .arg("--models-dir").arg(&dir)
-        .arg("--models-preset").arg(&preset_path)
+        .arg("--router").arg(&router_path)
         .stderr(std::process::Stdio::null())
         .spawn().unwrap();
 
@@ -2022,7 +2022,6 @@ fn router_models_metadata_presets_and_single_model_lookup() {
     assert_eq!(qn["architecture"]["quantization"], "IQ3_XXS");
     assert_eq!(qn["status"]["value"], "unloaded");
     assert_eq!(q4["context_length"], 98304);
-    assert_eq!(q4["max_output_tokens"], 12288);
     assert_eq!(q4["architecture"]["family"], "qwen35moe");
     assert_eq!(q4["architecture"]["quantization"], "Q5_K_M");
 
@@ -2135,4 +2134,60 @@ fn serve_router_dedup_per_model_image_and_load_validation() {
     let _ = p.wait();
     let _ = std::fs::remove_dir_all(&dir);
     r.unwrap();
+}
+
+#[test]
+fn chat_request_rejects_f32_overflow_underflow_and_endpoint_rounding() {
+    let mk = |extra: &str| format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{extra}}}"#);
+    for extra in [
+        r#""temperature": 1e39"#,
+        r#""think_temperature": 1e39"#,
+        r#""answer_temperature": 1e39"#,
+        r#""top_p": 1e-50"#,
+        r#""repeat_penalty": 1e-50"#,
+        r#""dry_base": 1.00000001"#,
+        r#""top_p": 1.00000001"#,
+        r#""repeat_penalty": 5.00000001"#,
+        r#""temperature": -1e-50"#,
+    ] {
+        assert!(chat_request(mk(extra).as_bytes()).is_err(), "{extra} should be rejected");
+    }
+    let ok = chat_request(mk(r#""temperature": 0.0, "top_p": 1.0, "repeat_penalty": 5.0, "dry_base": 1.0001"#).as_bytes()).unwrap();
+    assert_eq!(ok.temperature, Some(0.0));
+    assert_eq!(ok.top_p, Some(1.0));
+    assert_eq!(ok.repeat_penalty, Some(5.0));
+    assert!(ok.dry_base.unwrap() > 1.0);
+}
+
+#[test]
+fn inline_slots_reply_matches_model_state_and_owner_filter() {
+    use rusting_strata::serve::{SlotSnapshot, Stats, inline_slots_reply};
+    let admin = Who { name: "admin".into(), id: 0, admin: true };
+    let owner7 = Who { name: "k7".into(), id: 7, admin: false };
+    let owner9 = Who { name: "k9".into(), id: 9, admin: false };
+
+    let (st, v) = inline_slots_reply(&Stats::default(), Some(&admin));
+    assert_eq!(st, "503 Service Unavailable");
+    assert_eq!(v["error"]["message"], "no model loaded");
+
+    let mut cpu = Stats::default();
+    cpu.model = Some("m".into());
+    let (st, v) = inline_slots_reply(&cpu, Some(&admin));
+    assert_eq!(st, "501 Not Implemented");
+    assert_eq!(v["error"]["type"], "not_supported_error");
+
+    let mut gpu = Stats::default();
+    gpu.model = Some("m".into());
+    gpu.busy = 1;
+    gpu.slot_list = vec![SlotSnapshot {
+        id: 0, n_ctx: 4096, is_processing: false, n_ctx_processed: 42,
+        n_cache_tokens: 42, owner: 7, search_start: 0, n_evaluated_tokens: 0,
+    }];
+    let (st, v) = inline_slots_reply(&gpu, Some(&admin));
+    assert_eq!(st, "200 OK");
+    assert_eq!(v["n_slots"], 1);
+    assert_eq!(v["slots"][0]["is_processing"], true);
+    assert_eq!(v["slots"][0]["n_cache_tokens"], 42);
+    assert_eq!(inline_slots_reply(&gpu, Some(&owner7)).1["slots"].as_array().unwrap().len(), 1);
+    assert!(inline_slots_reply(&gpu, Some(&owner9)).1["slots"].as_array().unwrap().is_empty());
 }

@@ -1202,6 +1202,12 @@ fn read_anon(f: &std::fs::File, len: usize, path: &Path) -> anyhow::Result<memma
                                 && read_exact_at(f, &mut dst[aligned..], a as u64 + aligned as u64).is_ok()
                             {
                                 direct_pieces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                cached_pieces.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                unsafe {
+                                    unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+                                    use std::os::fd::AsRawFd;
+                                    posix_fadvise(f.as_raw_fd(), (a + aligned) as i64, (n - aligned) as i64, 4);
+                                }
                                 done = true;
                             }
                         }

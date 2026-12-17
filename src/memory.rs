@@ -84,7 +84,8 @@ pub fn read_memory_pressure() -> Option<MemoryPressure> {
 /// percent; 0 disables). Magnitude lowers its cache budget on a pressure event; this reads the same Linux signal
 /// when a cache decision is made.
 pub fn memory_pressure_high() -> bool {
-    let pct: f32 = std::env::var("STRATA_PSI_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    static PCT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let pct = *PCT.get_or_init(|| std::env::var("STRATA_PSI_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0));
     pct > 0.0 && read_memory_pressure().is_some_and(|p| p.some.avg10 >= pct)
 }
 
@@ -208,6 +209,18 @@ impl WorkingSetLedger {
     }
 }
 
+/// Bounded trim-and-retry helper for Windows `VirtualLock` working-set contention:
+/// attempts `try_lock`, and on failure calls `trim` before retrying up to `max_retries` times.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn retry_lock_with_trim(max_retries: usize, mut try_lock: impl FnMut() -> bool, mut trim: impl FnMut()) -> bool {
+    if try_lock() { return true; }
+    for _ in 0..max_retries {
+        trim();
+        if try_lock() { return true; }
+    }
+    false
+}
+
 #[cfg(windows)]
 mod win_lock {
     use super::WorkingSetLedger;
@@ -306,7 +319,15 @@ mod win_lock {
         let mut off = 0usize;
         while off < len {
             let chunk = (len - off).min(super::LOCK_CHUNK);
-            if unsafe { VirtualLock(ptr.add(off).cast(), chunk) } == 0 {
+            let ok = super::retry_lock_with_trim(
+                2,
+                || unsafe { VirtualLock(ptr.add(off).cast(), chunk) } != 0,
+                || unsafe {
+                    // Request OS working-set trim of idle pages before retrying VirtualLock.
+                    SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+                },
+            );
+            if !ok {
                 release_quota(len - off);
                 return off;
             }
@@ -520,6 +541,18 @@ mod tests {
         assert_eq!(super::effective_parked_budget(1000, false), 1000);
         assert_eq!(super::effective_parked_budget(1000, true), 500);
         assert!(super::parse_pressure("some avg10=x").is_none());
+    }
+
+    #[test]
+    fn bounded_trim_retry_recovers_after_transient_lock_failure() {
+        let mut tries = 0usize;
+        let mut trims = 0usize;
+        assert!(super::retry_lock_with_trim(2, || { tries += 1; tries >= 3 }, || { trims += 1; }));
+        assert_eq!((tries, trims), (3, 2));
+        let mut fail_tries = 0usize;
+        let mut fail_trims = 0usize;
+        assert!(!super::retry_lock_with_trim(2, || { fail_tries += 1; false }, || { fail_trims += 1; }));
+        assert_eq!((fail_tries, fail_trims), (3, 2));
     }
 
 }

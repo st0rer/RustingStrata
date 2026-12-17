@@ -2062,7 +2062,7 @@ mod tests {
         assert_eq!(df.target_layer_ids, vec![0]);
         assert_eq!(df.layer_swa, vec![true, false]);
         // Metadata that disagrees with the tensors is refused before any GPU buffer is sized from it.
-        crate::gpu_model::dflash_check(&m, df).unwrap();
+        crate::gpu_model::dflash_check(&m, df, "cuda").unwrap();
         for bad in [
             crate::config::DFlashConfig { n_ff: 16, ..df.clone() },
             crate::config::DFlashConfig { head_dim: 8, n_rot: 8, ..df.clone() },
@@ -2070,7 +2070,7 @@ mod tests {
             crate::config::DFlashConfig { conv_kernel_size: 3, ..df.clone() },
             crate::config::DFlashConfig { mask_token_id: u32::MAX, ..df.clone() },
         ] {
-            assert!(crate::gpu_model::dflash_check(&m, &bad).is_err());
+            assert!(crate::gpu_model::dflash_check(&m, &bad, "cuda").is_err());
         }
     }
 
@@ -2198,7 +2198,7 @@ mod tests {
         let df = m.cfg.dflash.as_ref().expect("llamacpp dflash2 config loaded");
         assert_eq!(df.mask_token_id, 42);
         assert_eq!(df.target_layer_ids, vec![0, 1]);
-        crate::gpu_model::dflash_check(&m, df).unwrap();
+        crate::gpu_model::dflash_check(&m, df, "cuda").unwrap();
 
         // Same llama.cpp unprefixed DFlash2 draft must also override a target carrying a built-in MTP head (n_nextn > 0).
         let mut mtp_kvs = Vec::new();

@@ -3574,7 +3574,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|p| !routed.iter().any(|r| same_file(&r.path, p))).cloned().collect::<Vec<PathBuf>>()));
-            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone()));
+            let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.ctx));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
@@ -3762,26 +3762,45 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         }
                         Ok(_) if who.is_none() =>
                             return reply(json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}), "401 Unauthorized"),
-                        // Clients list the models often; a model still loading is listed, as its chats wait for the load.
-                        Ok(r) if r.method == "GET" && r.path.split('?').next() == Some("/v1/models") && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
+                        // Clients list or retrieve models often (`GET /v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}`);
+                        // a model still loading is listed, as its chats wait for the load.
+                        Ok(r) if r.method == "GET" && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed))
+                            && {
+                                let p = r.path.split('?').next().unwrap_or("");
+                                p == "/v1/models" || p == "/models" || p.starts_with("/v1/models/") || p.starts_with("/models/")
+                            } => {
+                            let path_no_q = r.path.split('?').next().unwrap_or("");
+                            let single = path_no_q.strip_prefix("/v1/models/").or_else(|| path_no_q.strip_prefix("/models/")).filter(|s| !s.is_empty());
                             let created = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let (m, file, n_ctx, n_ctx_train, efforts) = {
+                            let (m, file, n_ctx, n_ctx_train, efforts, loading, unloaded) = {
                                 let state = st.lock().unwrap();
-                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone())
+                                (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone(), state.loading, state.unloaded)
                             };
-                            let mut data: Vec<_> = m.iter().map(|id| json!({
-                                "id": id, "object": "model", "created": created, "owned_by": "strata",
-                                "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
-                            })).collect();
-                            // An admin key also sees the other models the server offers, by file name: a chat request
-                            // that names one loads it (`Serving::other`). Customer keys may not load models.
-                            // ponytail: the folders are read for every list; cache the names if a client polls hard.
+                            let offered_list = offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3);
+                            let loaded_status = if loading { "loading" } else if unloaded { "unloaded" } else { "loaded" };
+                            let mut data: Vec<_> = m.iter().map(|id| {
+                                let p = offered_list.iter().find(|(oid, op, _)| oid == id || stem(op) == *id || op.file_name().and_then(|s| s.to_str()) == Some(file.as_str())).map(|x| x.1.as_path());
+                                model_card(id, p, n_ctx, n_ctx_train, &efforts, loaded_status, created)
+                            }).collect();
+                            // An admin key also sees the other models the server offers, by alias or file stem: a chat
+                            // request that names one loads it (`Serving::other`). Customer keys may not load models.
                             if who.as_ref().is_some_and(|w| w.admin) {
                                 let mut seen: Vec<String> = m.into_iter().chain([file]).collect();
-                                for (id, p, _) in offered(&offer.0, offer.1.as_ref(), &offer.2.lock().unwrap(), &offer.3) {
-                                    let id = if offer.3.iter().any(|r| r.path == p) { id } else { stem(&p) };
-                                    if !seen.contains(&id) { data.push(json!({"id": id, "object": "model", "created": created, "owned_by": "strata"})); seen.push(id); }
+                                for (id, p, _) in &offered_list {
+                                    let routed_entry = offer.3.iter().find(|r| same_file(&r.path, p));
+                                    let id = if routed_entry.is_some() { id.clone() } else { stem(p) };
+                                    if !seen.contains(&id) {
+                                        let ctx = routed_entry.map_or(offer.4, |r| r.engine.ctx);
+                                        data.push(model_card(&id, Some(p.as_path()), ctx, None, &[], "unloaded", created));
+                                        seen.push(id);
+                                    }
                                 }
+                            }
+                            if let Some(want) = single {
+                                return match data.into_iter().find(|v| v["id"].as_str() == Some(want)) {
+                                    Some(card) => reply(card, "200 OK"),
+                                    None => reply(json!({"error": {"message": format!("model {want:?} not found"), "type": "invalid_request_error", "code": "model_not_found"}}), "404 Not Found"),
+                                };
                             }
                             return reply(json!({"object": "list", "data": data}), "200 OK");
                         }
@@ -3801,14 +3820,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         // the slots' busy state lives on the model thread, so it queues (`Job::Slots`).
                         Ok(r) if host.parallel <= 1 && r.method == "GET" && r.path.split('?').next() == Some("/slots")
                             && (k.read().unwrap().any() || serve::host_ok(&r.host, &a, &allowed)) => {
-                            let st = st.lock().unwrap();
-                            if st.loading || st.slot_list.is_empty() {
-                                return reply(json!({"error": {"message": "no model loaded", "type": "server_error"}}), "503 Service Unavailable");
-                            }
-                            let mut slots = st.slot_list.clone();
-                            // One slot at `--parallel 1`: busy while a reply runs.
-                            if let Some(l) = slots.last_mut() { l.is_processing = st.busy > 0; }
-                            return reply(serve::slots_for(json!({"slots": slots, "n_slots": slots.len()}), who.as_ref()), "200 OK");
+                            let (status, body) = {
+                                let st = st.lock().unwrap();
+                                serve::inline_slots_reply(&st, who.as_ref())
+                            };
+                            return reply(body, status);
                         }
                         _ => {}
                     }
@@ -6140,6 +6156,68 @@ fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Rou
     v
 }
 
+/// Standard llama.cpp `general.file_type` names for `/v1/models` quantization metadata.
+fn gguf_file_type_name(ft: u64) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32", 1 => "F16", 2 => "Q4_0", 3 => "Q4_1", 7 => "Q8_0", 8 => "Q5_0", 9 => "Q5_1",
+        10 => "Q2_K", 11 => "Q3_K_S", 12 => "Q3_K_M", 13 => "Q3_K_L", 14 => "Q4_K_S", 15 => "Q4_K_M",
+        16 => "Q5_K_S", 17 => "Q5_K_M", 18 => "Q6_K", 19 => "IQ2_XXS", 20 => "IQ2_XS", 21 => "Q2_K_S",
+        22 => "IQ3_XS", 23 => "IQ3_XXS", 24 => "IQ1_S", 25 => "IQ4_NL", 26 => "IQ3_S", 27 => "IQ3_M",
+        28 => "IQ2_S", 29 => "IQ2_M", 30 => "IQ4_XS", 31 => "IQ1_M", 32 => "BF16",
+        36 => "TQ1_0", 37 => "TQ2_0", 38 => "MXFP4",
+        _ => return None,
+    })
+}
+
+/// Cached lightweight GGUF header metadata `(arch_family, quantization, ctx_train)` keyed by `(path, mtime, size)`.
+fn probe_head_meta(path: &Path) -> (Option<String>, Option<String>, Option<u64>) {
+    type Key = (PathBuf, Option<SystemTime>, u64);
+    type Val = (Option<String>, Option<String>, Option<u64>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Val>>> = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).ok();
+    let key = (path.to_path_buf(), meta.as_ref().and_then(|m| m.modified().ok()), meta.as_ref().map_or(0, |m| m.len()));
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(g) = cache.lock() && let Some(v) = g.get(&key) { return v.clone(); }
+    let val = match Gguf::head(path) {
+        Ok(g) => {
+            let arch = g.meta.get("general.architecture").and_then(|v| v.as_str()).map(str::to_string);
+            let ctx_train = arch.as_deref()
+                .and_then(|a| g.meta.get(&format!("{a}.context_length")))
+                .and_then(|v| v.as_u64());
+            let quant = g.meta.get("general.file_type").and_then(|v| v.as_u64()).and_then(gguf_file_type_name).map(str::to_string);
+            (arch, quant, ctx_train)
+        }
+        Err(_) => (None, None, None),
+    };
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 256 { g.clear(); }
+        g.insert(key, val.clone());
+    }
+    val
+}
+
+/// OpenAI / OpenRouter / llama-server router model object for `GET /v1/models` and `GET /v1/models/{id}`.
+fn model_card(id: &str, path: Option<&Path>, n_ctx: usize, n_ctx_train: Option<u64>, efforts: &[String], status: &str, created: u64) -> serde_json::Value {
+    let (arch, quant, probed_train) = path.map(probe_head_meta).unwrap_or((None, None, None));
+    let train = n_ctx_train.or(probed_train);
+    let mut obj = json!({
+        "id": id,
+        "object": "model",
+        "created": created,
+        "owned_by": "strata",
+        "context_length": n_ctx,
+        "status": {"value": status},
+        "meta": {"n_ctx": n_ctx, "n_ctx_train": train, "reasoning_effort": efforts},
+    });
+    if arch.is_some() || quant.is_some() {
+        let mut a = serde_json::Map::new();
+        if let Some(f) = arch { a.insert("family".into(), f.into()); }
+        if let Some(q) = quant { a.insert("quantization".into(), q.into()); }
+        obj["architecture"] = serde_json::Value::Object(a);
+    }
+    obj
+}
+
 /// The file of a `--router` model: `model` as a path (relative to `base`, the router file's folder), else a Hugging
 /// Face model, `owner/repo/file.gguf` or `owner/repo:TAG` (the one model file whose name holds TAG, in any case), from
 /// the hub cache or the models folder `dir`, else downloaded into `dir` as the page's downloads are.
@@ -6573,8 +6651,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 "calibrated": l.as_ref().filter(|l| e.gpu && !matches!(l.r, Runner::Own(_))).map(|l| calibration_path(&l.path, &s.stats.lock().unwrap().backend, &e.device).exists())});
             send(&mut w, "200 OK", json!({"dir": s.dir, "models": models, "options": options, "reasoning_effort": efforts}))
         }
-        // Answered once the model has loaded (or failed to).
-        ("POST", "/api/load") => {
+        // Answered once the model has loaded (or failed to). Accepts `/api/load` (web UI) plus `/models/load` and
+        // `/v1/models/load` (llama-server router mode, matching `/models/unload` below).
+        ("POST", "/api/load" | "/v1/models/load" | "/models/load") => {
             let v = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
             let id = v["model"].as_str().unwrap_or_default();
             // `--auto-unload` belongs to the server, not to a model: seconds, 0 for never.
@@ -6642,7 +6721,11 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 a => return bad(&mut w, format!("action must be save, restore or erase, not {a:?}")),
             };
             let res = match &mut l.r {
-                Runner::Gpu(g) => slot_action(g, id, &action, file, who.id),
+                Runner::Gpu(g) => {
+                    let r = slot_action(g, id, &action, file, who.id);
+                    publish_slots(g, &mut s.stats.lock().unwrap());
+                    r
+                }
                 Runner::Slot(c) => {
                     let (back, rx) = std::sync::mpsc::channel();
                     c.tx.send(Job::Slot { slot: id, action, file, owner: who.id, back }).map_err(|_| anyhow::anyhow!("model gone"))

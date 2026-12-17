@@ -62,21 +62,31 @@ fn cpu_brand_and_flags() -> (String, Option<String>) {
 }
 
 fn memory_total_bytes() -> u64 {
-    std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| {
-        t.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024)
-    }).unwrap_or(0)
+    crate::memory::total_ram().unwrap_or(0)
 }
 
 pub fn cpu_info() -> CpuInfo {
     let (brand, flags) = cpu_brand_and_flags();
     let has = |name: &str| flags.as_deref().is_some_and(|f| f.split_whitespace().any(|x| x == name));
+    #[cfg(target_arch = "x86_64")]
+    let (avx2, f16c, avx512f) = (
+        cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2") || has("avx2"),
+        cfg!(target_feature = "f16c") || std::is_x86_feature_detected!("f16c") || has("f16c"),
+        cfg!(target_feature = "avx512f") || std::is_x86_feature_detected!("avx512f") || has("avx512f"),
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let (avx2, f16c, avx512f) = (
+        cfg!(target_feature = "avx2") || has("avx2"),
+        cfg!(target_feature = "f16c") || has("f16c"),
+        cfg!(target_feature = "avx512f") || has("avx512f"),
+    );
     CpuInfo {
         brand: if brand.is_empty() { std::env::consts::ARCH.to_string() } else { brand },
         arch: std::env::consts::ARCH.to_string(),
         logical: std::thread::available_parallelism().map_or(1, |n| n.get()),
-        avx2: cfg!(target_feature = "avx2") || has("avx2"),
-        f16c: cfg!(target_feature = "f16c") || has("f16c"),
-        avx512f: cfg!(target_feature = "avx512f") || has("avx512f"),
+        avx2,
+        f16c,
+        avx512f,
     }
 }
 
@@ -120,32 +130,84 @@ pub fn write_report(path: &Path, r: &ProbeReport) -> Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
+    // On Windows `rename` fails with AlreadyExists when replacing an existing report file.
+    #[cfg(windows)]
+    if path.exists() { let _ = std::fs::remove_file(path); }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
 /// Read `len` bytes at `start` in pieces of `chunk`; returns bytes read.
+/// On Linux prefers `O_DIRECT` with a 4 KiB-aligned buffer (falling back to `fadvise(DONTNEED)` on tmpfs/FUSE) so the
+/// benchmark measures the storage volume rather than the RAM page cache.
 fn read_pieces(path: &Path, start: u64, len: u64, chunk: usize) -> Result<u64> {
-    let mut f = std::fs::File::open(path)?;
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; chunk];
-    let mut done = 0u64;
-    while done < len {
-        let want = ((len - done) as usize).min(chunk);
-        f.read_exact(&mut buf[..want])?;
-        done += want as u64;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        const P: usize = 4096;
+        const O_DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o200000 }
+            else if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) { 0o400000 } else { 0o40000 };
+        let aligned_len = (len & !(P as u64 - 1)) as usize;
+        let aligned_chunk = (chunk & !(P - 1)).max(P);
+        if start % P as u64 == 0 && aligned_len > 0 {
+            if let Ok(df) = std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path) {
+                let mut raw = vec![0u8; aligned_chunk + P];
+                let off = raw.as_ptr().align_offset(P);
+                let buf = &mut raw[off..off + aligned_chunk];
+                let mut done = 0usize;
+                let mut ok = true;
+                while done < aligned_len {
+                    let want = (aligned_len - done).min(aligned_chunk);
+                    match df.read_at(&mut buf[..want], start + done as u64) {
+                        Ok(0) => { ok = false; break; }
+                        Ok(k) => done += k,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => { ok = false; break; }
+                    }
+                }
+                if ok { return Ok(done as u64); }
+            }
+        }
+        let mut f = std::fs::File::open(path)?;
+        unsafe {
+            unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+            posix_fadvise(f.as_raw_fd(), start as i64, len as i64, 4);
+        }
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; chunk];
+        let mut done = 0u64;
+        while done < len {
+            let want = ((len - done) as usize).min(chunk);
+            f.read_exact(&mut buf[..want])?;
+            done += want as u64;
+        }
+        return Ok(done);
     }
-    Ok(done)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; chunk];
+        let mut done = 0u64;
+        while done < len {
+            let want = ((len - done) as usize).min(chunk);
+            f.read_exact(&mut buf[..want])?;
+            done += want as u64;
+        }
+        Ok(done)
+    }
 }
 
-/// Sequential throughput (GB/s) for one request size at one queue depth over the middle `region` bytes of `path`.
+/// Sequential throughput (GB/s) for one request size at one queue depth over `region` bytes of `path`.
 pub fn measure_point(path: &Path, region: u64, chunk: usize, depth: usize) -> Result<f64> {
     let depth = depth.max(1);
+    let per = (region / depth as u64) & !4095u64;
+    let per = if per == 0 { region / depth as u64 } else { per };
     let t0 = Instant::now();
     std::thread::scope(|s| -> Result<()> {
         let mut hs = Vec::new();
         for w in 0..depth {
-            let per = region / depth as u64;
             let start = w as u64 * per;
             hs.push(s.spawn(move || read_pieces(path, start, per, chunk)));
         }
@@ -153,7 +215,7 @@ pub fn measure_point(path: &Path, region: u64, chunk: usize, depth: usize) -> Re
         Ok(())
     })?;
     let secs = t0.elapsed().as_secs_f64().max(1e-9);
-    let bytes = (region / depth as u64) * depth as u64;
+    let bytes = per * depth as u64;
     Ok(bytes as f64 / 1e9 / secs)
 }
 
@@ -208,6 +270,14 @@ pub fn probe_volume(dir: &Path, size_bytes: u64) -> Result<VolumeProbe> {
                 left -= n as u64;
             }
             w.flush()?;
+            let f = w.into_inner()?;
+            let _ = f.sync_data();
+            #[cfg(target_os = "linux")]
+            unsafe {
+                use std::os::fd::AsRawFd;
+                unsafe extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32; }
+                posix_fadvise(f.as_raw_fd(), 0, size_bytes as i64, 4);
+            }
         }
         let region = (size_bytes / 2).max(1 << 20);
         let mut points = Vec::new();
@@ -279,7 +349,10 @@ mod tests {
                 preferred_bytes: 1 << 20, due_depth: 1, knee_bytes: 1 << 20 }),
         };
         write_report(&path, &r).unwrap();
+        // Second write must overwrite cleanly on Windows too.
+        write_report(&path, &r).unwrap();
         assert_eq!(read_report(&path).unwrap(), Some(r));
+        assert!(memory_total_bytes() > 0, "total RAM must be detected on all supported OSes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,20 +48,27 @@ pub fn set_tail_renorm(on: bool) { TAIL_RENORM.store(on, Ordering::Relaxed); }
 pub fn tail_renorm_enabled() -> bool { TAIL_RENORM.load(Ordering::Relaxed) }
 
 /// Per-token weight multipliers when `--tail-renorm` is active (`1.0` when nothing was dropped or nothing kept).
-pub fn tail_renorm_scales(v: &[u32], kt: usize, k: usize, keep: &[bool]) -> Vec<f32> {
-    if k == 0 { return vec![]; }
-    let nt = kt / k;
+pub fn tail_renorm_scales_into(v: &[u32], kt: usize, k: usize, keep: &[bool], out: &mut [f32]) {
+    if k == 0 { return; }
+    let nt = (kt / k).min(out.len());
     let w = |j: usize| f32::from_bits(v[kt + j]);
     let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
-    (0..nt).map(|t| {
+    for (t, dst) in out[..nt].iter_mut().enumerate() {
         let (mut total, mut kept, mut dropped) = (0.0f32, 0.0f32, false);
         for j in t * k..(t + 1) * k {
             let wj = w(j);
             total += wj;
             if !cpu(j) || keep[j] { kept += wj; } else { dropped = true; }
         }
-        if dropped && kept > 0.0 && total > 0.0 { total / kept } else { 1.0 }
-    }).collect()
+        *dst = if dropped && kept > 0.0 && total > 0.0 { total / kept } else { 1.0 };
+    }
+}
+
+pub fn tail_renorm_scales(v: &[u32], kt: usize, k: usize, keep: &[bool]) -> Vec<f32> {
+    if k == 0 { return vec![]; }
+    let mut out = vec![1.0f32; kt / k];
+    tail_renorm_scales_into(v, kt, k, keep, &mut out);
+    out
 }
 
 /// Which picks of a request run. `v` is a mailbox's ids, weight bits and slots, `kt` words each, for tokens of `k`
@@ -69,18 +76,47 @@ pub fn tail_renorm_scales(v: &[u32], kt: usize, k: usize, keep: &[bool]) -> Vec<
 /// dropped when its expert's best rank over the request's tokens is `rank` or lower (0-based within the token, by
 /// weight, ties by position): in a verify window an expert one token needs runs for all of them. GPU picks, and every
 /// pick at `rank` 0, are kept.
-pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
-    let mut keep = vec![true; kt];
-    if rank == 0 { return keep; }
+pub fn tail_keep_into(v: &[u32], kt: usize, k: usize, rank: usize, keep: &mut Vec<bool>) {
+    keep.clear();
+    keep.resize(kt, true);
+    if rank == 0 || k == 0 { return; }
     let w = |j: usize| f32::from_bits(v[kt + j]);
     let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
     let rank_of = |j: usize| { let t0 = j / k * k; (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count() };
-    let mut best = std::collections::HashMap::<u32, usize>::new();
-    for j in (0..kt).filter(|&j| cpu(j)) {
+    // `kt = k * nt` is small (typical <= 8*16 = 128), so an inline `(expert_id, best_rank)` scan avoids HashMap allocs.
+    let mut best_stack = [(0u32, usize::MAX); 256];
+    let mut n_best = 0usize;
+    let mut overflow: Option<Vec<(u32, usize)>> = None;
+    for j in 0..kt {
+        if !cpu(j) { continue; }
+        let id = v[j];
         let r = rank_of(j);
-        best.entry(v[j]).and_modify(|b| *b = (*b).min(r)).or_insert(r);
+        if let Some(ov) = overflow.as_mut() {
+            if let Some(entry) = ov.iter_mut().find(|(e, _)| *e == id) { entry.1 = entry.1.min(r); }
+            else { ov.push((id, r)); }
+        } else if let Some(entry) = best_stack[..n_best].iter_mut().find(|(e, _)| *e == id) {
+            entry.1 = entry.1.min(r);
+        } else if n_best < best_stack.len() {
+            best_stack[n_best] = (id, r);
+            n_best += 1;
+        } else {
+            let mut ov = best_stack.to_vec();
+            ov.push((id, r));
+            overflow = Some(ov);
+        }
     }
-    for j in (0..kt).filter(|&j| cpu(j)) { keep[j] = best[&v[j]] < rank; }
+    let slice: &[(u32, usize)] = match overflow.as_deref() { Some(ov) => ov, None => &best_stack[..n_best] };
+    for j in 0..kt {
+        if !cpu(j) { continue; }
+        let id = v[j];
+        let br = slice.iter().find(|&&(e, _)| e == id).map_or(0, |&(_, r)| r);
+        keep[j] = br < rank;
+    }
+}
+
+pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(kt);
+    tail_keep_into(v, kt, k, rank, &mut keep);
     keep
 }
 
@@ -105,53 +141,86 @@ fn bmass_enabled(rank: usize) -> bool {
 /// always keeps the anchor token (`t == 0`), boundary MoE layers, GPU/host-share picks (`slot != -1`),
 /// experts shared across `>= 2` picks, top `min_k` picks per token, and picks whose survival-weighted
 /// mass `sum(0.85^t * w) >= tau`. Drops only low-mass `t >= 1` CPU-missed singletons.
-pub fn bmass_keep(v: &[u32], kt: usize, k: usize, min_k: usize, tau: f32) -> Vec<bool> {
-    let mut keep = vec![true; kt];
-    if k == 0 || kt <= k { return keep; }
+pub fn bmass_keep_into(v: &[u32], kt: usize, k: usize, min_k: usize, tau: f32, keep: &mut Vec<bool>) {
+    keep.clear();
+    keep.resize(kt, true);
+    if k == 0 || kt <= k { return; }
     let w = |j: usize| f32::from_bits(v[kt + j]);
     let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
     let rank_of = |j: usize| {
         let t0 = j / k * k;
         (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count()
     };
-    let mut stats = std::collections::HashMap::<u32, (u16, f32)>::with_capacity(kt);
+    let mut stats_stack = [(0u32, 0u16, 0.0f32); 256];
+    let mut n_stats = 0usize;
+    let mut overflow: Option<Vec<(u32, u16, f32)>> = None;
+    let mut pow_t = 1.0f32;
+    let mut cur_t = 0usize;
     for j in 0..kt {
-        let t = (j / k) as i32;
-        let mass = 0.85f32.powi(t) * w(j);
-        stats.entry(v[j]).and_modify(|(c, m)| { *c = c.saturating_add(1); *m += mass; }).or_insert((1, mass));
+        let t = j / k;
+        while cur_t < t { pow_t *= 0.85f32; cur_t += 1; }
+        let mass = pow_t * w(j);
+        let id = v[j];
+        if let Some(ov) = overflow.as_mut() {
+            if let Some(e) = ov.iter_mut().find(|x| x.0 == id) { e.1 = e.1.saturating_add(1); e.2 += mass; }
+            else { ov.push((id, 1, mass)); }
+        } else if let Some(e) = stats_stack[..n_stats].iter_mut().find(|x| x.0 == id) {
+            e.1 = e.1.saturating_add(1);
+            e.2 += mass;
+        } else if n_stats < stats_stack.len() {
+            stats_stack[n_stats] = (id, 1, mass);
+            n_stats += 1;
+        } else {
+            let mut ov = stats_stack.to_vec();
+            ov.push((id, 1, mass));
+            overflow = Some(ov);
+        }
     }
+    let slice: &[(u32, u16, f32)] = match overflow.as_deref() { Some(ov) => ov, None => &stats_stack[..n_stats] };
     for j in k..kt {
         if !cpu(j) { continue; }
-        let (cnt, mass) = stats[&v[j]];
+        let id = v[j];
+        let (cnt, mass) = slice.iter().find(|&&(e, _, _)| e == id).map_or((0, 0.0), |&(_, c, m)| (c, m));
         if cnt < 2 && mass < tau && rank_of(j) >= min_k {
             keep[j] = false;
         }
     }
+}
+
+pub fn bmass_keep(v: &[u32], kt: usize, k: usize, min_k: usize, tau: f32) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(kt);
+    bmass_keep_into(v, kt, k, min_k, tau, &mut keep);
     keep
 }
 
 /// Which picks of the current request run, choosing BMASS on speculative inner layers when enabled
 /// (`STRATA_MOE_BMASS=1` or `--tail-skip > 0`) and `tail_keep` otherwise.
-pub(crate) fn tail_select_layer(v: &[u32], kt: usize, k: usize, inner_layer: bool) -> Vec<bool> {
+pub(crate) fn tail_select_layer_into(v: &[u32], kt: usize, k: usize, inner_layer: bool, keep: &mut Vec<bool>) {
     let rank = TAIL_SKIP.load(Ordering::Relaxed);
     let nt = if k > 0 { kt / k } else { 0 };
     let use_bmass = inner_layer && nt >= 2 && bmass_enabled(rank);
-    let keep = if use_bmass {
+    if use_bmass {
         let tau = *BMASS_TAU.get_or_init(|| std::env::var("STRATA_BMASS_TAU").ok().and_then(|s| s.parse().ok()).unwrap_or(0.20));
         let min_k = BMASS_MINK
             .get_or_init(|| std::env::var("STRATA_BMASS_MINK").ok().and_then(|s| s.parse().ok()))
             .unwrap_or_else(|| rank.max(4))
             .min(k);
-        bmass_keep(v, kt, k, min_k, tau)
+        bmass_keep_into(v, kt, k, min_k, tau, keep);
     } else {
-        tail_keep(v, kt, k, rank)
-    };
+        tail_keep_into(v, kt, k, rank, keep);
+    }
     if rank > 0 || use_bmass {
         let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
         let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
         TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
         TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn tail_select_layer(v: &[u32], kt: usize, k: usize, inner_layer: bool) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(kt);
+    tail_select_layer_into(v, kt, k, inner_layer, &mut keep);
     keep
 }
 
@@ -253,8 +322,13 @@ impl CpuWorker {
             // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
             let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
             let fused_enabled = !m.w.g.moe.no_fused;
-            let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
+            let max_il = moe_layers.iter().copied().max().unwrap_or(0);
+            let fused: Vec<bool> = (0..=max_il)
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
+            let mut is_inner = vec![false; max_il + 1];
+            if moe_layers.len() > 4 {
+                for &il in &moe_layers[2..moe_layers.len() - 2] { is_inner[il] = true; }
+            }
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
             let mut verify_scratch = crate::cpu_moe::VerifyExpertScratch::new();
             let mut verify_hs: Vec<f32> = Vec::new();
@@ -262,6 +336,8 @@ impl CpuWorker {
             let mut verify_rows: Vec<usize> = Vec::new();
             let mut verify_ys: Vec<f32> = Vec::new();
             let mut route_words = Vec::new();
+            let mut keep = Vec::new();
+            let mut renorm_scales = [1.0f32; TMAX];
             let mut selected = Vec::new();
             let mut hidden_words = vec![0; m.cfg.n_embd];
             let mut hidden = vec![0.0; m.cfg.n_embd];
@@ -294,10 +370,13 @@ impl CpuWorker {
                     route_words.resize((3 * kt).next_multiple_of(4), 0);
                     unsafe { read_wc(at(IDS), &mut route_words) };
                     let v = &route_words;
-                    let inner = moe_layers.len() > 4 && moe_layers[2..moe_layers.len() - 2].contains(&il);
-                    let keep = tail_select_layer(v, kt, k, inner);
-                    let scales = if tail_renorm_enabled() { tail_renorm_scales(v, kt, k, &keep) } else { vec![1.0; nt] };
-                    for (t, &sc) in scales.iter().enumerate() {
+                    tail_select_layer_into(v, kt, k, is_inner[il], &mut keep);
+                    if tail_renorm_enabled() {
+                        tail_renorm_scales_into(v, kt, k, &keep, &mut renorm_scales[..nt]);
+                    } else {
+                        renorm_scales[..nt].fill(1.0);
+                    }
+                    for (t, &sc) in renorm_scales[..nt].iter().enumerate() {
                         unsafe { at(lay.renorm + t).write_volatile(sc.to_bits()) };
                     }
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).

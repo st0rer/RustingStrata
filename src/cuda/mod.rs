@@ -132,6 +132,77 @@ impl InkFlags {
     }
 }
 
+/// Cached per-`Gpu` launch-time environment overrides (read once in `Gpu::new`, copied in `Gpu::share`).
+/// Eliminates repeated `std::env::var` heap allocations and Windows PEB-lock lookups on every kernel launch.
+#[derive(Clone, Copy)]
+struct CudaEnv {
+    ha_mailbox: bool,
+    mla_simt: bool,
+    vit_scalar: bool,
+    splitk: Option<usize>,
+    rpw_global: Option<usize>,
+    rpw_moe: Option<usize>,
+    rpw_dense: Option<usize>,
+    gemv_block_moe: u32,
+    gemv_block_dense: u32,
+    rpw_tq: Option<usize>,
+    bf16_sk: Option<usize>,
+}
+
+impl CudaEnv {
+    fn from_env() -> Self {
+        let parse_rpw = |k: &str| {
+            std::env::var(k).ok().and_then(|s| s.trim().parse::<usize>().ok()).filter(|v| (1..=64).contains(v))
+        };
+        let gb_global = std::env::var("STRATA_GEMV_BLOCK").ok();
+        let gb_moe = std::env::var("STRATA_GEMV_BLOCK_MOE").ok();
+        let gb_dense = std::env::var("STRATA_GEMV_BLOCK_DENSE").ok();
+        let bf16_sk = std::env::var("STRATA_SK").ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|s| if s == 1 { 4 } else { s })
+            .filter(|s| [2, 4, 8].contains(s));
+        Self {
+            ha_mailbox: std::env::var_os("STRATA_HA_MAILBOX").is_some(),
+            mla_simt: std::env::var_os("STRATA_MLA_SIMT").is_some(),
+            vit_scalar: std::env::var_os("STRATA_VIT_SCALAR").is_some(),
+            splitk: std::env::var("STRATA_SPLITK").ok().and_then(|v| v.trim().parse().ok()),
+            rpw_global: parse_rpw("STRATA_RPW"),
+            rpw_moe: parse_rpw("STRATA_RPW_MOE"),
+            rpw_dense: parse_rpw("STRATA_RPW_DENSE"),
+            gemv_block_moe: gemv_block_from(gb_global.as_deref(), gb_moe.as_deref()),
+            gemv_block_dense: gemv_block_from(gb_global.as_deref(), gb_dense.as_deref()),
+            rpw_tq: std::env::var("STRATA_RPW_TQ").ok().and_then(|v| v.trim().parse().ok()).filter(|r| [0, 1, 2, 4].contains(r)),
+            bf16_sk,
+        }
+    }
+}
+
+/// Cached `STRATA_MMQ` override (read once): `None` when unset, `Some(list)` when explicitly set.
+fn mmq_env() -> &'static Option<Vec<String>> {
+    static MMQ: std::sync::LazyLock<Option<Vec<String>>> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_MMQ").ok().map(|v| v.split(',').map(|s| s.to_string()).collect())
+    });
+    &MMQ
+}
+
+/// Stack-formatted kernel name (`"{prefix}_{ty.name().to_lowercase()}{suffix}"`) with zero heap allocation.
+fn kname_buf<'a>(buf: &'a mut [u8; 40], prefix: &str, ty: GgmlType, suffix: &str) -> &'a str {
+    let mut len = 0usize;
+    let push = |buf: &mut [u8; 40], len: &mut usize, s: &str, lower: bool| {
+        for &b in s.as_bytes() {
+            debug_assert!(*len < buf.len(), "kernel name overflow");
+            buf[*len] = if lower { b.to_ascii_lowercase() } else { b };
+            *len += 1;
+        }
+    };
+    push(buf, &mut len, prefix, false);
+    push(buf, &mut len, "_", false);
+    push(buf, &mut len, ty.name(), true);
+    push(buf, &mut len, suffix, false);
+    // SAFETY: prefix, '_', ASCII-lowercased GgmlType::name(), and suffix are all valid UTF-8.
+    unsafe { std::str::from_utf8_unchecked(&buf[..len]) }
+}
+
 pub struct Gpu {
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
@@ -176,6 +247,8 @@ pub struct Gpu {
     pub kv_v_mode: u32,
     /// The environment's kernel-choice flags, read once at creation.
     flags: InkFlags,
+    /// Per-launch CUDA environment overrides, read once at creation.
+    env: CudaEnv,
     /// The GPU has int8 tensor-core mma (sm_80+). Turing runs the prefill GEMM on the f16 path instead.
     pub int8_mma: bool,
     /// sm_75: m16n8k8 mma, 64 KB of shared memory a block (no int8 mma, unlike sm_80+; unlike sm_70 it has no m8n8k4).
@@ -361,7 +434,7 @@ impl Tune {
     fn from_env() -> Tune {
         let gemm_bk = tuned(std::env::var("STRATA_GEMM_BK").ok().as_deref(), GEMM_BK, |v| v > 0 && v % 8 == 0);
         let gemm_min_blocks = tuned(std::env::var("STRATA_GEMM_MIN_BLOCKS").ok().as_deref(), 1, |v| (1..=8).contains(&v));
-        let gemv_loadw = tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 0, |v| v <= 1);
+        let gemv_loadw = tuned(std::env::var("STRATA_GEMV_LOADW").ok().as_deref(), 1, |v| v <= 1);
         Tune { gemm_bk, gemm_min_blocks, gemv_loadw }
     }
 }
@@ -927,6 +1000,7 @@ impl Gpu {
         }
         for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
         let flags = InkFlags::from_env();
+        let env = CudaEnv::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
             fns.insert(name.to_string(), module.load_function(name).with_context(|| format!("kernel {name}"))?);
@@ -936,7 +1010,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, env, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -994,12 +1068,12 @@ impl Gpu {
         Ok(self.stream.alloc_zeros::<T>(n.max(1))?)
     }
 
-    /// GEMV column count (a multiple of 32 and of the type's block) and kernel name: a partial last super-block
-    /// (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
-    fn gemv_cols(prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, String)> {
+    /// GEMV column count (a multiple of 32 and of the type's block) and stack-formatted kernel name: a partial last
+    /// super-block (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
+    fn gemv_cols<'a>(buf: &'a mut [u8; 40], prefix: &str, ty: GgmlType, cols: usize) -> anyhow::Result<(i32, &'a str)> {
         let b = ty.block_elems().max(32);
         if cols % b != 0 { bail!("{} tensor with {cols} columns: GEMV needs a multiple of {b}", ty.name()); }
-        Ok((cols as i32, kname(prefix, ty) + if cols % 256 != 0 { "_p" } else { "" }))
+        Ok((cols as i32, kname_buf(buf, prefix, ty, if cols % 256 != 0 { "_p" } else { "" })))
     }
 
     /// Whether the prefill GEMM for `ty` runs on int8 tensor cores (X quantized to int8 per 32) rather than f16.
@@ -1008,14 +1082,18 @@ impl Gpu {
     /// a consumer of the decision must use `Backend::mmq`, which the CUDA backend overrides with `int8_gemm_arch`.
     pub fn mmq(ty: GgmlType) -> bool {
         // IQ2_XS (and IQ2_S) has a scale per 16: its int8 path spends as long scaling mma results as in the mma, and loses to f16 (#31).
-        !Self::float_ty(ty) && std::env::var("STRATA_MMQ").map(|v| v.split(',').any(|t| t == ty.name())).unwrap_or(!matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics())
+        if Self::float_ty(ty) { return false; }
+        match mmq_env() {
+            Some(list) => list.iter().any(|t| t == ty.name()),
+            None => !matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) || llama_numerics(),
+        }
     }
 
     /// `mmq` on this device. The dp4a path (TU11x, no int8 tensor cores) takes IQ2_XS and IQ2_S too: #31's cost, scaling
     /// the per-16 tensor-core results, does not apply to `__dp4a`, and the alternative there is the FMA-emulated f16 GEMM
     /// (GTX 1660 SUPER, IQ2_XS `ffn_gate_exps`: 1.47 -> 4.30 TFLOP/s). `STRATA_MMQ` still decides when it is set.
     fn mmq_on(&self, ty: GgmlType) -> bool {
-        Self::mmq(ty) || (self.dp4a_gemm && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
+        Self::mmq(ty) || (self.dp4a_gemm && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && mmq_env().is_none())
     }
 
     fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
@@ -1085,9 +1163,10 @@ impl Gpu {
                 (xh, cols)
             } else { (x, x_stride) };
             let ks = if batched && (sm || md) && tiles == 0 && xrow == 0 {
-                let target = std::env::var("STRATA_SPLITK").ok().and_then(|v| v.parse().ok()).unwrap_or(SPLITK_PER_SM * self.sms);
+                let target = self.env.splitk.unwrap_or(SPLITK_PER_SM * self.sms);
                 target.div_ceil(grid.0 as usize * grid.1 as usize).min(8).min(cols / 64 / 4).min(SPLITK_SLOT / (nd * rows)).max(1)
             } else { 1 };
+            let mut kb = [0u8; 40];
             if ks > 1 {
                 if self.sk.get().is_none() {
                     self.check_floor(4 * 2 * SPLITK_SLOT)?;  // 16 MiB
@@ -1104,12 +1183,12 @@ impl Gpu {
                     }
                     let cnt = self.ptr(self.skc.get().unwrap()) + if odd { 4 * SPLITK_TILES as u64 } else { 0 };
                     pin();
-                    launch!(self, &kname(kn, ty), c,
+                    launch!(self, kname_buf(&mut kb, kn, ty, ""), c,
                         0u64, wd, nd as i32, x, x_stride as i32, 0u64, part, rows as i32, rows as i32, (cols / 64) as i32, 0i32, w_scale, y, y_stride as i32, act, cnt);
                     return Ok(());
                 }
                 pin();
-                launch!(self, &kname(kn, ty), c,
+                launch!(self, kname_buf(&mut kb, kn, ty, ""), c,
                     0u64, wd, nd as i32, x, x_stride as i32, 0u64, part, rows as i32, rows as i32, (cols / 64) as i32, 0i32, w_scale);
                 pin();
                 launch!(self, "gemm_splitk_sum", Self::grid(nd * rows), part, ks as i32, nd as i32, rows as i32, y, y_stride as i32, act);
@@ -1117,17 +1196,17 @@ impl Gpu {
             }
             if md {
                 pin();
-                launch!(self, &kname(kn, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                launch!(self, kname_buf(&mut kb, kn, ty, ""), cfg(grid, 2 * GEMM_BM as u32, 0),
                     tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale, 0u64, 0i32, 0i32, 0u64);
                 return Ok(());
             }
             pin();
-            launch!(self, &kname(kn, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+            launch!(self, kname_buf(&mut kb, kn, ty, ""), cfg(grid, 2 * GEMM_BM as u32, 0),
                 tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
             // Tile lists: gemm_* skips the tiles of at most 32 positions, which gemms_* takes.
             if tiles != 0 {
                 pin();
-                launch!(self, &kname("gemms", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+                launch!(self, kname_buf(&mut kb, "gemms", ty, ""), cfg(grid, 2 * GEMM_BM as u32, 0),
                     tiles, wd, nd as i32, x, x_stride as i32, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
             }
             return Ok(());
@@ -1135,6 +1214,7 @@ impl Gpu {
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
         let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let mut kb = [0u8; 40];
         // A step of a batch of requests: at most 64 rows of x, no tile list.
         if self.i8_gemm && batched && tiles == 0 && xrow == 0 && nd <= 64 {
             let pb = nd.next_power_of_two().max(8);
@@ -1155,17 +1235,17 @@ impl Gpu {
             }
             let slot = self.ptr(self.gd.get().unwrap()) + if odd { GEMMD_SLOT as u64 } else { 0 };
             pin();
-            launch!(self, &kname("gemmd", ty),
+            launch!(self, kname_buf(&mut kb, "gemmd", ty, ""),
                 cfg(((ks * rows.div_ceil(128)) as u32, 1), 256, (2 * pb * (xw + 32 + xw / 8 + xw / 4) + pb / 2 * (xw / 32) * 32) as u32),
                 wd, xq, nd as i32, pb as i32, ks as i32, slot + (GEMMD_SPLIT_ROWS / 128 * 4) as u64, slot, y, y_stride as i32, rows as i32, cols as i32, act, w_scale);
             return Ok(());
         }
         pin();
-        launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+        launch!(self, kname_buf(&mut kb, if sm { "gemmis" } else { "gemmi" }, ty, ""), cfg(grid, 2 * GEMM_BM as u32, 0),
             tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         if tiles != 0 {
             pin();
-            launch!(self, &kname("gemmis", ty), cfg(grid, 2 * GEMM_BM as u32, 0),
+            launch!(self, kname_buf(&mut kb, "gemmis", ty, ""), cfg(grid, 2 * GEMM_BM as u32, 0),
                 tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         }
         Ok(())
@@ -1207,7 +1287,7 @@ impl Gpu {
     /// from 8192 rows, else 1 (measured per shape: the 4B's 2560 and 4096 rows are ~10% faster with 1, the default
     /// model's 2048 rows ~5% slower). `STRATA_RPW` overrides every shape, `STRATA_RPW_MOE` (k > 1) and
     /// `STRATA_RPW_DENSE` (k == 1) override one family, which is the granularity the M2-T5 sweep needs.
-    fn rpw(ty: GgmlType, rows: usize, cols: usize, k: usize) -> usize {
+    fn rpw(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> usize {
         // The vocab head: more rows per block amortize gemvn's per-block x quantization (nt = 2: 1158 -> 1027 us).
         // Experts of 512 columns (35B down, 2 superblocks a row): 4 rows per warp, M2-T5 measured 208.7 -> 262.4
         // and 265.2 -> 328.8 GB/s (+25.7 %/+24.0 %, 15.4 -> 12.2 us and 16.8 -> 13.6 us) while 16 rows per warp was
@@ -1216,54 +1296,31 @@ impl Gpu {
         // PTQ1_0 is bound by its decode, not by DRAM: 2 rows a warp below the vocab head, read together by
         // gemv_rows_q (Ternary Bonsai 2.5 27B decode 23.9 -> 25.0 tok/s on an RTX 3060).
         let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 || ty == GgmlType::PTQ1_0 { 2 } else { 1 };
-        let fam = if k > 1 { "STRATA_RPW_MOE" } else { "STRATA_RPW_DENSE" };
-        let family = std::env::var(fam).ok();
-        rpw_from(std::env::var("STRATA_RPW").ok().as_deref(), family.as_deref(), d)
+        let family = if k > 1 { self.env.rpw_moe } else { self.env.rpw_dense };
+        family.or(self.env.rpw_global).unwrap_or(d)
     }
 
-    /// Threads per block of the integer GEMV family (`32 * warps`). `STRATA_GEMV_BLOCK` sets it for every shape,
-    /// `STRATA_GEMV_BLOCK_MOE` (k > 1) / `_DENSE` (k == 1) for one family. Only 128/256/512 are accepted; the
-    /// shipped 256 is the 8-warp shape the kernel's row mapping was written for. Read per launch, so the window
-    /// can sweep every candidate without a rebuild (one process per candidate once a graph is captured).
-    fn gemv_block(k: usize) -> u32 {
-        let fam = if k > 1 { "STRATA_GEMV_BLOCK_MOE" } else { "STRATA_GEMV_BLOCK_DENSE" };
-        let family = std::env::var(fam).ok();
-        gemv_block_from(std::env::var("STRATA_GEMV_BLOCK").ok().as_deref(), family.as_deref())
+    fn gemv_block(&self, k: usize) -> u32 {
+        if k > 1 { self.env.gemv_block_moe } else { self.env.gemv_block_dense }
     }
 
     /// Launch config and rows-per-warp argument for a GEMV with `rows` x `cols` per matrix and `k` matrices.
-    fn gemv_cfg(ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
-        // Float types: one warp per row. Small matrices (32 rows) take one row per block to spread over many SMs;
-        // from 4096 rows 8 per block, as an SM holds only 16 blocks (hc_attn_up 10240 x 320: 28.7 -> 24.8 us).
-        // Trellis types: 8 warps share the codebook a block loads to shared memory, 4 rows a warp. A single short
-        // matrix (k = 1, under 2048 columns) reads the codebook from global memory, a row a warp (rpw 0): its blocks
-        // have too little work to pay for the load. 8 warps a block either way, as the 16 KB table is in every
-        // block's static shared memory (one-warp blocks: 6 a SM). RTX 3060, tests/tq_probe.rs, us before -> after:
-        // experts 640x2560 TQK6 pair 230 -> 121, 2560x640 TQK7 147 -> 105; one matrix 640x2560 14.0 -> 10.8, 3 tokens
-        // 17.3 -> 11.7; 2560x640 15.0 -> 16.2, 3 tokens 18.0 -> 25.1 (4 rows a warp: 43, 36; the Flash-Next models
-        // have trellis experts only). `STRATA_RPW_TQ` (0, 1, 2 or 4) overrides.
+    fn gemv_cfg(&self, ty: GgmlType, rows: usize, cols: usize, k: usize) -> (LaunchConfig, i32) {
         if matches!(ty, GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7) {
-            let rpw = std::env::var("STRATA_RPW_TQ").ok().and_then(|v| v.parse().ok()).filter(|r| [0, 1, 2, 4].contains(r))
-                .unwrap_or(if k == 1 && cols < 2048 { 0 } else { 4usize });
+            let rpw = self.env.rpw_tq.unwrap_or(if k == 1 && cols < 2048 { 0 } else { 4usize });
             return (cfg((rows.div_ceil(8 * rpw.max(1)) as u32, k as u32), 256, 0), rpw as i32);
         }
         if Self::float_ty(ty) {
             let wpb = if rows >= 4096 { 8 } else { 1 };
             return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
         }
-        let (rpw, wpb) = (Self::rpw(ty, rows, cols, k), Self::gemv_block(k) as usize / 32);
+        let (rpw, wpb) = (self.rpw(ty, rows, cols, k), self.gemv_block(k) as usize / 32);
         (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
     }
 
-    /// Split-K for a BF16 matrix of few long rows (qwen4exp's hyper-connection down/inject, 256 + 4 rows of 8192): one
-    /// warp a row left 256 warps on a V100's 80 SMs, too few loads in flight. 4 warps share a row (`gemv_bf16` with
-    /// rpw > 1, partial sums through shared memory): 16.2 -> 13.4 us a call. Opt-in, because the sum order differs
-    /// from one warp a row (rounding only) and the default output stays bit for bit: `STRATA_SK=1` or `4` takes
-    /// 4 warps a row, `STRATA_SK=2|8` sets them; unset or anything else keeps the one-warp-a-row kernel.
-    fn gemv_cfg_sk(ty: GgmlType, rows: usize, cols: usize) -> Option<(LaunchConfig, i32)> {
+    fn gemv_cfg_sk(&self, ty: GgmlType, rows: usize, cols: usize) -> Option<(LaunchConfig, i32)> {
         if ty != GgmlType::BF16 || rows >= 4096 || cols < 4096 || cols % 256 != 0 { return None; }
-        let s: usize = match std::env::var("STRATA_SK").ok()?.parse().ok()? { 1 => 4, s => s };
-        if ![2, 4, 8].contains(&s) { return None; }
+        let s = self.env.bf16_sk?;
         Some((cfg((rows as u32, 1), 32 * s as u32, 0), s as i32))
     }
 
@@ -1290,8 +1347,9 @@ impl Gpu {
     /// `gemvq_pair` of at most 4 rows; a given xq has its scales `xdo` bytes after it.
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
-        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let mut kb = [0u8; 40];
+        let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", w.ty, w.cols)?;
+        let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
@@ -1301,37 +1359,44 @@ impl Gpu {
             c.shared_mem_bytes = per;
             for t in 0..nt {
                 let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
-                launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+                launch!(self, k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             }
             return Ok(());
         }
         // One token: gemv, whose kernel has no nt branches (gemvn's nt = 4 path costs it registers).
         if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
-            launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+            launch!(self, k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
-        let kn = k1.replacen("gemv", "gemvn", 1);
-        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
+        let mut kbn = [0u8; 40];
+        let (_, kn) = Self::gemv_cols(&mut kbn, "gemvn", w.ty, w.cols)?;
+        launch!(self, kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32, xq, pair.0, pair.1, pair.2, w.scale, pair.3, xdo);
         Ok(())
     }
 
     /// attn_decode_gq; attn_merge also writes `out` quantized into xq when not null.
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
-        if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        let (dec_name, gqa_name) = match hd {
+            64 => ("attn_decode_64", "attn_decode_gqa_64"),
+            128 => ("attn_decode_128", "attn_decode_gqa_128"),
+            256 => ("attn_decode_256", "attn_decode_gqa_256"),
+            512 => ("attn_decode_512", "attn_decode_gqa_512"),
+            _ => bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"),
+        };
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if gq_min != 0 { launch!(self, dec_name, cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
         let cp = self.kv_k_mode == 0 && self.kv_v_mode == 0 && (hd == 128 || (hd == 256 && self.int8_mma));
         let g4 = cp && g == 4 && hd == 128;
-        let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
-        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        let (name, cp) = if g4 { ("attn_decode_gqa4_128", 2 * 32 * hd * 2) } else { (gqa_name, if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
+        if gq_min != i32::MAX { launch!(self, name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(())
     }
@@ -1593,6 +1658,7 @@ impl Backend for Gpu {
             sms: self.sms,
             kv_mode: self.kv_mode,
             flags: self.flags,
+            env: self.env,
             kv_k_mode: self.kv_k_mode,
             kv_v_mode: self.kv_v_mode,
             int8_mma: self.int8_mma,
@@ -1938,7 +2004,7 @@ impl Backend for Gpu {
             let raw = |n: usize| -> anyhow::Result<Buf> { let (b, _) = self.host_mailbox(n.div_ceil(4))?; Ok(b) };
             let (mb, host) = self.host_mailbox(64)?;
             *st = Some((raw(4 * HA_T * HA_W)?, raw(4 * HA_T * HA_W)?, raw(8 * HA_T)?, mb, self.alloc(64)?));
-            if std::env::var_os("STRATA_HA_MAILBOX").is_some() { crate::host_attn::start_worker(host as usize); }
+            if self.env.ha_mailbox { crate::host_attn::start_worker(host as usize); }
         }
         Ok(b)
     }
@@ -1966,7 +2032,7 @@ impl Backend for Gpu {
         };
         // A stream host function by default; `STRATA_HA_MAILBOX` spins on a mapped flag instead (measured the same,
         // 14.6 vs 14.7 tok/s at 52K, and a dead worker would trap the GPU).
-        if std::env::var_os("STRATA_HA_MAILBOX").is_none() {
+        if !self.env.ha_mailbox {
             self.ctx.bind_to_thread()?;
             let cs = self.st().cu_stream();
             unsafe {
@@ -2017,9 +2083,10 @@ impl Backend for Gpu {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
-        launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
+        let mut kb = [0u8; 40];
+        let (ncols, kn) = Self::gemv_cols(&mut kb, "gemv", w.ty, w.cols)?;
+        let (c, rpw) = self.gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| self.gemv_cfg(w.ty, w.rows, w.cols, 1));
+        launch!(self, kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
 
@@ -2034,10 +2101,11 @@ impl Backend for Gpu {
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
         if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
-        let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
+        let mut kb = [0u8; 40];
+        let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", a.ty, a.cols)?;
+        let (mut c, rpw) = self.gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| self.gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;
-        launch!(self, &k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        launch!(self, k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
         Ok(true)
     }
 
@@ -2053,30 +2121,32 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
-        let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
+        let mut kb = [0u8; 40];
+        let (ncols, kn) = Self::gemv_cols(&mut kb, "moe_gemv", ty, cols)?;
+        let (mut c, mut rpw) = self.gemv_cfg(ty, rows, cols, k);
         // At least 2 rows per warp: an expert's x quantization (once per block) then covers 2 * warps rows.
         if rpw == 1 && !Self::float_ty(ty) {
             rpw = 2;
-            c.grid_dim.0 = rows.div_ceil(2 * (Self::gemv_block(k) as usize / 32)) as u32;
+            c.grid_dim.0 = rows.div_ceil(2 * (c.block_dim.0 as usize / 32)) as u32;
         }
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
-        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
+        launch!(self, kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
         Ok(())
     }
 
     fn moe_gemv_blocks(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64, blocks: usize) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
-        let (mut c, _) = Self::gemv_cfg(ty, rows, cols, k);
+        let mut kb = [0u8; 40];
+        let (ncols, kn) = Self::gemv_cols(&mut kb, "moe_gemv", ty, cols)?;
+        let (mut c, _) = self.gemv_cfg(ty, rows, cols, k);
         let wpb = c.block_dim.0 as usize / 32;
         let rpw = rows.div_ceil(wpb * blocks.max(1)).max(1);
         c.grid_dim.0 = rows.div_ceil(wpb * rpw) as u32;
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
         if xq != 0 { c.shared_mem_bytes = 0; }
-        launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
+        launch!(self, kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
         Ok(())
     }
 
@@ -2091,8 +2161,9 @@ impl Backend for Gpu {
         if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
         if nt == 0 { bail!("gemv_rows_n: no inputs"); }
         if n_rows == 0 { return Ok(()); }
-        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg(w.ty, n_rows, w.cols, 1);
+        let mut kb = [0u8; 40];
+        let (ncols, kn) = Self::gemv_cols(&mut kb, "gemvr", w.ty, w.cols)?;
+        let (c, rpw) = self.gemv_cfg(w.ty, n_rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         if xq == 0 && per > self.max_smem {
             bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, per);
@@ -2108,14 +2179,17 @@ impl Backend for Gpu {
                 let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t * w.cols) as u64, ((nt - t) * w.cols + t * w.cols / 8) as i64) };
                 let mut cc = c;
                 cc.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
-                launch!(self, &kn, cc, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+                launch!(self, kn, cc, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
             }
         }
         Ok(())
     }
 
     fn dequant(&self, w: &GpuTensor, rows: usize, out: u64) -> anyhow::Result<()> {
-        launch!(self, &kname("dequant", w.ty), cfg((rows as u32, 1), 256, 0), w.ptr, out, Self::gemv_cols("dequant", w.ty, w.cols)?.0, w.scale);
+        let mut kb = [0u8; 40];
+        let mut kb2 = [0u8; 40];
+        let (ncols, _) = Self::gemv_cols(&mut kb2, "dequant", w.ty, w.cols)?;
+        launch!(self, kname_buf(&mut kb, "dequant", w.ty, ""), cfg((rows as u32, 1), 256, 0), w.ptr, out, ncols, w.scale);
         Ok(())
     }
 
@@ -2372,12 +2446,14 @@ impl Backend for Gpu {
         } else if selected == InkPrefillKernel::Shared {
             // Every key: a block is one K/V head and `tb` tokens, with 32 keys of K and V in shared memory.
             let tb = (32 / g).min(8);
-            launch!(self, &format!("ink_attn_prefill_sh_{hd}"), cfg((nt.div_ceil(tb) as u32, nkv as u32), (32 * tb * g) as u32, (2 * 32 * hd * 4) as u32),
+            let kn = match hd { 32 => "ink_attn_prefill_sh_32", 64 => "ink_attn_prefill_sh_64", _ => "ink_attn_prefill_sh_128" };
+            launch!(self, kn, cfg((nt.div_ceil(tb) as u32, nkv as u32), (32 * tb * g) as u32, (2 * 32 * hd * 4) as u32),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, i32::MAX, win as i32);
         } else {
             // `ring` is the count of old rows that the kernel wraps at: only a sliding layer wraps.
-            launch!(self, &format!("ink_attn_prefill_{hd}"), cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
+            let kn = match hd { 32 => "ink_attn_prefill_32", 64 => "ink_attn_prefill_64", _ => "ink_attn_prefill_128" };
+            launch!(self, kn, cfg((nt.div_ceil(4) as u32, nh as u32), 128, 0),
                 q, r, sink, gate, kc, vc, kc_new, vc_new, bias, out,
                 pos as i32, nt as i32, nh as i32, nkv as i32, nr as i32, ext as i32, if win > 0 { ring.max(1) } else { i32::MAX as usize } as i32, win as i32);
         }
@@ -2464,7 +2540,12 @@ impl Backend for Gpu {
     }
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        let kn = match hd {
+            64 => "attn_prefill_64",
+            128 => "attn_prefill_128",
+            256 => "attn_prefill_256",
+            _ => bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"),
+        };
         // Turing keeps 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if self.turing && hd == 256 { 16 } else { FA_BK };
         let smem = attn_prefill_smem_bk(hd, bk) as u32;
@@ -2472,7 +2553,7 @@ impl Backend for Gpu {
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
         let ts = (qm != 0 && std::env::var("STRATA_QSA_TILE_SKIP").map_or(true, |v| v != "0")) as i32;
-        launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
+        launch!(self, kn, cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, ts);
         Ok(())
     }
@@ -2513,7 +2594,7 @@ impl Backend for Gpu {
 
     fn mla_attn(&self, q: u64, kc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, hd: usize, vd: usize, ns: usize, nmax: usize, qp: u64, qps: usize, qsc: f32) -> anyhow::Result<()> {
         // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
-        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
+        let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && !self.env.mla_simt;
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
         let hb = if tc { 32 } else { 4 };
         let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
@@ -2550,8 +2631,9 @@ impl Backend for Gpu {
     fn vit_attn(&self, q: u64, k: u64, v: u64, out: u64, n: usize, nh: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         // sm_80+: the tensor-core kernel, the head padded to 80 or 128 (STRATA_VIT_SCALAR=1 keeps the scalar one).
         let tc = [80, 128].into_iter().find(|&p| hd <= p);
-        if let Some(p) = tc.filter(|_| self.int8_mma && hd % 4 == 0 && std::env::var_os("STRATA_VIT_SCALAR").is_none()) {
-            launch!(self, &format!("vit_attn_tc_{p}"), cfg((n.div_ceil(64) as u32, nh as u32), 128, 0),
+        if let Some(p) = tc.filter(|_| self.int8_mma && hd % 4 == 0 && !self.env.vit_scalar) {
+            let kn = if p == 80 { "vit_attn_tc_80" } else { "vit_attn_tc_128" };
+            launch!(self, kn, cfg((n.div_ceil(64) as u32, nh as u32), 128, 0),
                 q, k, v, out, n as i32, nh as i32, hd as i32, scale);
             return Ok(());
         }
@@ -3613,6 +3695,21 @@ mod tests {
             assert!(rel < 2e-3, "precision drift too high for hd={hd} outlier={outlier}: max_abs={max_abs}, rel={rel}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn kname_buf_matches_kname_for_all_qtypes_and_prefixes() {
+        let mut buf = [0u8; 40];
+        for prefix in ["gemv", "gemvn", "gemvr", "moe_gemv", "gemm", "gemms", "gemmi", "gemmis", "gemmd", "dequant"] {
+            for ty in [
+                GgmlType::F16, GgmlType::BF16, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K,
+                GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ3XXS, GgmlType::IQ4XS, GgmlType::IQ4NL,
+                GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7,
+            ] {
+                assert_eq!(super::kname_buf(&mut buf, prefix, ty, ""), super::kname(prefix, ty));
+                assert_eq!(super::kname_buf(&mut buf, prefix, ty, "_p"), super::kname(prefix, ty) + "_p");
+            }
+        }
     }
 }
 
