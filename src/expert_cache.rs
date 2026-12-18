@@ -166,6 +166,12 @@ pub struct ExpertCache {
     swap_hot: Vec<usize>,
     swap_cold: Vec<usize>,
     swap_touched: Vec<usize>,
+    /// MTP layer index eligible for VRAM pinning (`STRATA_MTP_PIN`, default on when the MTP layer is included).
+    pinned_layer: Option<usize>,
+    /// True when every expert of `pinned_layer` is resident and protected from eviction (enables mailbox-free MTP pass).
+    mtp_pinned: bool,
+    /// Per-layer z-scored router-norm + bias prior used ONLY as a tie-breaker on cold start when no profile exists yet.
+    cold_prior: Vec<f32>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -349,20 +355,41 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
+        let pin_enabled = std::env::var("STRATA_MTP_PIN").ok().as_deref() != Some("0");
+        let pinned_layer = (pin_enabled && out.get(c.n_layer).is_some_and(Option::is_some)).then_some(c.n_layer);
+        let cold_prior = if !mapped && counts.iter().all(|&x| x == 0.0) {
+            router_cold_prior(m, &out, n)
+        } else {
+            vec![0.0; counts.len()]
+        };
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
-            arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new() };
+            arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
+            pinned_layer, mtp_pinned: false, cold_prior };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
         Ok(cache)
     }
 
-    /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); ties (and no profile) keep
+    /// Fill the empty pools, hottest expert first by `counts` (the profile at the load); pinned MTP experts go first
+    /// when they fit cleanly, and cold starts break ties by per-layer router-norm + bias prior.
     fn fill(&mut self, m: &Model, gpu: &dyn Backend, load: bool) -> anyhow::Result<()> {
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
+        let total_cap: usize = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes.max(1)).sum();
+        let pin_il = self.pinned_layer.filter(|&il| {
+            let Some(lx) = self.layers.get(il).and_then(|l| l.as_ref()) else { return false };
+            let pool_cap = self.pools[lx.pool].buf.len() / self.pools[lx.pool].slot_bytes.max(1);
+            n > 0 && pool_cap >= n && (n * 4 <= total_cap || total_cap >= self.total_experts())
+        });
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| self.counts[b].total_cmp(&self.counts[a]).then(a.cmp(&b)));
+        let is_pin = |i: usize| pin_il.is_some_and(|il| i / n == il);
+        order.sort_by(|&a, &b| {
+            is_pin(b).cmp(&is_pin(a))
+                .then_with(|| self.counts[b].total_cmp(&self.counts[a]))
+                .then_with(|| self.cold_prior[b].total_cmp(&self.cold_prior[a]))
+                .then_with(|| a.cmp(&b))
+        });
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[self.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -384,6 +411,10 @@ impl ExpertCache {
             self.place(m, gpu, i / n, i % n, slot, false, if load && k < hot { Pages::Drop } else { Pages::Cold })?;
         }
         for il in 0..self.layers.len() { self.sync_table(gpu, il)?; }
+        self.mtp_pinned = pin_il.is_some_and(|il| self.layer_resident(il));
+        if load && self.mtp_pinned && !self.fully_resident() {
+            crate::say!("expert cache: pinned all {n} MTP draft experts in VRAM (STRATA_MTP_PIN=0 to disable)");
+        }
         Ok(())
     }
 
@@ -626,6 +657,16 @@ impl ExpertCache {
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool { self.total_experts() > 0 && self.resident_count() == self.total_experts() }
 
+    /// Whether every routed expert of layer `il` is resident in VRAM right now.
+    pub fn layer_resident(&self, il: usize) -> bool {
+        self.layers.get(il).and_then(|l| l.as_ref())
+            .is_some_and(|l| !l.table.is_empty() && l.table.iter().all(|&s| s >= 0))
+    }
+
+    /// True when the MTP draft layer has all of its experts pinned in VRAM (never evicted by `adapt`), allowing
+    /// `mtp_run_inner` to skip the CPU mailbox and run 100% on GPU even when trunk layers are partially offloaded.
+    pub fn mtp_pinned(&self) -> bool { self.mtp_pinned }
+
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
     pub fn layers_len(&self) -> usize { self.layers.len() }
 
@@ -755,8 +796,12 @@ impl ExpertCache {
             if self.swap_hot.is_empty() { continue; }
             let counts = &self.counts;
             smallest(&mut self.swap_hot, max_swaps, |&a, &b| counts[b].total_cmp(&counts[a]));
+            let skip_pin = self.mtp_pinned.then_some(self.pinned_layer).flatten();
             self.swap_cold.clear();
-            self.swap_cold.extend(0..self.pools[p].owner.len());
+            self.swap_cold.extend((0..self.pools[p].owner.len()).filter(|&slot| {
+                skip_pin.is_none_or(|il| self.pools[p].owner[slot].0 != il)
+            }));
+            if self.swap_cold.is_empty() { continue; }
             let owners = &self.pools[p].owner;
             smallest(&mut self.swap_cold, max_swaps, |&a, &b| {
                 let (ila, ea) = owners[a];
@@ -843,6 +888,54 @@ fn retry_frac(failed: f64, free: Option<usize>, margin: usize, total: usize) -> 
     // The freed pools leave more room than the failed attempt had, so a size above the step is the free figure lagging
     // our own frees (HIP adds recent frees back to sysfs) or another process taking the room: the step still shrinks.
     if sized < step { sized } else { step }
+}
+
+/// Z-score normalize `scores` in place so every layer shares the same cold-start scale (prevents one layer with
+/// larger router weight norms from hoarding all initial VRAM slots).
+fn normalize_layer_prior(scores: &mut [f32]) {
+    if scores.is_empty() { return; }
+    let inv = 1.0 / scores.len() as f64;
+    let mean = scores.iter().map(|&v| v as f64).sum::<f64>() * inv;
+    let var = scores.iter().map(|&v| { let d = v as f64 - mean; d * d }).sum::<f64>() * inv;
+    let std = var.sqrt();
+    if std > 1e-9 {
+        for v in scores.iter_mut() { *v = ((*v as f64 - mean) / std) as f32; }
+    } else {
+        scores.fill(0.0);
+    }
+}
+
+/// Cold-start per-expert prior from router weight row L2 norms (`ffn_gate_inp.weight`) plus optional router bias
+/// (`exp_probs_b.bias`), z-score normalized within each MoE layer so hot-bias / high-norm experts land in VRAM first.
+fn router_cold_prior(m: &Model, layers: &[Option<LayerExperts>], n: usize) -> Vec<f32> {
+    let mut prior = vec![0.0f32; layers.len() * n];
+    if n == 0 { return prior; }
+    let mut row_buf = Vec::new();
+    for (il, lx) in layers.iter().enumerate() {
+        if lx.is_none() { continue; }
+        let dst = &mut prior[il * n..(il + 1) * n];
+        let mut any = false;
+        if let Ok(gate) = m.w.layer(il, "ffn_gate_inp.weight") && gate.rows == n && gate.cols > 0 {
+            let rb = gate.ty.row_bytes(gate.cols as u64);
+            if gate.data.len() >= n * rb {
+                row_buf.resize(gate.cols, 0.0);
+                for e in 0..n {
+                    crate::quant::dequant_row(gate.ty, &gate.data[e * rb..(e + 1) * rb], &mut row_buf);
+                    let norm2: f64 = row_buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                    dst[e] = norm2.sqrt() as f32;
+                }
+                normalize_layer_prior(dst);
+                any = true;
+            }
+        }
+        if let Ok(bias) = m.w.layer(il, "exp_probs_b.bias") && bias.ty == GgmlType::F32 && bias.data.len() >= n * 4 {
+            let mut bscores: Vec<f32> = bias.data[..n * 4].chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            normalize_layer_prior(&mut bscores);
+            for (d, b) in dst.iter_mut().zip(bscores) { *d = if any { *d + b } else { b }; }
+        }
+    }
+    prior
 }
 
 /// Keeps the `k` first elements of `v` in the order a stable sort by `cmp` gives, without sorting all of `v`.
@@ -1064,7 +1157,8 @@ mod tests {
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
-            swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new() };
+            swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
+            pinned_layer: None, mtp_pinned: false, cold_prior: vec![0.0; layers * n] };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1100,6 +1194,7 @@ mod tests {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
+            pinned_layer: None, mtp_pinned: false, cold_prior: vec![0.0; 8],
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1192,5 +1287,25 @@ mod tests {
         c.blend_prompt(true);
         let s: f32 = c.counts.iter().sum();
         assert!((s - 80.0).abs() < 1e-3 && c.counts[0] > 8.0 * c.counts[2] && c.counts[2] > 0.0, "{:?}", c.counts);
+    }
+
+    #[test]
+    fn layer_prior_zscores_each_layer_independently() {
+        let mut s = [1.0f32, 2.0, 3.0, 4.0];
+        normalize_layer_prior(&mut s);
+        let mean: f32 = s.iter().sum::<f32>() / 4.0;
+        assert!(mean.abs() < 1e-6 && s[3] > s[2] && s[2] > s[1] && s[1] > s[0], "{s:?}");
+        let mut flat = [5.0f32; 4];
+        normalize_layer_prior(&mut flat);
+        assert_eq!(flat, [0.0; 4]);
+    }
+
+    #[test]
+    fn layer_resident_detects_pinned_mtp_layer() {
+        let mut c = fake(2, 4, 2, None);
+        assert!(!c.layer_resident(0) && !c.layer_resident(1));
+        c.layers[1].as_mut().unwrap().table = vec![0, 1, 2, 3];
+        assert!(!c.layer_resident(0) && c.layer_resident(1));
+        assert!(!c.fully_resident());
     }
 }

@@ -353,6 +353,11 @@ impl Sampler {
             && self.frequency == 0.0
     }
 
+    /// True when draft distribution sampling (`draft_dist`, which applies no history penalties) is bit-exact from top-`k_gpu`.
+    pub fn can_use_draft_topk(&self, k_gpu: usize) -> bool {
+        self.temp > 0.0 && self.top_k > 0 && self.top_k <= k_gpu
+    }
+
     /// Exact `cands` computed from GPU-extracted top-`k_gpu` `(token_id, logit)` pairs.
     /// Returns `None` if DRY penalized more tokens *inside* `topk` than the `k_gpu - top_k` headroom or a logit is
     /// non-finite (caller falls back to full logits).
@@ -549,11 +554,36 @@ impl Sampler {
         Ok((tok, probs))
     }
 
-    /// Leviathan lossless speculative rejection sampling using draft distribution `q` and target `logits` (`temp > 0`).
-    /// Keeps `d` (`None`) with probability `min(1, p(d)/q(d))`, otherwise samples from normalized `max(0, p - q)`.
-    pub fn accept_dist(&mut self, logits: &[f32], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
-        let pen = self.adjusted(logits);
-        let c = self.cands(pen.as_deref().unwrap_or(logits));
+    /// Exact `draft_dist` from GPU top-k `(token_id, logit)` pairs scaled by `scale` (`Ok(None)` = fall back to full logits).
+    pub fn draft_dist_topk(&mut self, topk: &[(u32, f32)], scale: f32) -> anyhow::Result<Option<(u32, Vec<(usize, f32)>)>> {
+        if !self.can_use_draft_topk(topk.len()) || !scale.is_finite() || scale <= 0.0 { return Ok(None); }
+        if !topk.iter().all(|&(_, l)| l.is_finite()) { return Ok(None); }
+        let m = topk.iter().fold(f32::NEG_INFINITY, |a, &(_, x)| a.max(x * scale));
+        let lo = m - 21.0 * self.temp;
+        let mut c: Vec<(usize, f32)> = topk.iter().map(|&(id, l)| (id as usize, l * scale))
+            .filter(|x| x.1 >= lo)
+            .map(|(i, l)| (i, (l - m) / self.temp)).filter(|x| x.1 > -20.0).map(|(i, x)| (i, x.exp())).collect();
+        c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if self.top_k > 0 { c.truncate(self.top_k); }
+        let total: f32 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut n) = (0.0, c.len());
+        for (j, x) in c.iter().enumerate() {
+            acc += x.1;
+            if acc >= self.top_p * total { n = j + 1; break; }
+        }
+        c.truncate(n);
+        if self.min_p > 0.0 {
+            let w = self.min_p.powf(1.0 / self.temp);
+            c.retain(|x| x.1 >= w);
+        }
+        let norm: f32 = c.iter().map(|x| x.1).sum();
+        anyhow::ensure!(!c.is_empty() && norm > 0.0, NON_FINITE);
+        let probs: Vec<(usize, f32)> = c.into_iter().map(|(id, w)| (id, w / norm)).collect();
+        let tok = self.draw(&probs)? as u32;
+        Ok(Some((tok, probs)))
+    }
+
+    fn accept_dist_cands(&mut self, c: Vec<(usize, f32)>, d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
         let total: f32 = c.iter().map(|x| x.1).sum();
         anyhow::ensure!(!c.is_empty() && total > 0.0, NON_FINITE);
         let qd = q.iter().find(|x| x.0 == d).map_or(0.0, |x| x.1);
@@ -569,6 +599,31 @@ impl Sampler {
         let x = if res.is_empty() { self.draw(&c)? } else { self.draw(&res)? };
         self.note(x);
         Ok(Some(x))
+    }
+
+    /// Leviathan lossless speculative rejection sampling using draft distribution `q` and target `logits` (`temp > 0`).
+    /// Keeps `d` (`None`) with probability `min(1, p(d)/q(d))`, otherwise samples from normalized `max(0, p - q)`.
+    pub fn accept_dist(&mut self, logits: &[f32], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
+        let pen = self.adjusted(logits);
+        let c = self.cands(pen.as_deref().unwrap_or(logits));
+        self.accept_dist_cands(c, d, q)
+    }
+
+    /// In-place `accept_dist` (zero logit-vector clone when no grammar/think_guard needs a copy).
+    pub fn accept_dist_mut(&mut self, logits: &mut [f32], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<usize>> {
+        if self.limit.is_some() || self.think_guard.as_ref().is_some_and(|g| g.is_active()) {
+            return self.accept_dist(logits, d, q);
+        }
+        self.apply_penalties_mut(logits);
+        let c = self.cands(logits);
+        self.accept_dist_cands(c, d, q)
+    }
+
+    /// Exact Leviathan `accept_dist` from GPU top-k pairs (`Ok(None)` = fall back to full logits;
+    /// `Ok(Some(None))` = draft accepted; `Ok(Some(Some(x)))` = rejected, draw `x`).
+    pub fn accept_dist_topk(&mut self, topk: &[(u32, f32)], d: usize, q: &[(usize, f32)]) -> anyhow::Result<Option<Option<usize>>> {
+        let Some(c) = self.cands_from_topk(topk) else { return Ok(None); };
+        Ok(Some(self.accept_dist_cands(c, d, q)?))
     }
 
     /// The tokens `pick` draws from, with their weights (exp of the scaled logit, not normalized), most likely first.
@@ -744,5 +799,30 @@ mod tests {
         bad_topk[0].1 = f32::NAN;
         let mut s_clean = Sampler { temp: 0.6, top_k: 20, top_p: 0.95, rng: 42, ..Sampler::greedy() };
         assert_eq!(s_clean.pick_topk(&bad_topk).unwrap(), None);
+
+        // Verify bit-exact parity of `draft_dist_topk` == `draft_dist` and `accept_dist_topk` == `accept_dist`.
+        let scale = 1.25f32;
+        let scaled_logits: Vec<f32> = logits.iter().map(|&v| v * scale).collect();
+        for (temp, top_k, top_p, min_p) in [(0.6, 20, 0.95, 0.0), (0.8, 20, 0.9, 0.05)] {
+            let make = || Sampler { temp, top_k, top_p, min_p, rng: 777, ..Sampler::greedy() };
+            let mut d_full = make();
+            let mut d_topk = make();
+            let (t_full, q_full) = d_full.draft_dist(&scaled_logits).unwrap();
+            let (t_topk, q_topk) = d_topk.draft_dist_topk(topk, scale).unwrap().expect("topk draft");
+            assert_eq!(t_full, t_topk);
+            assert_eq!(q_full, q_topk);
+            assert_eq!(d_full.rng, d_topk.rng);
+
+            for draft in [t_full as usize, 50, 999] {
+                let mut a_full = make();
+                let mut a_mut = make();
+                let mut a_topk = make();
+                let mut lm = logits.clone();
+                let want = a_full.accept_dist(&logits, draft, &q_full).unwrap();
+                assert_eq!(a_topk.accept_dist_topk(topk, draft, &q_full).unwrap(), Some(want));
+                assert_eq!(a_mut.accept_dist_mut(&mut lm, draft, &q_full).unwrap(), want);
+                assert_eq!(a_full.rng, a_topk.rng);
+            }
+        }
     }
 }

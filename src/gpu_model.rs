@@ -680,6 +680,12 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig, backend:
     Ok(())
 }
 
+fn shortlist_char_ok(ch: char) -> bool {
+    let cp = ch as u32;
+    // Basic Latin, Latin-1/Extended, Greek, Cyrillic (U+0400..=U+04FF), and general punctuation/symbols.
+    cp <= 0x04FF || (0x2000..=0x2BFF).contains(&cp)
+}
+
 fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
     if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
     let c = &m.cfg;
@@ -717,7 +723,7 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
             || {
                 let raw = decode_bpe(s);
                 match std::str::from_utf8(&raw) {
-                    Ok(txt) => txt.chars().all(|ch| (ch as u32) <= 0x03FF || (0x2000..=0x2BFF).contains(&(ch as u32))),
+                    Ok(txt) => txt.chars().all(shortlist_char_ok),
                     Err(_) => raw.len() <= 2,
                 }
             };
@@ -3230,6 +3236,81 @@ impl<'a> GpuModel<'a> {
         }
     }
 
+    /// Verify sampled (`smp.temp > 0`) speculative `toks = [t, d_1..d_m]` with explicit draft distributions `q_dists`
+    /// (DFlash / external draft model) using GPU `topk_rows` (1-4 KB D2H instead of 4-16 MB D2H) when eligible, or
+    /// zero-clone `verify_flat` + in-place `accept_dist_mut` / `pick_mut` otherwise.
+    fn verify_dist_sampled(&mut self, toks: &[u32], q_dists: &[Vec<(usize, f32)>], smp: &mut Sampler) -> anyhow::Result<(usize, u32)> {
+        let (m, nvoc) = (toks.len() - 1, self.m.cfg.n_vocab);
+        const K_GPU: usize = 32;
+        if smp.can_use_topk(K_GPU) && gpu_topk_enabled() {
+            self.verify_run(toks)?;
+            let t = self.tail();
+            let mut tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            if t.finish(toks.len(), gq_min(self.pos, toks.len()), None)? {
+                tk = t.gpu.topk_rows(t.logits.addr(), nvoc, toks.len(), K_GPU)?;
+            }
+            self.after_forward(toks.len())?;
+            if let Some(tk) = tk {
+                let mut n = 0;
+                loop {
+                    let row_tk = &tk[n * K_GPU..(n + 1) * K_GPU];
+                    if n == m {
+                        if let Some(x) = smp.pick_topk(row_tk)? { return Ok((n, x as u32)); }
+                        let mut row = self.tail().gpu.get::<f32>(&self.tail().logits, n * nvoc, nvoc)?;
+                        return Ok((n, smp.pick_mut(&mut row)? as u32));
+                    }
+                    match smp.accept_dist_topk(row_tk, toks[n + 1] as usize, &q_dists[n])? {
+                        Some(None) => n += 1,
+                        Some(Some(x)) => return Ok((n, x as u32)),
+                        None => {
+                            let mut row = self.tail().gpu.get::<f32>(&self.tail().logits, n * nvoc, nvoc)?;
+                            match smp.accept_dist_mut(&mut row, toks[n + 1] as usize, &q_dists[n])? {
+                                None => n += 1,
+                                Some(x) => return Ok((n, x as u32)),
+                            }
+                        }
+                    }
+                }
+            }
+            let mut l = self.tail().gpu.get::<f32>(&self.tail().logits, 0, toks.len() * nvoc)?;
+            let mut n = 0;
+            loop {
+                let row = &mut l[n * nvoc..(n + 1) * nvoc];
+                if n == m { return Ok((n, smp.pick_mut(row)? as u32)); }
+                match smp.accept_dist_mut(row, toks[n + 1] as usize, &q_dists[n])? { None => n += 1, Some(x) => return Ok((n, x as u32)) }
+            }
+        }
+        let mut l = self.verify_flat(toks)?;
+        let mut n = 0;
+        loop {
+            let row = &mut l[n * nvoc..(n + 1) * nvoc];
+            if n == m { return Ok((n, smp.pick_mut(row)? as u32)); }
+            match smp.accept_dist_mut(row, toks[n + 1] as usize, &q_dists[n])? { None => n += 1, Some(x) => return Ok((n, x as u32)) }
+        }
+    }
+
+    /// Single-token draft step (`smp.temp > 0`) returning `(token, prob_dist)` via GPU `topk_rows` when eligible.
+    fn step_draft_dist(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<(u32, Vec<(usize, f32)>)> {
+        const K_GPU: usize = 32;
+        if smp.can_use_draft_topk(K_GPU) && gpu_topk_enabled() {
+            let nvoc = self.m.cfg.n_vocab;
+            self.verify_run(&[t])?;
+            let tail = self.tail();
+            let mut tk = tail.gpu.topk_rows(tail.logits.addr(), nvoc, 1, K_GPU)?;
+            if tail.finish(1, gq_min(self.pos, 1), None)? {
+                tk = tail.gpu.topk_rows(tail.logits.addr(), nvoc, 1, K_GPU)?;
+            }
+            self.after_forward(1)?;
+            if let Some(tk) = tk && let Some(res) = smp.draft_dist_topk(&tk, 1.0)? {
+                return Ok(res);
+            }
+            let logits = self.tail().gpu.get::<f32>(&self.tail().logits, 0, nvoc)?;
+            return smp.draft_dist(&logits);
+        }
+        let logits = self.step(t)?;
+        smp.draft_dist(&logits)
+    }
+
     /// Single-token sampled step (`smp.temp > 0`) using GPU `topk_rows` when eligible.
     fn step_sampled(&mut self, t: u32, smp: &mut Sampler) -> anyhow::Result<u32> {
         Ok(self.verify_spec_sampled(&[t], smp)?.1)
@@ -4674,15 +4755,37 @@ impl<'a> GpuModel<'a> {
                 // Rejection sampling still preserves losslessness, but acceptance will be below
                 // the author's greedy measurements when --temp > 0 on a DSpark file.
                 let tail = self.tail();
-                let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
-                if (out_mult - 1.0).abs() > 1e-6 {
-                    for v in &mut raw { *v *= out_mult; }
-                }
+                const K_GPU: usize = 32;
+                let mult = if (out_mult - 1.0).abs() > 1e-6 { out_mult } else { 1.0 };
+                let gpu_tk = if smp.can_use_draft_topk(K_GPU) && gpu_topk_enabled() {
+                    tail.gpu.topk_rows(tail.logits.addr(), n_voc, k_eff, K_GPU)?
+                } else {
+                    None
+                };
                 q_dists.reserve(k_eff);
-                for row in raw.chunks_exact(n_voc) {
-                    let (d_i, q_i) = smp.draft_dist(row)?;
-                    toks.push(d_i);
-                    q_dists.push(q_i);
+                let mut used_tk = false;
+                if let Some(tk) = gpu_tk
+                    && tk.len() == k_eff * K_GPU
+                    && mult.is_finite() && mult > 0.0
+                    && tk.iter().all(|&(_, l)| l.is_finite())
+                {
+                    for row_tk in tk.chunks_exact(K_GPU) {
+                        let (d_i, q_i) = smp.draft_dist_topk(row_tk, mult)?.expect("pre-validated topk draft");
+                        toks.push(d_i);
+                        q_dists.push(q_i);
+                    }
+                    used_tk = true;
+                }
+                if !used_tk {
+                    let mut raw = tail.gpu.get::<f32>(&tail.logits, 0, k_eff * n_voc)?;
+                    if mult != 1.0 {
+                        for v in &mut raw { *v *= mult; }
+                    }
+                    for row in raw.chunks_exact(n_voc) {
+                        let (d_i, q_i) = smp.draft_dist(row)?;
+                        toks.push(d_i);
+                        q_dists.push(q_i);
+                    }
                 }
         }
 
@@ -4690,15 +4793,7 @@ impl<'a> GpuModel<'a> {
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_prop).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_prop { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
-                    None => n += 1,
-                    Some(x) => break (n, x as u32),
-                }
-            }
+            self.verify_dist_sampled(&toks, &q_dists, smp)?
         };
 
         self.drafts.0 += k_prop;
@@ -4820,18 +4915,17 @@ impl<'a> GpuModel<'a> {
                 };
                 toks.push(first_d);
             } else {
-                let logits = if pend.len() == 1 {
-                    ed.step(pend[0])?
+                let (d0, q0) = if pend.len() == 1 {
+                    ed.step_draft_dist(pend[0], smp)?
                 } else if pend.len() <= ed.tmax() {
-                    ed.verify(&pend)?.pop().unwrap()
+                    let logits = ed.verify(&pend)?.pop().unwrap();
+                    smp.draft_dist(&logits)?
                 } else {
-                    let mut last_l = Vec::new();
-                    for &pt in &pend {
-                        last_l = ed.step(pt)?;
+                    for &pt in &pend[..pend.len() - 1] {
+                        let _ = ed.step_greedy(pt)?;
                     }
-                    last_l
+                    ed.step_draft_dist(*pend.last().unwrap(), smp)?
                 };
-                let (d0, q0) = smp.draft_dist(&logits)?;
                 toks.push(d0);
                 q_dists.push(q0);
             }
@@ -4842,8 +4936,7 @@ impl<'a> GpuModel<'a> {
                 if greedy {
                     toks.push(ed.step_greedy(prev_d)?);
                 } else {
-                    let l = ed.step(prev_d)?;
-                    let (di, qi) = smp.draft_dist(&l)?;
+                    let (di, qi) = ed.step_draft_dist(prev_d, smp)?;
                     toks.push(di);
                     q_dists.push(qi);
                 }
@@ -4853,15 +4946,7 @@ impl<'a> GpuModel<'a> {
         let (n, next) = if greedy {
             self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
-            let l = self.verify(&toks)?;
-            let mut n = 0;
-            loop {
-                if n == k_eff { break (n, smp.pick(&l[n])? as u32); }
-                match smp.accept_dist(&l[n], toks[n + 1] as usize, &q_dists[n])? {
-                    None => n += 1,
-                    Some(x) => break (n, x as u32),
-                }
-            }
+            self.verify_dist_sampled(&toks, &q_dists, smp)?
         };
         self.drafts.0 += k_eff;
         self.drafts.1 += n;
@@ -5210,7 +5295,7 @@ impl<'a> GpuModel<'a> {
         let c = &self.m.cfg;
         let Some(h) = self.mtp.as_mut() else { bail!("MTP head not loaded") };
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
-        let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional());
+        let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident() || c.mtp_pinned()) && self.gpu.moe_mailbox_optional());
         let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let h_pos = h.pos;
@@ -5745,10 +5830,10 @@ impl<'a> GpuModel<'a> {
                     let slots = self.slots.addr();
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
-                    // Fully resident (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
-                    // kernels skip every mailbox store and the combine never waits (R2). Vulkan reads the mailbox
-                    // unconditionally, so `moe_mailbox_optional` keeps its behaviour unchanged.
-                    let fast = cache.fully_resident() && g.moe_mailbox_optional();
+                    // Fully resident (or pinned MTP draft layer, never evicted by `adapt`) and the backend takes a null
+                    // mailbox: no CPU part, so `mb = 0` makes the kernels skip every mailbox store and the combine never
+                    // waits (R2). Vulkan reads the mailbox unconditionally, so `moe_mailbox_optional` keeps it off there.
+                    let fast = (cache.fully_resident() || (il == c.n_layer && cache.mtp_pinned())) && g.moe_mailbox_optional();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
                     let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
@@ -6080,6 +6165,16 @@ mod tests {
         let ids = [4, 5, 6];
         assert!(!super::image_reuse_keys(&ids, 2, true).starts_with(&ids[..2]));
         assert!(super::image_reuse_keys(&ids, 2, false).starts_with(&ids[..2]));
+    }
+
+    #[test]
+    fn mtp_shortlist_includes_cyrillic_and_excludes_cjk() {
+        for ch in ['a', 'Z', '0', '—', '€', 'А', 'я', 'Ё', 'ё'] {
+            assert!(super::shortlist_char_ok(ch), "expected {ch:?} in MTP shortlist");
+        }
+        for ch in ['中', '文', '日', '한'] {
+            assert!(!super::shortlist_char_ok(ch), "expected CJK {ch:?} excluded from MTP shortlist");
+        }
     }
 
     /// A parked state's shape is its buffers, not how many tokens it holds: a KV copy holds one row per token of its
