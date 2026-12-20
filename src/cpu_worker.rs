@@ -29,9 +29,6 @@ pub const TMAX: usize = 17;
 /// computed, and its weight is dropped (the other weights are not rescaled), as PolyStrata's route tail skip. Experts
 /// in VRAM always run. Process-wide, like `crate::ctx_limit`: set before the model loads.
 static TAIL_SKIP: AtomicUsize = AtomicUsize::new(0);
-/// Set when the expert pool is pinned one thread per core: `on_pool` must then avoid `rayon::broadcast`,
-/// which waits for every pinned thread (a preempted worker would stall the whole layer).
-pub(crate) static PINNED: AtomicBool = AtomicBool::new(false);
 /// `--tail-renorm` (`STRATA_TAIL_RENORM=1`): rescale surviving experts' weights per token when `--tail-skip`
 /// or `BMASS` drops CPU picks so pre-scale routing weight mass stays constant.
 static TAIL_RENORM: AtomicBool = AtomicBool::new(false);
@@ -377,18 +374,11 @@ impl CpuWorker {
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
         // in them instead of sleeping until a woken pool finishes (~12 us less per layer).
-        // --pin: one pool thread a physical core but the first, which the thread driving the GPU takes, and one
-        // more pinned core for the coordinator thread (it joins pool.install, so it must not share a worker core).
+        // --pin: one pool thread per physical core except the first, which the thread driving the GPU takes.
+        // The spawning thread only sleeps inside `pool.install` until drop, so it needs no dedicated core.
         let mut threads = rayon::current_num_threads();
-        let (cores, coord_cores) = if m.w.g.moe.pin {
-            let budget = n_cores().saturating_sub(1).max(1);
-            let want = threads.min(budget.saturating_sub(1)).max(1);
-            match pin_cores(want + 1) {
-                Some(v) if v.len() >= 2 => { let coord = v[v.len() - 1]; (Some(v[..v.len() - 1].to_vec()), Some(vec![coord])) }
-                _ => (None, None),
-            }
-        } else { (None, None) };
-        if let Some(c) = &cores { threads = c.len(); pin_host(); PINNED.store(true, Ordering::Relaxed); }
+        let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
+        if let Some(c) = &cores { threads = c.len(); pin_host(); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| {
@@ -398,7 +388,6 @@ impl CpuWorker {
             .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
             crate::ops::enable_ftz_daz();
-            if let Some(c) = coord_cores.as_deref() { pin_coordinator(c); }
             pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
@@ -763,21 +752,6 @@ fn pin_to(cpu: CoreTarget) {
     set_win_affinity(cpu);
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpu;
-}
-
-/// Pin `strata-cpu-experts` coordinator across worker cores so it never inherits Core 0 from `pin_host()`.
-fn pin_coordinator(cores: &[CoreTarget]) {
-    if cores.is_empty() { return; }
-    #[cfg(target_os = "linux")]
-    { set_affinity(cores); set_low_timer_slack(); }
-    #[cfg(windows)]
-    {
-        let g = cores[0].group;
-        let mask = cores.iter().filter(|c| c.group == g).fold(0usize, |acc, c| acc | c.mask);
-        if mask != 0 {
-            set_win_affinity(GroupAffinity { mask, group: g, reserved: [0; 3] });
-        }
-    }
 }
 
 /// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.

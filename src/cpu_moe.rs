@@ -4066,8 +4066,7 @@ fn claim_down<A: AsAtomic>(
 fn on_pool(f: impl Fn() + Sync) {
     static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
     let n = rayon::current_num_threads();
-    let pinned = crate::cpu_worker::PINNED.load(std::sync::atomic::Ordering::Relaxed);
-    if !pinned && n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
+    if n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
 }
 
 /// `experts` in one dispatch with no barrier between gate/up and down: the pool takes gate/up row chunks in

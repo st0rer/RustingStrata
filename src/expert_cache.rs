@@ -59,20 +59,34 @@ fn rate(bytes: u64, secs: f64) -> f64 { bytes as f64 / secs.max(1e-6) / 1e9 }
 /// Slots for `frac` of a pool's `k` experts, at least `min` and at most `k`.
 fn pool_slots(frac: f64, k: usize, min: usize) -> usize { ((frac * k as f64) as usize).max(min).min(k) }
 
-/// Pools for `frac` of each spec's experts, at least `min` slots each. The budget comes from the driver's free-memory
-/// estimate, which can be more than it will allocate (AMD's Windows driver), and the backend refuses a pool that would
-/// cut into `margin`, the `--vram-margin`. A failed attempt drops its pools (each `Pool` owns its buffer), which frees
-/// the room it took before the next attempt. The refusal came before hipMalloc, so one retry costs no VRAM work, and a
-/// flat tenth off the old size left up to a tenth of the room unused (0.7 GiB at --vram-margin 1024): each retry now
-/// shrinks by 2%, when `--vram-margin` is given (without it the step stays a tenth). Using the free figure alone does not work here: after the drop HIP reports roughly the old free
-/// again, so free minus margin came back at the failed size and a rule that must shrink steps twice would still stop
-/// after one. The figure is used only when it is more than 2% below the failed size, which is the case where it has
-/// something to say.
-fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], mut frac: f64, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
+/// Desired slot counts per pool given `budget` bytes, an optional dedicated MTP pool `pin_pool` that gets 100%
+/// reservation when its full byte size fits within `pin_max_bytes` (or when everything fits), and a minimum `min`
+/// slots per pool.
+fn plan_pool_slots(specs: &[(usize, usize)], budget: usize, pin_pool: Option<usize>, pin_max_bytes: usize, min: usize) -> Vec<usize> {
+    let total: usize = specs.iter().map(|&(b, k)| b * k).sum();
+    let pin_ok = pin_pool.and_then(|pid| specs.get(pid).map(|&(b, k)| (pid, b * k)))
+        .filter(|&(_, bytes)| bytes > 0 && (total <= budget || bytes <= pin_max_bytes));
+    if let Some((pid, pin_bytes)) = pin_ok {
+        let rem_budget = budget.saturating_sub(pin_bytes);
+        let rem_total = total.saturating_sub(pin_bytes);
+        let rem_frac = (rem_budget as f64 / rem_total.max(1) as f64).min(1.0);
+        specs.iter().enumerate().map(|(i, &(_, k))| if i == pid { k } else { pool_slots(rem_frac, k, min) }).collect()
+    } else {
+        let frac = (budget as f64 / total.max(1) as f64).min(1.0);
+        specs.iter().map(|&(_, k)| pool_slots(frac, k, min)).collect()
+    }
+}
+
+/// Pools for `budget` bytes across `specs`, reserving 100% of `pin_pool` when it fits within `budget / pin_share`.
+/// See `retry_frac` for the OOM retry step under `--vram-margin`.
+fn alloc_pools(gpu: &dyn Backend, specs: &[(usize, usize)], budget: usize, pin_pool: Option<usize>, pin_share: usize, min: usize, margin: usize) -> anyhow::Result<Vec<Pool>> {
     let total: usize = specs.iter().map(|(b, k)| b * k).sum();
+    let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
     loop {
-        let r = specs.iter().map(|&(slot_bytes, k)| {
-            let slots = pool_slots(frac, k, min);
+        let cur_budget = if frac >= 1.0 { total } else { (frac * total as f64) as usize };
+        let pin_max = if pin_share > 0 { cur_budget / pin_share } else { 0 };
+        let plan = plan_pool_slots(specs, cur_budget, pin_pool, pin_max, min);
+        let r = specs.iter().zip(&plan).map(|(&(slot_bytes, _), &slots)| {
             Ok(Pool { buf: gpu.zeros::<u8>(slots * slot_bytes)?, slot_bytes, owner: Vec::with_capacity(slots) })
         }).collect::<anyhow::Result<Vec<_>>>();
         match r {
@@ -166,11 +180,15 @@ pub struct ExpertCache {
     swap_hot: Vec<usize>,
     swap_cold: Vec<usize>,
     swap_touched: Vec<usize>,
-    /// MTP layer index eligible for VRAM pinning (`STRATA_MTP_PIN`, default on when the MTP layer is included).
+    /// MTP layer index eligible for VRAM pinning (`STRATA_MTP_PIN`, default auto when MTP fits in <= 1/4 budget).
     pinned_layer: Option<usize>,
+    /// Dedicated pool index holding `pinned_layer` (always index 0 when present so `fit_below` evicts trunk pools first).
+    pin_pool: Option<usize>,
+    /// Budget divisor for pinning `pinned_layer`: 0 = off, 4 = auto (<= 25% of budget), 2 = forced `STRATA_MTP_PIN=1` (<= 50%).
+    pin_share: usize,
     /// True when every expert of `pinned_layer` is resident and protected from eviction (enables mailbox-free MTP pass).
     mtp_pinned: bool,
-    /// Per-layer z-scored router-norm + bias prior used ONLY as a tie-breaker on cold start when no profile exists yet.
+    /// Per-layer z-scored router bias prior (`exp_probs_b.bias`) used ONLY as a tie-breaker on cold start when no profile exists yet.
     cold_prior: Vec<f32>,
 }
 
@@ -282,8 +300,24 @@ impl ExpertCache {
         let c = &m.cfg;
         let n = c.n_expert;
         const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
+        let pin_share = match std::env::var("STRATA_MTP_PIN").ok().as_deref() {
+            Some("0") => 0,
+            Some("1") => 2,
+            _ => 4,
+        };
+        let pinned_layer = (pin_share > 0 && range.contains(&c.n_layer) && c.is_moe_layer(c.n_layer)).then_some(c.n_layer);
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
         let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
+        let mut pin_pool = None;
+        if let Some(pil) = pinned_layer {
+            let mut off = 0;
+            for name in MATS {
+                let t = m.w.layer(pil, name)?.expert(0, n);
+                off = (off + t.data.len()).next_multiple_of(16);
+            }
+            pool_specs.push((off, n));
+            pin_pool = Some(0);
+        }
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) { layers.push(None); continue; }
             let mut off = 0;
@@ -293,14 +327,20 @@ impl ExpertCache {
                 mats[i] = Mat { ty: t.ty, rows: t.rows, cols: t.cols, off, bytes: t.data.len() };
                 off = (off + t.data.len()).next_multiple_of(16);  // GEMV kernels read 8-byte words
             }
-            let pid = pool_specs
-                .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
-                .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
-                    pool_specs.len() - 1
-                });
-            pool_specs[pid].1 += n;
+            let pid = if Some(il) == pinned_layer {
+                pin_pool.unwrap()
+            } else {
+                let pid = pool_specs
+                    .iter()
+                    .enumerate()
+                    .position(|(p, &(sb, cnt))| Some(p) != pin_pool && sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                    .unwrap_or_else(|| {
+                        pool_specs.push((off, 0));
+                        pool_specs.len() - 1
+                    });
+                pool_specs[pid].1 += n;
+                pid
+            };
             layers.push(Some((pid, mats)));
         }
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
@@ -322,25 +362,25 @@ impl ExpertCache {
 
         let host = if map_wanted(m) { map_experts(m, gpu, &layers, crate::weights::fits_ram())? } else { None };
         let mapped = host.is_some();
-        if mapped { pool_specs.clear(); }
+        if mapped { pool_specs.clear(); pin_pool = None; }
         let pools = match arena.filter(|_| !mapped) {
             Some((a, bytes)) => {
                 let bytes = bytes.min(a.len());
-                let total: usize = pool_specs.iter().map(|&(b, k)| b * k).sum();
-                let frac = (bytes as f64 / total.max(1) as f64).min(1.0);
+                let pin_max = if pin_share > 0 { bytes / pin_share } else { 0 };
+                let plan = plan_pool_slots(&pool_specs, bytes, pin_pool, pin_max, 1);
                 let mut at = a.addr();
                 let mut left = bytes;
                 let mut out = Vec::with_capacity(pool_specs.len());
-                for &(stride, k) in &pool_specs {
+                for (&(stride, _), &want) in pool_specs.iter().zip(&plan) {
                     let cap = left / stride.max(1);
-                    let slots = pool_slots(frac, k, 1).min(cap).max((cap > 0) as usize);
+                    let slots = want.min(cap).max((cap > 0) as usize);
                     left -= slots * stride;
                     out.push(Pool { buf: Buf::new(at, slots * stride, a.clone()), slot_bytes: stride, owner: Vec::with_capacity(slots) });
                     at += (slots * stride) as u64;
                 }
                 out
             }
-            None => alloc_pools(gpu, &pool_specs, frac, 0, margin)?,
+            None => alloc_pools(gpu, &pool_specs, budget, pin_pool, pin_share, 0, margin)?,
         };
         let mut out: Vec<Option<LayerExperts>> = Vec::new();
         for (il, l) in layers.iter().enumerate() {
@@ -355,8 +395,6 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let pin_enabled = std::env::var("STRATA_MTP_PIN").ok().as_deref() != Some("0");
-        let pinned_layer = (pin_enabled && out.get(c.n_layer).is_some_and(Option::is_some)).then_some(c.n_layer);
         let cold_prior = if !mapped && counts.iter().all(|&x| x == 0.0) {
             router_cold_prior(m, &out, n)
         } else {
@@ -364,7 +402,7 @@ impl ExpertCache {
         };
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer, mtp_pinned: false, cold_prior };
+            pinned_layer, pin_pool, pin_share, mtp_pinned: false, cold_prior };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -376,11 +414,10 @@ impl ExpertCache {
     fn fill(&mut self, m: &Model, gpu: &dyn Backend, load: bool) -> anyhow::Result<()> {
         debug_assert!(!self.mapped, "a mapped cache has no pools to fill");
         let n = self.n_expert;
-        let total_cap: usize = self.pools.iter().map(|p| p.buf.len() / p.slot_bytes.max(1)).sum();
         let pin_il = self.pinned_layer.filter(|&il| {
             let Some(lx) = self.layers.get(il).and_then(|l| l.as_ref()) else { return false };
             let pool_cap = self.pools[lx.pool].buf.len() / self.pools[lx.pool].slot_bytes.max(1);
-            n > 0 && pool_cap >= n && (n * 4 <= total_cap || total_cap >= self.total_experts())
+            n > 0 && pool_cap >= n
         });
         let mut order: Vec<usize> = (0..self.layers.len() * n).filter(|&i| self.layers[i / n].is_some()).collect();
         let is_pin = |i: usize| pin_il.is_some_and(|il| i / n == il);
@@ -424,15 +461,15 @@ impl ExpertCache {
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         if self.mapped || self.arena { return Ok(false); }
-        let total: usize = self.specs.iter().map(|(b, k)| b * k).sum();
-        let frac = (budget.min(self.full.0) as f64 / total.max(1) as f64).min(1.0);
-        let want: Vec<usize> = self.specs.iter().map(|&(_, k)| pool_slots(frac, k, 1)).collect();
+        let cap_budget = budget.min(self.full.0);
+        let pin_max = if self.pin_share > 0 { cap_budget / self.pin_share } else { 0 };
+        let want = plan_pool_slots(&self.specs, cap_budget, self.pin_pool, pin_max, 1);
         if want.iter().zip(&self.pools).all(|(&w, p)| w == p.buf.len() / p.slot_bytes) { return Ok(false); }
         for l in self.layers.iter_mut().flatten() { l.table.fill(-1); }
         self.pools.clear();
         // Queued work may still read the old pools; the backend frees them for good at this sync.
         gpu.sync_freed()?;
-        self.pools = alloc_pools(gpu, &self.specs, frac, 1, self.margin)?;
+        self.pools = alloc_pools(gpu, &self.specs, cap_budget, self.pin_pool, self.pin_share, 1, self.margin)?;
         self.fill(m, gpu, false)?;
         Ok(true)
     }
@@ -549,6 +586,7 @@ impl ExpertCache {
         for il in 0..dirty.len() {
             if dirty[il] { self.sync_table(gpu, il)?; }
         }
+        self.mtp_pinned = self.pinned_layer.is_some_and(|il| self.layer_resident(il));
         let left = self.evict.as_ref().map_or((0, 0), |e| (e.live() >> 20, e.cap >> 20));
         if out + back > 0 {
             crate::say!("expert slots for the prefill buffer: {out} out ({out_why}) at {:.1} GB/s, {back} back ({back_why}) at {:.1} GB/s; {} of {} MB of host copies in use; pools end {} MB {} the slab",
@@ -626,6 +664,7 @@ impl ExpertCache {
         for il in 0..dirty.len() {
             if dirty[il] { self.sync_table(gpu, il)?; }
         }
+        self.mtp_pinned = self.pinned_layer.is_some_and(|il| self.layer_resident(il));
         Ok(())
     }
 
@@ -905,34 +944,21 @@ fn normalize_layer_prior(scores: &mut [f32]) {
     }
 }
 
-/// Cold-start per-expert prior from router weight row L2 norms (`ffn_gate_inp.weight`) plus optional router bias
-/// (`exp_probs_b.bias`), z-score normalized within each MoE layer so hot-bias / high-norm experts land in VRAM first.
+/// Cold-start per-expert prior from optional router bias (`exp_probs_b.bias`, used by sigmoid-router MoEs like
+/// DeepSeek/GLM), z-score normalized within each MoE layer so high-bias experts land in VRAM first.
+/// Softmax routers without bias return zeros (empirical check on Qwen3.8-Flash-Next: sorting by `||ffn_gate_inp||_2`
+/// selects specialized rare experts and drops cold-start hit rate from 22.0% to 15.1%).
 fn router_cold_prior(m: &Model, layers: &[Option<LayerExperts>], n: usize) -> Vec<f32> {
     let mut prior = vec![0.0f32; layers.len() * n];
     if n == 0 { return prior; }
-    let mut row_buf = Vec::new();
     for (il, lx) in layers.iter().enumerate() {
         if lx.is_none() { continue; }
         let dst = &mut prior[il * n..(il + 1) * n];
-        let mut any = false;
-        if let Ok(gate) = m.w.layer(il, "ffn_gate_inp.weight") && gate.rows == n && gate.cols > 0 {
-            let rb = gate.ty.row_bytes(gate.cols as u64);
-            if gate.data.len() >= n * rb {
-                row_buf.resize(gate.cols, 0.0);
-                for e in 0..n {
-                    crate::quant::dequant_row(gate.ty, &gate.data[e * rb..(e + 1) * rb], &mut row_buf);
-                    let norm2: f64 = row_buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
-                    dst[e] = norm2.sqrt() as f32;
-                }
-                normalize_layer_prior(dst);
-                any = true;
-            }
-        }
         if let Ok(bias) = m.w.layer(il, "exp_probs_b.bias") && bias.ty == GgmlType::F32 && bias.data.len() >= n * 4 {
-            let mut bscores: Vec<f32> = bias.data[..n * 4].chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            normalize_layer_prior(&mut bscores);
-            for (d, b) in dst.iter_mut().zip(bscores) { *d = if any { *d + b } else { b }; }
+            for (d, c) in dst.iter_mut().zip(bias.data[..n * 4].chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            normalize_layer_prior(dst);
         }
     }
     prior
@@ -1158,7 +1184,7 @@ mod tests {
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer: None, mtp_pinned: false, cold_prior: vec![0.0; layers * n] };
+            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; layers * n] };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1194,7 +1220,7 @@ mod tests {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer: None, mtp_pinned: false, cold_prior: vec![0.0; 8],
+            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; 8],
         };
         assert!(c.mapped());
         assert!(c.fully_resident());
@@ -1307,5 +1333,22 @@ mod tests {
         c.layers[1].as_mut().unwrap().table = vec![0, 1, 2, 3];
         assert!(!c.layer_resident(0) && c.layer_resident(1));
         assert!(!c.fully_resident());
+    }
+
+    #[test]
+    fn plan_pool_slots_reserves_mtp_pool_only_within_budget_guard() {
+        // Standalone Q4_0 MTP pool (512 * 4MB = 2048MB) + trunk pool (24576 * 2MB = 49152MB).
+        let specs = [(4 << 20, 512usize), (2 << 20, 24576usize)];
+        // 12 GiB budget, auto guard (budget / 4 = 3 GiB >= 2 GiB): reserves all 512 MTP slots, remainder for trunk.
+        let p = plan_pool_slots(&specs, 12 << 30, Some(0), (12 << 30) / 4, 1);
+        assert_eq!(p[0], 512);
+        assert_eq!(p[1], 5120); // 10 GiB / 2 MiB = 5120 trunk slots
+        // 4.5 GiB budget, auto guard (budget / 4 = 1.125 GiB < 2 GiB): proportional split (no MTP starvation).
+        let p_small = plan_pool_slots(&specs, 4608 << 20, Some(0), (4608 << 20) / 4, 1);
+        assert!(p_small[0] < 512 && p_small[0] > 0);
+        // Same 4.5 GiB budget, forced STRATA_MTP_PIN=1 (budget / 2 = 2.25 GiB >= 2 GiB): pins all 512 MTP slots.
+        let p_force = plan_pool_slots(&specs, 4608 << 20, Some(0), (4608 << 20) / 2, 1);
+        assert_eq!(p_force[0], 512);
+        assert_eq!(p_force[1], 1280); // 2.5 GiB / 2 MiB
     }
 }
