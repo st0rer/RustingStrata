@@ -284,6 +284,17 @@ impl GpuModel<'_> {
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
+        // The n-gram (PLE) table is not preloaded, so each prompt reads its rows from the drive. Queue the whole
+        // prompt's rows on a `Prefetch` thread, `PLE_AHEAD_BATCH` tokens a batch in order, so they arrive while the chunks run
+        // instead of one page fault per row at the start of each chunk. STRATA_PLE_AHEAD=0 turns it off.
+        let ple_pre = (self.ple_ring.is_some() && std::env::var("STRATA_PLE_AHEAD").map_or(true, |v| v != "0")).then(|| {
+            let pre = crate::weights::Prefetch::start();
+            for rs in self.m.ple_page_batches(self.ple_prev, tokens) {
+                if rs.is_empty() { break; }
+                pre.send(rs);
+            }
+            pre
+        });
         if self.pipe_ok(every, nchunks) {
             self.prefill_pipelined(tokens, chunk)?;
         } else {
@@ -295,6 +306,7 @@ impl GpuModel<'_> {
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
         }
+        drop(ple_pre);
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
         self.adapt_experts()?;
         let s = self.tail();
@@ -764,9 +776,10 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
-        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in;
-        // other supported backends retain their existing STRATA_QSA_GATHER/default policy.
-        let gather = self.gpu.qsa_gather_min().is_some_and(|n| self.pos + t >= n)
+        // QSA gather is selected per eligible prompt position. CUDA exposes an explicit threshold opt-in and an
+        // `auto` mode resolved against this model's QSA top-k; other supported backends retain their existing
+        // STRATA_QSA_GATHER/default policy.
+        let gather = self.gpu.qsa_gather_min(self.m.cfg.idx_top_k).is_some_and(|n| self.pos + t >= n)
             && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).

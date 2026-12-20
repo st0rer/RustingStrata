@@ -382,12 +382,10 @@ impl CpuWorker {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
             .start_handler(move |i| {
-                crate::ops::enable_ftz_daz();
                 if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) }
             })
             .build()?;
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || {
-            crate::ops::enable_ftz_daz();
             pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
             // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
