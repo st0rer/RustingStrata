@@ -737,16 +737,9 @@ fn set_win_affinity(ga: GroupAffinity) {
     unsafe { SetThreadGroupAffinity(GetCurrentThread(), &ga, std::ptr::null_mut()); }
 }
 
-#[cfg(target_os = "linux")]
-fn set_low_timer_slack() {
-    unsafe extern "C" { fn prctl(op: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32; }
-    const PR_SET_TIMERSLACK: i32 = 29;
-    unsafe { prctl(PR_SET_TIMERSLACK, 1000, 0, 0, 0); }
-}
-
 fn pin_to(cpu: CoreTarget) {
     #[cfg(target_os = "linux")]
-    { set_affinity(&[cpu]); set_low_timer_slack(); }
+    set_affinity(&[cpu]);
     #[cfg(windows)]
     set_win_affinity(cpu);
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -760,7 +753,6 @@ fn pin_host() {
         let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
         let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
         if !cpus.is_empty() { set_affinity(&cpus); }
-        set_low_timer_slack();
     }
     #[cfg(windows)]
     {
