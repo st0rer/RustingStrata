@@ -48,7 +48,7 @@ indexmap = "2"
 opt-level = 3
 debug = 0
 codegen-units = 1
-lto = "fat"
+lto = "thin"
 panic = "abort"
 strip = true
 

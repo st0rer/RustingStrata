@@ -404,11 +404,10 @@ impl CpuWorker {
                 for &il in &moe_layers[2..moe_layers.len() - 2] { is_inner[il] = true; }
             }
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
-            let mut verify_scratch = crate::cpu_moe::VerifyExpertScratch::new();
-            let mut verify_hs: Vec<f32> = Vec::new();
-            let mut verify_sels: Vec<Vec<(usize, f32)>> = Vec::new();
-            let mut verify_rows: Vec<usize> = Vec::new();
-            let mut verify_ys: Vec<f32> = Vec::new();
+            let mut multi_scratch = crate::cpu_moe::MultiExpertScratch::new();
+            let mut multi_hs: Vec<Vec<f32>> = Vec::new();
+            let mut multi_sels: Vec<Vec<(usize, f32)>> = Vec::new();
+            let mut multi_rows: Vec<usize> = Vec::new();
             let mut route_words = Vec::new();
             let mut keep = Vec::new();
             let mut renorm_scales = [1.0f32; TMAX];
@@ -471,16 +470,11 @@ impl CpuWorker {
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
                         // A verify batch: one pass over each missed expert's weights using reusable scratch buffers.
-                        verify_hs.clear();
-                        verify_rows.clear();
-                        for (t, s) in verify_sels.iter_mut().enumerate() {
-                            if t >= nt { break; }
-                            s.clear();
-                        }
-                        if verify_sels.len() < nt { verify_sels.resize_with(nt, Vec::new); }
+                        multi_rows.clear();
+                        if multi_sels.len() < nt { multi_sels.resize_with(nt, Vec::new); }
                         let mut active = 0usize;
                         for t in 0..nt {
-                            let sel_dst = &mut verify_sels[active];
+                            let sel_dst = &mut multi_sels[active];
                             sel_dst.clear();
                             let mut any = false;
                             for j in t * k..(t + 1) * k {
@@ -493,19 +487,24 @@ impl CpuWorker {
                                 if any { zero(t) }
                                 continue;
                             }
+                            if multi_hs.len() <= active { multi_hs.push(vec![0.0; n]); }
                             unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
-                            let start = active * n;
-                            verify_hs.resize(start + n, 0.0);
-                            for (h, &word) in verify_hs[start..start + n].iter_mut().zip(&hidden_words) {
-                                *h = f32::from_bits(word);
+                            for (dst, &word) in multi_hs[active].iter_mut().zip(&hidden_words) {
+                                *dst = f32::from_bits(word);
                             }
-                            verify_rows.push(t);
+                            multi_rows.push(t);
                             active += 1;
                         }
                         if active > 0 {
-                            verify_scratch.experts_multi_flat(m, il, &verify_hs[..active * n], active, &verify_sels[..active], &mut verify_ys);
-                            for (i, &t) in verify_rows.iter().enumerate() {
-                                unsafe { std::ptr::copy_nonoverlapping(verify_ys[i * n..].as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                            if fused[il] && let Some(ys_flat) = multi_scratch.run(m, il, &multi_hs[..active], &multi_sels[..active]) {
+                                for (i, &t) in multi_rows.iter().enumerate() {
+                                    unsafe { std::ptr::copy_nonoverlapping(ys_flat.as_ptr().add(i * n), at(lay.y + t * n) as *mut f32, n) };
+                                }
+                            } else {
+                                let ys = crate::cpu_moe::experts_multi(m, il, &multi_hs[..active], &multi_sels[..active]);
+                                for (y, &t) in ys.iter().zip(&multi_rows) {
+                                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                                }
                             }
                         }
                     } else {

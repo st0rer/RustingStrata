@@ -301,9 +301,9 @@ impl ExpertCache {
         let n = c.n_expert;
         const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
         let pin_share = match std::env::var("STRATA_MTP_PIN").ok().as_deref() {
-            Some("0") => 0,
             Some("1") => 2,
-            _ => 4,
+            Some("auto") => 4,
+            _ => 0,
         };
         let pinned_layer = (pin_share > 0 && range.contains(&c.n_layer) && c.is_moe_layer(c.n_layer)).then_some(c.n_layer);
         let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
