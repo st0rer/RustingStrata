@@ -4732,8 +4732,29 @@ fn claim_down(chunks: &[std::sync::atomic::AtomicUsize], cursor: &mut usize, per
 /// whole layer for a time slice; here the threads that come take the work and a late one finds none left.
 /// A pool with a logical CPU to spare (`--threads` below the CPU count) keeps `broadcast`: it wakes every thread at
 /// once, where the parallel iterator wakes them one steal at a time and a short layer ends on fewer threads.
+/// Total online logical CPUs, immune to per-thread `sched_setaffinity` (`--pin` pins worker threads to 1 CPU and
+/// the host thread to 2 CPUs; `std::thread::available_parallelism()` calls `sched_getaffinity(0)` on Linux, so if
+/// `on_pool` ran first on a pinned thread `CPUS` latched to 1 or 2 and permanently disabled `rayon::broadcast`!).
+fn online_cpus() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" { fn sysconf(name: i32) -> isize; }
+        const SC_NPROCESSORS_ONLN: i32 = 84;
+        let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
+        if n > 0 { return n as usize; }
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    {
+        unsafe extern "C" { fn sysconf(name: i32) -> isize; }
+        const SC_NPROCESSORS_ONLN: i32 = 58;
+        let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
+        if n > 0 { return n as usize; }
+    }
+    std::thread::available_parallelism().map_or(0, |n| n.get())
+}
+
 fn on_pool(f: impl Fn() + Sync) {
-    static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(0, |n| n.get()));
+    static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(online_cpus);
     let n = rayon::current_num_threads();
     if n < *CPUS { rayon::broadcast(|_| f()); } else { (0..n).into_par_iter().for_each(|_| f()); }
 }
