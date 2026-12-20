@@ -54,7 +54,7 @@ __device__ __forceinline__ float ldh_cs(const u8* p) { return ldh(p); }
 __device__ __forceinline__ u8 ld8_cs(const u8* p) { return *p; }
 __device__ __forceinline__ signed char lds8_cs(const u8* p) { return *(const signed char*)p; }
 __device__ __forceinline__ float fast_exp2(float x) { return exp2f(x); }
-__device__ __forceinline__ float fast_exp(float x) { return exp2f(x * 1.4426950408889634f); }
+__device__ __forceinline__ float fast_exp(float x) { return expf(x); }
 __device__ __forceinline__ float fast_rcp(float x) { return 1.0f / x; }
 __device__ __forceinline__ float fast_rsqrt(float x) { return rsqrtf(x); }
 #else
@@ -107,31 +107,18 @@ __device__ __forceinline__ signed char lds8_cs(const u8* p) {
     return (signed char)v;
 }
 
-// PTX SFU hardware instructions (single-cycle throughput on Turing SM 75)
-__device__ __forceinline__ float fast_exp2(float x) {
-    float res;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(x));
-    return res;
-}
-__device__ __forceinline__ float fast_exp(float x) {
-    return fast_exp2(x * 1.4426950408889634f);
-}
-__device__ __forceinline__ float fast_rcp(float x) {
-    float res;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(x));
-    return res;
-}
-__device__ __forceinline__ float fast_rsqrt(float x) {
-    float res;
-    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(res) : "f"(x));
-    return res;
-}
+// Exact IEEE-754 math helpers: PTX .approx.ftz instructions and --use_fast_math drift
+// FP32 activations across deep recurrent/MoE stacks (routing misses + MTP loss).
+__device__ __forceinline__ float fast_exp2(float x) { return exp2f(x); }
+__device__ __forceinline__ float fast_exp(float x) { return expf(x); }
+__device__ __forceinline__ float fast_rcp(float x) { return 1.0f / x; }
+__device__ __forceinline__ float fast_rsqrt(float x) { return rsqrtf(x); }
 #endif
-__device__ __forceinline__ float fast_sigmoid(float x) { return fast_rcp(1.0f + fast_exp(-x)); }
-__device__ __forceinline__ float fast_silu(float x) { return x * fast_sigmoid(x); }
-__device__ __forceinline__ float silu(float x) { return fast_silu(x); }
-__device__ __forceinline__ float sigmoid(float x) { return fast_sigmoid(x); }
-__device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(fast_exp(x)); }
+__device__ __forceinline__ float fast_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float fast_silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 #if STRATA_HIP
 // HIP: the xor reductions are written out (offsets 16, 8, 4, 2, 1, the CUDA loops' order) so xor_lanes<M> gets its mask
@@ -7873,17 +7860,14 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
                                        const int* slots, int n) {
     unsigned int seq = step[1];
     int tk = blockIdx.y;
-    int scale_off = y_off + 17 * n + tk;
     // Every pointer offset is size_t. On sm_120 (NVRTC 13.0) compute-sanitizer showed a read through a pointer cut
     // to its low 32 bits here (#34); `w` and `sg` were the two with an int offset and one address for all threads.
     x += (size_t)tk * n; ye += (size_t)tk * k * n; w += (size_t)tk * k; slots += (size_t)tk * k; y_off += tk * n;
     if (sh) { sh += (size_t)tk * n; if (sg) sg += (size_t)tk; }
     __shared__ int miss;
-    __shared__ float rscale;
     if (threadIdx.x == 0) {
         int m = 0;
         if (mb) for (int j = 0; j < k; j++) m |= slots[j] < 0;
-        float sc = 1.0f;
         if (m) {
             unsigned int spins = 0;
             while (((volatile const unsigned int*)mb)[16] != seq) {
@@ -7891,20 +7875,15 @@ extern "C" __global__ void moe_combine(float* x, const float* ye, const float* w
                 if (++spins == (1u << 27)) __trap();  // ~15 s: CPU worker gone
             }
             __threadfence_system();
-            sc = __uint_as_float(((volatile const unsigned int*)mb)[scale_off]);
         }
         miss = m;
-        rscale = sc;
     }
     __syncthreads();
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float y = 0.0f;
     for (int j = 0; j < k; j++) if (w[j] != 0.0f) y += w[j] * ye[(size_t)j * n + i];
-    if (miss) {
-        y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
-        if (rscale != 1.0f) y *= rscale;
-    }
+    if (miss) y += __uint_as_float(((volatile const unsigned int*)mb)[y_off + i]);
     if (sh) y += (sg ? sigmoid(sg[0]) : 1.0f) * sh[i];
     x[i] += y;
 }

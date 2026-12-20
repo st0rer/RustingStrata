@@ -129,12 +129,7 @@ void main() {
         float wj = p.wh.v[tk * k + j];
         if (wj != 0.0) y = fma(wj, part[j * RPW + i], y);
     }
-    if (miss) {
-        y += uintBitsToFloat(p.mb.v[p.y_off + tk * n + r]);
-        // tail-renorm scale written by the CPU worker at Mailbox::renorm = y + TMAX * n words (TMAX == 17).
-        float rscale = uintBitsToFloat(p.mb.v[p.y_off + 17u * n + tk]);
-        if (rscale != 1.0) y *= rscale;
-    }
+    if (miss) y += uintBitsToFloat(p.mb.v[p.y_off + tk * n + r]);
     if (uint64_t(p.sh) != 0) y = uint64_t(p.sg) != 0 ? fma(sigmoid(p.sg.v[tk]), p.sh.v[tk * n + r], y) : y + p.sh.v[tk * n + r];
     p.x.v[tk * n + r] += y;
 }

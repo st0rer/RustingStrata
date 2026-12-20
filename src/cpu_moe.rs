@@ -4491,6 +4491,7 @@ pub fn matvec(t: &Tensor, x: &[f32], y: &mut [f32]) {
 }
 
 /// PTQ1_0R takes the AVX2 tiles (`avx2::ptq1r_tile`) when `int_dot` gives their kernel; they have its bits.
+#[allow(dead_code)]
 fn ptq1r_tiles(ty: GgmlType) -> bool {
     cfg!(target_feature = "avx2") && ty == GgmlType::PTQ1R && std::env::var_os("STRATA_SCALAR").is_none() && !prefer_shared_int()
 }
