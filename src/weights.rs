@@ -584,6 +584,8 @@ pub fn mapped_bytes() -> u64 {
 /// once: a 22 GB file on a 30 GB desktop with 20 GB available thrashed the page cache when it was preloaded).
 /// `STRATA_PRELOAD=0`/`1` overrides.
 pub fn fits_ram() -> bool {
+    #[cfg(test)]
+    if NO_FIT.get() { return false; }
     // The env var is process-wide and set before load; cache it like the RAM probe (avoids an env lookup on every
     // Mat::prefetch call of an expert).
     static PRELOAD_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1064,6 +1066,20 @@ pub fn cold(b: &[u8]) {
     if fits_ram() { return; }
     let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
     if e > a { madvise(a, e - a, if std::env::var_os("STRATA_COLD_KEEP").is_some() { 20 } else { 4 }); }
+}
+
+/// `cold` for heap bytes (a load-time repack, not a mapped file): MADV_DONTNEED would zero-fill their pages, and the
+/// CPU paths that still read them would read zeros. MADV_COLD only marks them reclaimable; their contents stay.
+pub fn cold_heap(b: &[u8]) {
+    if fits_ram() { return; }
+    let (a, e) = ((b.as_ptr() as usize + 4095) & !4095, (b.as_ptr() as usize + b.len()) & !4095);
+    if e > a { madvise(a, e - a, 20); }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `fits_ram` is false on this thread, so `cold` drops pages as it does for a model larger than RAM.
+    pub static NO_FIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// MADV_RANDOM on a mapped table read a few scattered rows at a time (the n-gram table): a page fault then reads its

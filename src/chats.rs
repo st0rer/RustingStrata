@@ -194,11 +194,38 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_writes_to_same_chat_never_collide() {
+        let root = std::env::temp_dir().join(format!("strata-chats-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let root = std::sync::Arc::new(root);
+        let handles: Vec<_> = (0..8).map(|t| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    let payload = "x".repeat(64 + (t * 17 + n) % 512);
+                    let v = json!({"id": "chat0001", "title": format!("t{t}-{n}"), "at": n, "body": payload});
+                    write(&root, CHATS, &v).unwrap_or_else(|e| panic!("thread {t} iter {n}: {e:?}"));
+                }
+            })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        let saved = read(&root, CHATS, "chat0001").unwrap();
+        assert_eq!(saved["id"], "chat0001");
+        let leftover_tmp: Vec<_> = std::fs::read_dir(root.join(CHATS)).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftover_tmp.is_empty(), "leftover tmp files: {leftover_tmp:?}");
+        let _ = std::fs::remove_dir_all(&*root);
+    }
+
+    #[test]
     fn project_write_validates_object_and_id_before_folder() {
         let root = std::env::temp_dir().join(format!("strata-projects-order-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(project_write(&root, &json!("not-an-object")).unwrap_err().0, "400 Bad Request");
-        assert_eq!(project_write(&root, &json!({"id": "../bad", "folder": "/nonexistent"})).unwrap_err().0, "400 Bad Request");
+        assert_eq!(project_write(&root, &json!("not-an-object")).unwrap_err(), ("400 Bad Request", "must be an object".into()));
+        assert_eq!(
+            project_write(&root, &json!({"id": "BAD", "folder": "/no/such/folder/here"})).unwrap_err(),
+            ("400 Bad Request", "id must be 6 to 40 letters a-z and digits".into())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

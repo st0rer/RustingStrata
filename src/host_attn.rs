@@ -480,10 +480,22 @@ fn parse_kv_host(v: Option<&str>) -> Option<usize> {
     }
 }
 
-/// Whether block `il`'s KV cache lives in host RAM (`STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
-/// Cached once per process: called on every attention layer of every decode/verify step.
+// The server drains requests before switching models. Keep the current override
+// separate from the process environment so an omitted flag restores the default.
+// `usize::MAX` means no per-model override is active (fall back to `STRATA_KV_HOST`).
+static KV_HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub fn set_kv_host(value: Option<&str>) {
+    let v = parse_kv_host(value).unwrap_or(usize::MAX);
+    KV_HOST.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether block `il`'s KV cache lives in host RAM (`--kv-host N` / `STRATA_KV_HOST=N`: blocks N and up, `all`: every one).
+/// Lock-free hot path: called on every attention layer of every decode/verify step.
 #[inline]
 pub fn on_host(il: usize) -> bool {
+    let ov = KV_HOST.load(std::sync::atomic::Ordering::Relaxed);
+    if ov != usize::MAX { return il >= ov; }
     static START: std::sync::LazyLock<Option<usize>> =
         std::sync::LazyLock::new(|| parse_kv_host(std::env::var("STRATA_KV_HOST").ok().as_deref()));
     START.is_some_and(|n| il >= n)
