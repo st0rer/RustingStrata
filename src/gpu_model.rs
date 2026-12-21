@@ -1130,6 +1130,9 @@ pub struct GpuModel<'a> {
     pub adapt_every: usize,
     /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
     pub adapt_swaps: usize,
+    /// Position of the last `adapt`: the trigger compares against this instead of `count - nt`, so a rejected draft
+    /// that rolls `pos` back over the same multiple does not run `adapt` again on the next round.
+    adapt_mark: usize,
     /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
     /// turn starts with the last reply's hot set (`ExpertCache::settle`; `STRATA_RESET_COUNTS`; `serve` turns it on).
     pub keep_decode_set: bool,
@@ -2356,7 +2359,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, adapt_mark: usize::MAX, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(),
@@ -2945,6 +2948,7 @@ impl<'a> GpuModel<'a> {
                 q.row_tokens += nt;
                 q.adapt_every = every;
                 q.adapt_swaps = swaps;
+                q.adapt_mark = usize::MAX;
                 q.keep_decode_set = reset;
                 q.after_experts(nt, q.row_tokens)?;
             }
@@ -5187,6 +5191,15 @@ impl<'a> GpuModel<'a> {
         Ok((toks, next, n))
     }
 
+    fn worker_busy_ns(&self) -> u64 {
+        let mut n = 0u64;
+        for p in self.parts() {
+            if let Some(w) = &p.worker { n += w.busy().as_nanos() as u64; }
+            if let Some(h) = &p.mtp && let Some(w) = &h.worker { n += w.busy().as_nanos() as u64; }
+        }
+        n
+    }
+
     /// Speculative decode with MTP or DFlash. `t` is the next token (picked from the last logits), predicted by hidden row `row`.
     /// Drafts `k` tokens after `t`, verifies [t, drafts..] in one forward and keeps the drafts up to the first one the
     /// main model rejects (`rollback`). Greedy picks the target's argmax of the verify forward, which can differ from plain
@@ -5198,6 +5211,9 @@ impl<'a> GpuModel<'a> {
         if self.tail().ext_draft.is_some() {
             return self.ext_draft_spec_step(t, smp);
         }
+        let prof = std::env::var_os("STRATA_DECODE_STEPS").is_some();
+        let prof_t0 = prof.then(std::time::Instant::now);
+        let prof_cpu0 = if prof { self.worker_busy_ns() } else { 0 };
         let k = self.k;
         // No draft head (an image prompt dropped it, see `prefill_image`): plain steps.
         if self.pos + k + 1 > self.ctx || self.tail().mtp.is_none() {
@@ -5217,6 +5233,7 @@ impl<'a> GpuModel<'a> {
         // Cost-aware width search (opt-in `STRATA_MTP_COST=1`): reprices every width against measured draft/verify/
         // plain-step times, so CPU-expert overflow at wider verifies shortens drafts earlier than acceptance alone.
         let cost_on = mtp_cost_enabled();
+        let timers_on = cost_on || prof;
         // Measure one baseline plain step once verify timing exists so `cost_optimal_draft_len` actually activates;
         // when it selects 0, periodically re-probe one speculative round every 24 plain steps so acceptance can recover.
         let need_plain_cal = adaptive && cost_on && k > 0 && h.plain_ns == 0.0 && h.verify_ns > 0.0;
@@ -5245,7 +5262,7 @@ impl<'a> GpuModel<'a> {
             let hid = self.row_ptr(row + 1 - nf);
             self.mtp_run(&first, hid, false)?;
             self.tail_mut().mtp.as_mut().unwrap().pos = hp + 1;
-            let plain_t0 = cost_on.then(std::time::Instant::now);
+            let plain_t0 = timers_on.then(std::time::Instant::now);
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
@@ -5270,17 +5287,18 @@ impl<'a> GpuModel<'a> {
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         let (mut draft_ns_total, mut draft_calls) = (0.0f64, 0usize);
+        let mut draft_call_ms: Vec<f64> = Vec::new();
         for i in 0..k_eff {
-            let draft_t0 = cost_on.then(std::time::Instant::now);
+            let draft_t0 = std::time::Instant::now();
             let (d, prob) = if i == 0 {
                 self.mtp_run_prob(&first, hid, true, check_p)?
             } else {
                 self.mtp_run_prob(&toks[i..=i], hid, true, check_p)?
             };
-            if let Some(t0) = draft_t0 {
-                draft_ns_total += t0.elapsed().as_nanos() as f64;
-                draft_calls += 1;
-            }
+            let draft_call_el = draft_t0.elapsed().as_nanos() as f64;
+            draft_ns_total += draft_call_el;
+            draft_calls += 1;
+            if prof { draft_call_ms.push(draft_call_el / 1e6); }
             if check_p && prob < min_p {
                 break;
             }
@@ -5292,7 +5310,7 @@ impl<'a> GpuModel<'a> {
             let h = self.tail_mut().mtp.as_mut().unwrap();
             h.pos = hp + 1;
             h.pend.clear();
-            let plain_t0 = cost_on.then(std::time::Instant::now);
+            let plain_t0 = timers_on.then(std::time::Instant::now);
             let next = if smp.temp <= 0.0 {
                 self.step_greedy(t)?
             } else {
@@ -5303,10 +5321,14 @@ impl<'a> GpuModel<'a> {
                 let hm = self.tail_mut().mtp.as_mut().unwrap();
                 hm.plain_ns = ema_ns(hm.plain_ns, plain_dt);
             }
+            if prof {
+                let cpu = self.worker_busy_ns().saturating_sub(prof_cpu0);
+                crate::say!("decode step {:.2}ms: k_actual=0 plain, cpu_busy {:.2}ms", prof_t0.unwrap().elapsed().as_secs_f64() * 1e3, cpu as f64 / 1e6);
+            }
             return Ok((vec![t], next, 0));
         }
         let start = self.pos;
-        let verify_t0 = cost_on.then(std::time::Instant::now);
+        let verify_t0 = timers_on.then(std::time::Instant::now);
         let (n, next) = if smp.temp <= 0.0 {
             self.verify_greedy(&toks, |am| (0..k_actual).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
@@ -5334,6 +5356,15 @@ impl<'a> GpuModel<'a> {
             h.adapt_skip = if is_eagle { 2 } else { 3 };
         }
         toks.truncate(n + 1);
+        if prof {
+            let cpu = self.worker_busy_ns().saturating_sub(prof_cpu0);
+            let calls: Vec<String> = draft_call_ms.iter().map(|x| format!("{x:.1}")).collect();
+            crate::say!("decode step {:.2}ms: rows={} draft={} acc={} draft={:.2}ms x{} [{}] verify={:.2}ms cpu_busy={:.2}ms nf={} short={}",
+                prof_t0.unwrap().elapsed().as_secs_f64() * 1e3,
+                k_actual + 1, k_actual, n,
+                draft_ns_total / 1e6, draft_calls, calls.join("+"),
+                verify_dt.unwrap_or(0.0) / 1e6, cpu as f64 / 1e6, nf, self.tail().mtp.as_ref().is_some_and(|h| h.short.is_some() && h.use_short.get()));
+        }
         Ok((toks, next, n))
     }
 
@@ -5557,12 +5588,16 @@ impl<'a> GpuModel<'a> {
         }
         let h = self.mtp.as_ref().unwrap();
         let g = &self.gpu;
+        let slow_on = std::env::var_os("STRATA_DECODE_STEPS").is_some();
+        let slow_t0 = std::time::Instant::now();
         g.put(&self.emb_scratch[..need], &h.emb, 0)?;
         put_i32_pairs(&**g, &h.step_buf, nt, |t| [(h_pos + t) as i32, seq as i32])?;
+        let slow_t1 = std::time::Instant::now();
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on, want_prob).hash(&mut s); s.finish() | 1 << 63 };
         if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on, want_prob))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on, want_prob)?; }
+        let slow_t2 = std::time::Instant::now();
         let (mut d, mut prob) = if head && want_prob {
             let pair = g.get::<i32>(&self.amax, 0, 2)?;
             (pair[0] as u32, f32::from_bits(pair[1] as u32))
@@ -5572,6 +5607,12 @@ impl<'a> GpuModel<'a> {
             if !fast { g.sync()?; }
             (0, 1.0f32)
         };
+        let slow_t3 = std::time::Instant::now();
+        if slow_on && slow_t3.duration_since(slow_t0).as_secs_f64() > 0.01 {
+            crate::say!("mtp_slow pos={} nt={} fast={} short_on={} prep={:.2}ms graph={:.2}ms get={:.2}ms total={:.2}ms",
+                h_pos, nt, fast, short_on, (slow_t1-slow_t0).as_secs_f64()*1e3, (slow_t2-slow_t1).as_secs_f64()*1e3,
+                (slow_t3-slow_t2).as_secs_f64()*1e3, (slow_t3-slow_t0).as_secs_f64()*1e3);
+        }
         if self.finish(nt, gq, Some((hid, head, short_on, want_prob)))? && head {
             if want_prob {
                 let pair = self.gpu.get::<i32>(&self.amax, 0, 2)?;
@@ -6387,6 +6428,7 @@ impl<'a> GpuModel<'a> {
         if let Some(n) = self.next.as_mut() {
             n.adapt_every = self.adapt_every;
             n.adapt_swaps = self.adapt_swaps;
+            n.adapt_mark = self.adapt_mark;
             n.keep_decode_set = self.keep_decode_set;
             n.after_forward(nt)?;
         }
@@ -6400,6 +6442,8 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            // Publish any swap whose copy finished while this step ran; never waits for the copy stream.
+            cache.poll_swaps(&*self.gpu)?;
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
@@ -6414,8 +6458,14 @@ impl<'a> GpuModel<'a> {
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
-            if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+            if !fast && self.adapt_every > 0 {
+                if self.adapt_mark == usize::MAX || count < self.adapt_mark {
+                    self.adapt_mark = count.saturating_sub(nt);
+                }
+                if self.adapt_mark / self.adapt_every < count / self.adapt_every {
+                    self.adapt_mark = count;
+                    cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+                }
             }
         }
         Ok(())

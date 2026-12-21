@@ -59,7 +59,9 @@ impl HostShare {
         // The arena is pinned with or without the share: prompt staging then copies from it with one DMA. This runs
         // before the build conditions, so a model without a share still gets the pinned staging.
         let mut pinned = Vec::new();
-        if gpu.host_share() {
+        // `STRATA_ARENA_PIN=0` leaves the arena unpinned: CUDA host registration splits its THP pages, and the
+        // CPU expert worker reads that arena at random; pageable H2D swaps then stage through the ring instead.
+        if gpu.host_share() && std::env::var("STRATA_ARENA_PIN").as_deref() != Ok("0") {
             for (host, len) in m.w.g.anon_spans() {
                 if let Some(device) = gpu.host_register(host, len)? {
                     pinned.push((host, len, device));

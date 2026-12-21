@@ -164,8 +164,8 @@ pub struct Weights<'a> {
 
 struct CpuIq3Arena {
     buf: memmap2::MmapMut,
-    /// `(layer, suffix) -> (byte_offset, byte_len, row_bytes, is_iq3s)`
-    entries: HashMap<(usize, &'static str), (usize, usize, usize, bool)>,
+    /// `(layer, suffix) -> (byte_offset, byte_len, row_bytes, kind)`; kind 0=IQ3_XXS, 1=IQ3_S, 2=IQ2_S
+    entries: HashMap<(usize, &'static str), (usize, usize, usize, u8)>,
 }
 
 /// Bytes per 256-weight super-block in the bit-exact 4-bit `Iq3R` layout (`2 B f16 d` + `4 B` scales + `2 B` pad + `128 B` nibbles).
@@ -223,6 +223,43 @@ pub fn repack_iq3s_block(src: &[u8], dst: &mut [u8]) {
         let out = &mut dst[8 + 16 * ib..8 + 16 * ib + 16];
         for j in 0..16 {
             out[j] = codes[j] | (codes[j + 16] << 4);
+        }
+    }
+}
+
+/// Bytes per 256-weight super-block in the bit-exact 4-bit `Iq2R` layout (`2 B f16 d` + `8 B` block scales + `128 B`
+/// nibbles: low three bits magnitude code 0=8,1=25,2=43, bit 3 negative).
+pub const IQ2R_BLOCK_BYTES: usize = 138;
+
+/// Repack one 82-byte `IQ2_S` block (256 weights) into a 138-byte `Iq2R` block (100% bit-exact).
+pub fn repack_iq2s_block(src: &[u8], dst: &mut [u8]) {
+    use crate::quant::tables::IQ2S_GRID;
+    debug_assert_eq!(src.len(), 82);
+    debug_assert_eq!(dst.len(), IQ2R_BLOCK_BYTES);
+    dst[0..2].copy_from_slice(&src[0..2]);
+    dst[2..10].copy_from_slice(&src[74..82]);
+    let mut codes = [0u8; 256];
+    for ib in 0..8 {
+        let qh = src[66 + ib];
+        for l in 0..4 {
+            let gi = src[2 + 4 * ib + l] as usize | (((qh >> (2 * l)) & 3) as usize) << 8;
+            let g = IQ2S_GRID[gi].to_le_bytes();
+            let sg = src[34 + 4 * ib + l];
+            for j in 0..8 {
+                let mag = match g[j] {
+                    8 => 0u8,
+                    25 => 1,
+                    43 => 2,
+                    _ => 0,
+                };
+                codes[32 * ib + 8 * l + j] = mag | (((sg >> j) & 1) << 3);
+            }
+        }
+    }
+    for ib in 0..8 {
+        let out = &mut dst[10 + 16 * ib..10 + 16 * ib + 16];
+        for j in 0..16 {
+            out[j] = codes[32 * ib + j] | (codes[32 * ib + 16 + j] << 4);
         }
     }
 }
@@ -421,41 +458,55 @@ impl<'a> Weights<'a> {
     pub fn cpu_iq3_tensor(&self, il: usize, suffix: &str) -> Option<(&[u8], usize, bool)> {
         let a = self.cpu_iq3.get()?.as_ref()?;
         let p = self.phys_layer.get(il).copied().unwrap_or(il);
-        let &(off, len, rb, is_s) = a.entries.get(&(il, suffix)).or_else(|| a.entries.get(&(p, suffix)))?;
-        Some((&a.buf[off..off + len], rb, is_s))
+        let &(off, len, rb, kind) = a.entries.get(&(il, suffix)).or_else(|| a.entries.get(&(p, suffix)))?;
+        if kind > 1 { return None; }
+        Some((&a.buf[off..off + len], rb, kind == 1))
+    }
+
+    /// Return `(repacked_bytes, row_bytes)` if layer `il` tensor `suffix` is an IQ2_S repacked as Iq2R for CPU AVX2.
+    #[inline]
+    pub fn cpu_iq2_tensor(&self, il: usize, suffix: &str) -> Option<(&[u8], usize)> {
+        let a = self.cpu_iq3.get()?.as_ref()?;
+        let p = self.phys_layer.get(il).copied().unwrap_or(il);
+        let &(off, len, rb, kind) = a.entries.get(&(il, suffix)).or_else(|| a.entries.get(&(p, suffix)))?;
+        if kind != 2 { return None; }
+        Some((&a.buf[off..off + len], rb))
     }
 
     /// Opt-in (`STRATA_CPU_REPACK_IQ3=1`): build once a 2 MB hugepage-backed 4-bit `Iq3R` arena of `IQ3_XXS` / `IQ3_S`
     /// MoE expert tensors for AVX2 CPU workers. Called AFTER CUDA `pin_host` / `cuMemHostRegister` so the hugepage
     /// allocation never forces Linux direct memory compaction while pinning the model arena.
     pub fn ensure_cpu_iq3(&self, n_layer: usize) {
+        let iq3_on = std::env::var("STRATA_CPU_REPACK_IQ3").as_deref() == Ok("1");
+        let iq2_on = std::env::var("STRATA_CPU_REPACK_IQ2").as_deref() == Ok("1");
         if !cfg!(target_feature = "avx2")
             || std::env::var_os("STRATA_SCALAR").is_some()
-            || std::env::var("STRATA_CPU_REPACK_IQ3").as_deref() != Ok("1")
+            || (!iq3_on && !iq2_on)
         {
             return;
         }
         self.cpu_iq3.get_or_init(|| {
             let t0 = std::time::Instant::now();
             const SUFFIXES: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
-            let mut plan: Vec<(usize, &'static str, usize, usize, usize, usize, bool)> = Vec::new();
+            let mut plan: Vec<(usize, &'static str, usize, usize, usize, usize, u8)> = Vec::new();
             let mut total = 0usize;
             for il in 0..n_layer {
                 for &sfx in &SUFFIXES {
                     let full = format!("blk.{il}.{sfx}");
                     if self.lora_baked.contains(&full) { continue; }
                     let Ok(t) = self.layer(il, sfx) else { continue };
-                    let is_s = match t.ty {
-                        GgmlType::IQ3XXS => false,
-                        GgmlType::IQ3S => true,
+                    let kind = match t.ty {
+                        GgmlType::IQ3XXS if iq3_on => 0u8,
+                        GgmlType::IQ3S if iq3_on => 1,
+                        GgmlType::IQ2S if iq2_on => 2,
                         _ => continue,
                     };
                     if t.cols == 0 || t.cols % 256 != 0 { continue; }
                     let nblk = t.cols / 256;
-                    let rb = nblk * IQ3R_BLOCK_BYTES;
+                    let rb = nblk * if kind == 2 { IQ2R_BLOCK_BYTES } else { IQ3R_BLOCK_BYTES };
                     let len = t.rows * rb;
                     let off = total.next_multiple_of(64);
-                    plan.push((il, sfx, off, len, rb, t.rows * nblk, is_s));
+                    plan.push((il, sfx, off, len, rb, t.rows * nblk, kind));
                     total = off + len;
                 }
             }
@@ -477,23 +528,27 @@ impl<'a> Weights<'a> {
             #[cfg(target_os = "linux")]
             let _ = buf.advise(memmap2::Advice::HugePage);
             let mut entries = HashMap::with_capacity(plan.len());
-            for &(il, sfx, off, len, rb, nblocks, is_s) in &plan {
+            for &(il, sfx, off, len, rb, nblocks, kind) in &plan {
                 let Ok(t) = self.layer(il, sfx) else { continue };
-                let src_bb = if is_s { 110 } else { 98 };
+                let (src_bb, dst_bb) = if kind == 2 { (82usize, IQ2R_BLOCK_BYTES) } else { (if kind == 1 { 110 } else { 98 }, IQ3R_BLOCK_BYTES) };
                 debug_assert_eq!(t.data.len(), nblocks * src_bb);
                 let dst = &mut buf[off..off + len];
                 const CHUNK_BLKS: usize = 512;
-                dst.par_chunks_mut(CHUNK_BLKS * IQ3R_BLOCK_BYTES)
+                dst.par_chunks_mut(CHUNK_BLKS * dst_bb)
                     .zip(t.data.par_chunks(CHUNK_BLKS * src_bb))
                     .for_each(|(d_ch, s_ch)| {
-                        for (db, sb) in d_ch.chunks_exact_mut(IQ3R_BLOCK_BYTES).zip(s_ch.chunks_exact(src_bb)) {
-                            if is_s { repack_iq3s_block(sb, db); } else { repack_iq3xxs_block(sb, db); }
+                        for (db, sb) in d_ch.chunks_exact_mut(dst_bb).zip(s_ch.chunks_exact(src_bb)) {
+                            match kind {
+                                2 => repack_iq2s_block(sb, db),
+                                1 => repack_iq3s_block(sb, db),
+                                _ => repack_iq3xxs_block(sb, db),
+                            }
                         }
                     });
-                entries.insert((il, sfx), (off, len, rb, is_s));
+                entries.insert((il, sfx), (off, len, rb, kind));
             }
             crate::say!(
-                "iq3 repack: repacked {} expert tensors ({} MB, hugepages) for AVX2 CPU in {:.1} s (STRATA_CPU_REPACK_IQ3)",
+                "cpu repack: repacked {} expert tensors ({} MB, hugepages) for AVX2 CPU in {:.1} s (STRATA_CPU_REPACK_IQ3/IQ2)",
                 entries.len(), total >> 20, t0.elapsed().as_secs_f32()
             );
             Some(CpuIq3Arena { buf, entries })

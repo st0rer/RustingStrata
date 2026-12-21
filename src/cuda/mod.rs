@@ -2107,6 +2107,14 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn copy_ready(&self) -> bool {
+        let g = self.copy_ev.lock().unwrap();
+        match g.as_ref() {
+            Some(e) => e.try_is_complete().unwrap_or(false),
+            None => true,
+        }
+    }
+
     fn beside_join(&self) -> anyhow::Result<()> {
         self.lag.lock().unwrap().take();
         Ok(self.stream.join(&self.side)?)

@@ -293,6 +293,9 @@ pub trait Backend: Send {
     fn copy_independent(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> { f() }
     /// Ops after this see the copies of the last `copy_beside` or `copy_independent`.
     fn copy_join(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Whether the copies of the last `copy_independent` have finished (non-blocking). False lets the caller defer
+    /// `copy_join` without stalling the compute stream; backends whose copies are synchronous return true.
+    fn copy_ready(&self) -> bool { true }
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }

@@ -191,6 +191,8 @@ pub struct ExpertCache {
     mtp_pinned: bool,
     /// Per-layer z-scored router bias prior (`exp_probs_b.bias`) used ONLY as a tie-breaker on cold start when no profile exists yet.
     cold_prior: Vec<f32>,
+    /// Layers whose tables have swapped-in experts waiting for the async copy event; non-empty while a swap is in flight.
+    pending_layers: Vec<usize>,
 }
 
 /// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
@@ -403,7 +405,7 @@ impl ExpertCache {
         };
         let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer, pin_pool, pin_share, mtp_pinned: false, cold_prior };
+            pinned_layer, pin_pool, pin_share, mtp_pinned: false, cold_prior, pending_layers: Vec::new() };
         if mapped { return Ok(cache); }
         cache.fill(m, gpu, true)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
@@ -462,6 +464,7 @@ impl ExpertCache {
     /// caller clears them. Returns whether the slots changed.
     pub fn resize(&mut self, m: &Model, gpu: &dyn Backend, budget: usize) -> anyhow::Result<bool> {
         if self.mapped || self.arena { return Ok(false); }
+        self.finish_swaps(gpu)?;
         let cap_budget = budget.min(self.full.0);
         let pin_max = if self.pin_share > 0 { cap_budget / self.pin_share } else { 0 };
         let want = plan_pool_slots(&self.specs, cap_budget, self.pin_pool, pin_max, 1);
@@ -791,14 +794,29 @@ impl ExpertCache {
         if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
             let protect = if mode.is_empty() { keep_decode } else { mode != "0" };
             let kept = keep_decode.then(|| self.counts.clone());
-            self.blend_prompt(protect);
+            if std::env::var("STRATA_SETTLE_PROMPT").as_deref() == Ok("1") {
+                // Placement from this prompt alone (scaled to the usual steady sum): decode then follows the
+                // prompt's routing instead of blending it with an old profile. Costs one bigger settle copy; the
+                // decode that follows pays no adapt copies and starts near the prompt's hot set.
+                for il in 0..self.layers.len() {
+                    let n = self.n_expert;
+                    let r = il * n..(il + 1) * n;
+                    let psum: f32 = self.prompt[r.clone()].iter().sum();
+                    let scale = if psum > 0.0 { self.steady / psum } else { 0.0 };
+                    for i in r { self.counts[i] = self.prompt[i] * scale; }
+                }
+            } else {
+                self.blend_prompt(protect);
+            }
             let max_swaps = if protect {
                 let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
                 (min_pool / 10).max(1)
             } else {
                 usize::MAX
             };
+            self.finish_swaps(gpu)?;
             self.swap(m, gpu, max_swaps)?;
+            self.finish_swaps(gpu)?;
             if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
@@ -860,9 +878,15 @@ impl ExpertCache {
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        self.poll_swaps(gpu)?;
+        if !self.pending_layers.is_empty() {
+            // A previous batch is still copying; skip this adapt rather than overwrite its event. Its new experts
+            // stay on the CPU until `poll_swaps` publishes them.
+            return Ok(());
+        }
         let n = self.n_expert;
-        let mut plan: Vec<(usize, usize, usize)> = Vec::new(); // (p, h, slot)
         self.swap_touched.clear();
+        let mut cands: Vec<(f32, usize, usize, usize)> = Vec::new(); // (value/byte, p, h, slot)
         for p in 0..self.pools.len() {
             if self.pools[p].owner.is_empty() || max_swaps == 0 { continue; }
             self.swap_hot.clear();
@@ -886,19 +910,44 @@ impl ExpertCache {
                 let (ilb, eb) = owners[b];
                 counts[ila * n + ea].total_cmp(&counts[ilb * n + eb])
             });
+            let bytes = self.pools[p].slot_bytes.max(1) as f32;
             for (&h, &slot) in self.swap_hot.iter().zip(&self.swap_cold).take(max_swaps) {
                 let (oil, oe) = self.pools[p].owner[slot];
-                if self.counts[h] < 1.5 * self.counts[oil * n + oe] + 2.0 { break; }
-                plan.push((p, h, slot));
+                let cold = self.counts[oil * n + oe];
+                if self.counts[h] < 1.5 * cold + 2.0 { break; }
+                cands.push(((self.counts[h] - cold) / bytes, p, h, slot));
             }
         }
+        // One global cap: copy the most valuable experts per byte over all pools, not `max_swaps` per pool.
+        // With ~20 slot-size pools the old per-pool cap copied hundreds of experts per adapt (~600 MB) for small
+        // hit gains; the global pick keeps the same `STRATA_ADAPT_SWAPS` budget of bytes at a fraction of the copy.
+        let per_pool = std::env::var("STRATA_ADAPT_PER_POOL").as_deref() == Ok("1");
+        if !per_pool && cands.len() > max_swaps {
+            cands.select_nth_unstable_by(max_swaps, |a, b| b.0.total_cmp(&a.0));
+            cands.truncate(max_swaps);
+        }
+        let plan: Vec<(usize, usize, usize)> = cands.into_iter().map(|(_, p, h, slot)| (p, h, slot)).collect();
         if plan.is_empty() { return Ok(()); }
-        // Pipeline all H2D expert transfers onto the dedicated copy stream (pinned DMA / ring without pageable
-        // staging on the compute stream), then join on the GPU before publishing updated `table_dev` entries.
+        // Unpublish every slot about to be overwritten BEFORE the copy starts, so no kernel can read it while the
+        // copy stream fills it. The new expert stays unpublished (routed to the CPU) until `poll_swaps` joins the
+        // copy event and uploads the table with its slot: no stall on the compute stream during decode.
+        let mut pending = Vec::new();
+        for &(p, _, slot) in &plan {
+            let (oil, oe) = self.pools[p].owner[slot];
+            if let Some(lx) = self.layers[oil].as_mut() {
+                if oe < lx.table.len() && lx.table[oe] >= 0 {
+                    lx.table[oe] = -1;
+                    pending.push(oil);
+                }
+            }
+        }
+        pending.sort_unstable();
+        pending.dedup();
+        for &il in &pending { self.sync_table(gpu, il)?; }
         let copy_res = gpu.copy_beside(&mut || {
             for &(p, h, slot) in &plan {
                 let (oil, oe) = self.pools[p].owner[slot];
-                self.layers[oil].as_mut().unwrap().table[oe] = -1;
+                let _ = (oil, oe);
                 self.pools[p].owner[slot] = (h / n, h % n);
                 self.place(m, gpu, h / n, h % n, slot, false, Pages::Cold)?;
                 self.swap_touched.push(oil);
@@ -907,22 +956,33 @@ impl ExpertCache {
             }
             Ok(())
         });
-        let join_res = gpu.copy_join();
-        self.swap_touched.sort_unstable();
-        self.swap_touched.dedup();
-        let touched = std::mem::take(&mut self.swap_touched);
-        let sync_res = if join_res.is_ok() {
-            (|| -> anyhow::Result<()> {
-                for &il in &touched { self.sync_table(gpu, il)?; }
-                Ok(())
-            })()
-        } else {
-            Ok(())
-        };
-        self.swap_touched = touched;
-        copy_res?;
-        join_res?;
-        sync_res
+        if let Err(e) = copy_res { return Err(e); }
+        pending.extend(self.swap_touched.drain(..));
+        pending.sort_unstable();
+        pending.dedup();
+        self.pending_layers = pending;
+        Ok(())
+    }
+
+    /// Publish swapped-in experts once their copy event has completed, without waiting for it. Called once per
+    /// decode step: if the event is still running the tables stay as they are (new experts run on the CPU), and the
+    /// next call checks again.
+    pub fn poll_swaps(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.pending_layers.is_empty() || !gpu.copy_ready() { return Ok(()); }
+        gpu.copy_join()?;
+        let touched = std::mem::take(&mut self.pending_layers);
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
+    }
+
+    /// Wait for an in-flight swap copy (used at the end of a prefill, where a short wait is acceptable and the
+    /// decode needs the placement at once).
+    pub fn finish_swaps(&mut self, gpu: &dyn Backend) -> anyhow::Result<()> {
+        if self.pending_layers.is_empty() { return Ok(()); }
+        gpu.copy_join()?;
+        let touched = std::mem::take(&mut self.pending_layers);
+        for il in touched { self.sync_table(gpu, il)?; }
+        Ok(())
     }
 
     pub fn save_profile(&self) -> anyhow::Result<()> {
@@ -1234,7 +1294,7 @@ pub(crate) mod tests {
             counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
             recorded: false, swaps: 0, mapped: false, arena: true,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: Vec::new() }
+            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: Vec::new(), pending_layers: Vec::new() }
     }
 
     /// A decode step while the buffer was grown swapped a parked expert in for a resident one, its pool had one host
@@ -1303,7 +1363,7 @@ pub(crate) mod tests {
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
             long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
-            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; layers * n] };
+            pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; layers * n], pending_layers: Vec::new() };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -1340,6 +1400,7 @@ pub(crate) mod tests {
             prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
             pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; 8],
+            pending_layers: Vec::new(),
         };
         assert!(c.mapped());
         assert!(c.fully_resident());

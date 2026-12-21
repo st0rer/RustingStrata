@@ -1326,6 +1326,110 @@ mod avx2 {
         }
     }
 
+    /// Pure-AVX2 `vpshufb` 4-bit kernels for repacked `Iq2R` (`IQ2_S`, 138 B per 256 weights). Bit-exact to
+    /// `dot_iq2s`: the magnitude/sign code is unpacked with two LUT shuffles and no grid gather.
+    #[inline(always)]
+    fn iq2r_luts() -> (__m256i, __m256i) {
+        const MAG: [u8; 16] = [8, 25, 43, 0, 0, 0, 0, 0, 8, 25, 43, 0, 0, 0, 0, 0];
+        const SGN: [i8; 16] = [1, 1, 1, 0, 0, 0, 0, 0, -1, -1, -1, 0, 0, 0, 0, 0];
+        unsafe {
+            (
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(MAG.as_ptr() as *const __m128i)),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(SGN.as_ptr() as *const __m128i)),
+            )
+        }
+    }
+    #[inline(always)]
+    fn iq2r_scales(b: &[u8]) -> [u8; 16] {
+        unsafe {
+            let raw = _mm_loadl_epi64(b.as_ptr().add(2) as *const __m128i);
+            let m = _mm_set1_epi8(0x0F);
+            let lo = _mm_and_si128(raw, m);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m);
+            let sc = _mm_unpacklo_epi8(lo, hi);
+            let mut out = [0u8; 16];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, sc);
+            out
+        }
+    }
+    #[inline(always)]
+    fn dotn_iq2r<const N: usize>(row: &[u8], xq: [&[Q8K]; N]) -> [f32; N] {
+        unsafe {
+            let (mag_lut, sgn_lut) = iq2r_luts();
+            let m4 = _mm256_set1_epi8(0x0F);
+            let mut acc = [_mm256_setzero_ps(); N];
+            for (i, b) in row.chunks_exact(crate::weights::IQ2R_BLOCK_BYTES).enumerate() {
+                let sc = iq2r_scales(b);
+                let mut sumi = [_mm256_setzero_si256(); N];
+                for ib in 0..8 {
+                    let bits = _mm_loadu_si128(b.as_ptr().add(10 + 16 * ib) as *const __m128i);
+                    let idx = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(bits, 4), bits), m4);
+                    let mag = _mm256_shuffle_epi8(mag_lut, idx);
+                    let sgn = _mm256_shuffle_epi8(sgn_lut, idx);
+                    let s0 = 2 * sc[2 * ib] as i16 + 1;
+                    let s1 = 2 * sc[2 * ib + 1] as i16 + 1;
+                    let ls = _mm256_set_m128i(_mm_set1_epi16(s1), _mm_set1_epi16(s0));
+                    for k in 0..N {
+                        let dot = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(q8(&xq[k][i], 32 * ib), sgn));
+                        sumi[k] = _mm256_add_epi32(sumi[k], _mm256_madd_epi16(dot, ls));
+                    }
+                }
+                for k in 0..N { acc[k] = _mm256_fmadd_ps(ds(b, xq[k][i].d), _mm256_cvtepi32_ps(sumi[k]), acc[k]); }
+            }
+            acc.map(|a| 0.125 * hsum(a))
+        }
+    }
+    pub(crate) fn dot_iq2r(row: &[u8], xq: &[Q8K]) -> f32 { dotn_iq2r::<1>(row, [xq])[0] }
+    #[inline(always)]
+    pub(crate) fn dot2_iq2r(row: &[u8], xq: [&[Q8K]; 2]) -> [f32; 2] { dotn_iq2r::<2>(row, xq) }
+    #[inline(always)]
+    pub(crate) fn dot3_iq2r(row: &[u8], xq: [&[Q8K]; 3]) -> [f32; 3] { dotn_iq2r::<3>(row, xq) }
+    #[inline(always)]
+    pub(crate) fn dot4_iq2r(row: &[u8], xq: [&[Q8K]; 4]) -> [f32; 4] { dotn_iq2r::<4>(row, xq) }
+    #[inline(always)]
+    pub(crate) fn dot2_rows_iq2r(row0: &[u8], row1: &[u8], xq: &[Q8K]) -> [f32; 2] {
+        unsafe {
+            let (mag_lut, sgn_lut) = iq2r_luts();
+            let m4 = _mm256_set1_epi8(0x0F);
+            let (mut acc0, mut acc1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            const BB: usize = crate::weights::IQ2R_BLOCK_BYTES;
+            let nb = xq.len().min(row0.len() / BB).min(row1.len() / BB);
+            for i in 0..nb {
+                let b0 = &row0[BB * i..BB * i + BB];
+                let b1 = &row1[BB * i..BB * i + BB];
+                let sc0 = iq2r_scales(b0);
+                let sc1 = iq2r_scales(b1);
+                let y = xq.get_unchecked(i);
+                let (mut sumi0, mut sumi1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                for ib in 0..8 {
+                    let qv = q8(y, 32 * ib);
+                    let lo0 = _mm_set1_epi16(2 * sc0[2 * ib] as i16 + 1);
+                    let hi0 = _mm_set1_epi16(2 * sc0[2 * ib + 1] as i16 + 1);
+                    let ls0 = _mm256_set_m128i(hi0, lo0);
+                    let bits0 = _mm_loadu_si128(b0.as_ptr().add(10 + 16 * ib) as *const __m128i);
+                    let idx0 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(bits0, 4), bits0), m4);
+                    let mag0 = _mm256_shuffle_epi8(mag_lut, idx0);
+                    let sgn0 = _mm256_shuffle_epi8(sgn_lut, idx0);
+                    let dot0 = _mm256_maddubs_epi16(mag0, _mm256_sign_epi8(qv, sgn0));
+                    sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(dot0, ls0));
+
+                    let lo1 = _mm_set1_epi16(2 * sc1[2 * ib] as i16 + 1);
+                    let hi1 = _mm_set1_epi16(2 * sc1[2 * ib + 1] as i16 + 1);
+                    let ls1 = _mm256_set_m128i(hi1, lo1);
+                    let bits1 = _mm_loadu_si128(b1.as_ptr().add(10 + 16 * ib) as *const __m128i);
+                    let idx1 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(bits1, 4), bits1), m4);
+                    let mag1 = _mm256_shuffle_epi8(mag_lut, idx1);
+                    let sgn1 = _mm256_shuffle_epi8(sgn_lut, idx1);
+                    let dot1 = _mm256_maddubs_epi16(mag1, _mm256_sign_epi8(qv, sgn1));
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, ls1));
+                }
+                acc0 = _mm256_fmadd_ps(ds(b0, y.d), _mm256_cvtepi32_ps(sumi0), acc0);
+                acc1 = _mm256_fmadd_ps(ds(b1, y.d), _mm256_cvtepi32_ps(sumi1), acc1);
+            }
+            [0.125 * hsum(acc0), 0.125 * hsum(acc1)]
+        }
+    }
+
     /// Unpack all 8 signed IQ4_XS sub-block scales (`ls - 32` in `-32..=31`) as `[i16; 8]`,
     /// allowing `vpbroadcastw ymm, m16` on load ports 2/3 (zero Port-5 shuffle pressure).
     #[inline(always)]
@@ -5356,6 +5460,17 @@ impl DecodeExpertScratch {
             gu_dot2 = Some(if gs { avx2::dot2_rows_iq3r::<true> } else { avx2::dot2_rows_iq3r::<false> });
         }
         #[cfg(target_feature = "avx2")]
+        if let (Some((gd, grb)), Some((ud, urb))) = (
+            m.w.cpu_iq2_tensor(il, "ffn_gate_exps.weight"),
+            m.w.cpu_iq2_tensor(il, "ffn_up_exps.weight"),
+        ) && grb == urb {
+            gate.data = gd;
+            up.data = ud;
+            rbg = grb;
+            dg = avx2::dot_iq2r;
+            gu_dot2 = Some(avx2::dot2_rows_iq2r);
+        }
+        #[cfg(target_feature = "avx2")]
         if let Some((dd_bytes, drb, ds)) = m.w.cpu_iq3_tensor(il, "ffn_down_exps.weight") {
             down.data = dd_bytes;
             rbd = drb;
@@ -5720,6 +5835,22 @@ impl MultiExpertScratch {
             dg8 = None;
             dgo = None;
             gu_dot2 = Some(if gs { avx2::dot2_rows_iq3r::<true> } else { avx2::dot2_rows_iq3r::<false> });
+        }
+        #[cfg(target_feature = "avx2")]
+        if let (Some((gd, grb)), Some((ud, urb))) = (
+            m.w.cpu_iq2_tensor(il, "ffn_gate_exps.weight"),
+            m.w.cpu_iq2_tensor(il, "ffn_up_exps.weight"),
+        ) && grb == urb {
+            gate.data = gd;
+            up.data = ud;
+            rbg = grb;
+            dg = avx2::dot_iq2r;
+            dg2 = Some(avx2::dot2_iq2r);
+            dg3 = Some(avx2::dot3_iq2r);
+            dg4 = Some(avx2::dot4_iq2r);
+            dg8 = None;
+            dgo = None;
+            gu_dot2 = Some(avx2::dot2_rows_iq2r);
         }
         #[cfg(target_feature = "avx2")]
         if let Some((dd_bytes, drb, ds)) = m.w.cpu_iq3_tensor(il, "ffn_down_exps.weight") {
@@ -7230,6 +7361,46 @@ mod tests {
                 assert_eq!(gp[0].to_bits(), want0[0], "iq3s dot2_rows_iq3r r0 cols={cols}");
                 assert_eq!(gp[1].to_bits(), want1, "iq3s dot2_rows_iq3r r1 cols={cols}");
             }
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn avx2_iq2r_repack_bit_exact() {
+        const BB_R: usize = crate::weights::IQ2R_BLOCK_BYTES;
+        for cols in [512usize, 2560usize] {
+            let nb = cols / 256;
+            let xqs: Vec<Vec<Q8K>> = (0..4)
+                .map(|t| quantize_q8k(&(0..cols).map(|i| ((i * 23 + t * 37 + 5) % 103) as f32 * 0.27 - 13.5).collect::<Vec<_>>()))
+                .collect();
+            let rb = GgmlType::IQ2S.row_bytes(cols as u64);
+            let mut a0: Vec<u8> = (0..rb).map(|i| ((i * 47 + 13) % 251) as u8).collect();
+            let mut a1: Vec<u8> = (0..rb).map(|i| ((i * 71 + 29) % 251) as u8).collect();
+            for row in [&mut a0, &mut a1] {
+                for (bi, b) in row.chunks_exact_mut(82).enumerate() {
+                    b[0..2].copy_from_slice(&[0, 0x3C + (bi % 4) as u8]);
+                }
+            }
+            let mut r0 = vec![0u8; nb * BB_R];
+            let mut r1 = vec![0u8; nb * BB_R];
+            for bi in 0..nb {
+                crate::weights::repack_iq2s_block(&a0[bi * 82..(bi + 1) * 82], &mut r0[bi * BB_R..(bi + 1) * BB_R]);
+                crate::weights::repack_iq2s_block(&a1[bi * 82..(bi + 1) * 82], &mut r1[bi * BB_R..(bi + 1) * BB_R]);
+            }
+            let want0: [u32; 4] = std::array::from_fn(|k| avx2::dot_iq2s(&a0, &xqs[k]).to_bits());
+            let want1 = avx2::dot_iq2s(&a1, &xqs[0]).to_bits();
+            for k in 0..4 {
+                assert_eq!(avx2::dot_iq2r(&r0, &xqs[k]).to_bits(), want0[k], "iq2s dot_iq2r cols={cols} k={k}");
+            }
+            let g2 = avx2::dot2_iq2r(&r0, [&xqs[0], &xqs[1]]);
+            let g3 = avx2::dot3_iq2r(&r0, [&xqs[0], &xqs[1], &xqs[2]]);
+            let g4 = avx2::dot4_iq2r(&r0, [&xqs[0], &xqs[1], &xqs[2], &xqs[3]]);
+            for k in 0..2 { assert_eq!(g2[k].to_bits(), want0[k], "iq2s dot2_iq2r cols={cols} k={k}"); }
+            for k in 0..3 { assert_eq!(g3[k].to_bits(), want0[k], "iq2s dot3_iq2r cols={cols} k={k}"); }
+            for k in 0..4 { assert_eq!(g4[k].to_bits(), want0[k], "iq2s dot4_iq2r cols={cols} k={k}"); }
+            let gp = avx2::dot2_rows_iq2r(&r0, &r1, &xqs[0]);
+            assert_eq!(gp[0].to_bits(), want0[0], "iq2s dot2_rows_iq2r r0 cols={cols}");
+            assert_eq!(gp[1].to_bits(), want1, "iq2s dot2_rows_iq2r r1 cols={cols}");
         }
     }
 
