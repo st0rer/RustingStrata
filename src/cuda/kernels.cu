@@ -4862,7 +4862,7 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 #endif
 extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
                                         int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
-                                        const float* dtb, const float* ga, const u64* tab) {
+                                        const float* dtb, const float* ga, const u64* tab, int snap_stride) {
     __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
     __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
@@ -4935,10 +4935,13 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
                     r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
                 }
             }
-            if (tok < min(nsnap, T - 1)) {
-                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
+            if (snap && nsnap > 0 && tok + 1 < T && (snap_stride <= 1 || (tok % snap_stride) == 0)) {
+                int slot = snap_stride <= 1 ? tok : (tok / snap_stride);
+                if (slot < nsnap) {
+                    float4* sr = (float4*)(snap + (size_t)slot * nv * dv * dk + ((size_t)vh * dv + j) * dk);
 #pragma unroll
-                for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+                    for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+                }
             }
         }
     }

@@ -796,9 +796,11 @@ struct MtpHead {
     adapt_skip: u8,
     /// EMA of one chained draft step (ns), for the cost-aware width search (`STRATA_MTP_COST=1`).
     draft_ns: f64,
-    /// EMA of a verify-forward duration (ns) and its row count, to fit `V(rows)`.
+    /// EMA of a verify-forward duration (ns) and its row count, to fit `V(rows)`, plus per-width measured EMAs
+    /// (`verify_ns_w[w]` for draft width `w = 1..=7`) to capture nonlinear CPU-expert miss curves on hybrid MoE.
     verify_ns: f64,
     verify_rows: f64,
+    verify_ns_w: [f64; 8],
     /// EMA of one plain decode step (ns), the `width = 0` baseline of the round price.
     plain_ns: f64,
     /// EMA of per-position conditional acceptance rate `sigma`.
@@ -872,18 +874,39 @@ pub(crate) fn expected_round_tokens(width: usize, sigma: f64) -> f64 {
 /// and the measured verify EMA (`verify_ns` at `verify_rows`): flat when verify rows are free (GPU bandwidth-bound)
 /// and steep when wider rows spill CPU experts. Returns 0 to bypass drafting this round. The default acceptance and
 /// round-price form follow Magnitude's `cost-model/speculative.rs`; a 1% margin keeps the choice from flapping.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cost_optimal_draft_len(k: usize, sigma: f64, draft_ns: f64, verify_ns: f64, verify_rows: f64, plain_ns: f64, margin: f64) -> usize {
+    cost_optimal_draft_len_measured(k, sigma, draft_ns, verify_ns, verify_rows, &[0.0; 8], plain_ns, margin)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cost_optimal_draft_len_measured(
+    k: usize,
+    sigma: f64,
+    draft_ns: f64,
+    verify_ns: f64,
+    verify_rows: f64,
+    verify_ns_w: &[f64],
+    plain_ns: f64,
+    margin: f64,
+) -> usize {
     if k == 0 { return 0; }
     if !(draft_ns > 0.0 && verify_ns > 0.0 && verify_rows > 1.0 && plain_ns > 0.0) || !sigma.is_finite() { return k; }
     if sigma <= 0.0 { return 0; }
     let slope = ((verify_ns - plain_ns) / (verify_rows - 1.0)).max(0.0);
-    let verify_cost = |rows: usize| plain_ns.max(1.0) + slope * rows.saturating_sub(1) as f64;
+    let verify_cost = |w: usize| {
+        if let Some(&v) = verify_ns_w.get(w) && v.is_finite() && v > 0.0 {
+            v
+        } else {
+            plain_ns.max(1.0) + slope * w as f64
+        }
+    };
     let plain_rate = 1.0 / plain_ns.max(1.0);
     let (mut best_w, mut best_rate) = (0usize, plain_rate);
     for w in 1..=k {
         let tokens = expected_round_tokens(w, sigma);
-        let dur = w as f64 * draft_ns + verify_cost(w + 1);
+        let dur = w as f64 * draft_ns + verify_cost(w);
         let rate = tokens / dur.max(1.0);
         if rate > best_rate * (1.0 + margin.max(0.0)) { best_rate = rate; best_w = w; }
     }
@@ -1474,7 +1497,8 @@ impl<'a> GpuModel<'a> {
         // The draft head goes with the last layers (a split model's last part): it reads their hidden rows.
         let mtp = k > 0 && c.n_nextn > 0 && range.end == c.n_layer;
         let nsnap = if k > 0 {
-            k.min(SNAP_MAX)
+            let want = if snap && gpu.delta_snap_stride() >= SNAP_STRIDE { k.max(8) } else { k };
+            want.min(SNAP_MAX)
         } else if snap {
             SNAP_MAX.min(gpu.verify_rows() - 1)
         } else {
@@ -1776,6 +1800,7 @@ impl<'a> GpuModel<'a> {
                     draft_ns: 0.0,
                     verify_ns: 0.0,
                     verify_rows: 0.0,
+                    verify_ns_w: [0.0; 8],
                     plain_ns: 0.0,
                     accept_ema: 0.72,
                     cost_probe_left: 0,
@@ -1809,6 +1834,7 @@ impl<'a> GpuModel<'a> {
                     draft_ns: 0.0,
                     verify_ns: 0.0,
                     verify_rows: 0.0,
+                    verify_ns_w: [0.0; 8],
                     plain_ns: 0.0,
                     accept_ema: 0.72,
                     cost_probe_left: 0,
@@ -5074,7 +5100,7 @@ impl<'a> GpuModel<'a> {
         // when it selects 0, periodically re-probe one speculative round every 24 plain steps so acceptance can recover.
         let need_plain_cal = adaptive && cost_on && k > 0 && h.plain_ns == 0.0 && h.verify_ns > 0.0;
         let mut cost_w = if adaptive && cost_on {
-            cost_optimal_draft_len(k, h.accept_ema, h.draft_ns, h.verify_ns, h.verify_rows, h.plain_ns, 0.01)
+            cost_optimal_draft_len_measured(k, h.accept_ema, h.draft_ns, h.verify_ns, h.verify_rows, &h.verify_ns_w, h.plain_ns, 0.01)
         } else {
             usize::MAX
         };
@@ -5151,6 +5177,7 @@ impl<'a> GpuModel<'a> {
             if draft_calls > 0 { h.draft_ns = ema_ns(h.draft_ns, draft_ns_total / draft_calls as f64); }
             h.verify_ns = ema_ns(h.verify_ns, vdt);
             h.verify_rows = if h.verify_rows > 0.0 { 0.8 * h.verify_rows + 0.2 * (k_eff + 1) as f64 } else { (k_eff + 1) as f64 };
+            if let Some(slot) = h.verify_ns_w.get_mut(k_eff) { *slot = ema_ns(*slot, vdt); }
             h.accept_ema = 0.8 * h.accept_ema + 0.2 * sigma_sample(n, k_eff);
         }
         if adaptive && n == 0
@@ -5202,11 +5229,14 @@ impl<'a> GpuModel<'a> {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
-        let draft = match self.ngram.as_mut() {
-            Some(ng) if room > 0 => ng.draft(t, room),
-            _ => Vec::new(),
+        let (draft, order) = match self.ngram.as_mut() {
+            Some(ng) if room > 0 => ng.draft_with_order(t, room),
+            _ => (Vec::new(), 0),
         };
-        if draft.is_empty() {
+        // Only bypass MTP when suffix/ngram produces a high-confidence or longer burst; short/low-order hits
+        // are better served by the neural MTP head.
+        let use_suffix = !draft.is_empty() && (self.tail().mtp.is_none() || (draft.len() >= 3 && order >= 4) || draft.len() >= 4);
+        if !use_suffix {
             let (toks, next, rw) = self.spec_step(t, row, smp)?;
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
@@ -5380,8 +5410,7 @@ impl<'a> GpuModel<'a> {
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
         if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
-        let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
-        let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
+        let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !fast { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
         let h = self.mtp.as_mut().unwrap();
         h.pos += nt;
@@ -5487,12 +5516,17 @@ impl<'a> GpuModel<'a> {
         let hc = c.hc_n.max(1);
         let (d, e2) = (hc * ne, hc * 2 * ne);
         if !resume {
-            for s in 0..hc {
-                let (so, eo) = (4 * (s * ne) as u64, eh + 4 * (s * 2 * ne) as u64);
-                g.rms_norm(h.emb.addr(), ne, h.enorm.ptr, eo, e2, ne, nt, eps)?;
-                g.rms_norm(hid + so, d, h.hnorm.ptr + so, eo + 4 * ne as u64, e2, ne, nt, eps)?;
-                self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
-            }
+            g.batch(&mut || {
+                for s in 0..hc {
+                    let (so, eo) = (4 * (s * ne) as u64, eh + 4 * (s * 2 * ne) as u64);
+                    g.rms_norm(h.emb.addr(), ne, h.enorm.ptr, eo, e2, ne, nt, eps)?;
+                    g.rms_norm(hid + so, d, h.hnorm.ptr + so, eo + 4 * ne as u64, e2, ne, nt, eps)?;
+                }
+                Ok(())
+            })?;
+            // All `nt * hc` stream pairs sit contiguously in `eh` (stride `2 * ne`) and write contiguously to `x`
+            // (stride `ne`): one batched GEMV reads `eh_proj` weights 1x instead of `hc` (4x on Qwen3.8 / Qwen4).
+            self.mv(h.eh_proj.as_ref().unwrap(), eh, 2 * ne, x, ne, nt * hc)?;
         }
         // Only the last row is read: by the head below, and by `spec_step` as the next draft's hidden state. The rows
         // before it are accepted tokens the head had not seen, and all its cache needs of them is their K and V
@@ -6211,7 +6245,7 @@ impl<'a> GpuModel<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_draft_len, adaptive_pause_after_miss, cost_optimal_draft_len, dflash_gate_max, eviction_victim, expected_round_tokens,
+        adaptive_draft_len, adaptive_pause_after_miss, cost_optimal_draft_len, cost_optimal_draft_len_measured, dflash_gate_max, eviction_victim, expected_round_tokens,
         graded_draft_len, parse_mtp_adapt_thresh, DraftGate, GpuModel,
         split_ends, split_shares, tally, KV_START,
     };
@@ -6483,6 +6517,14 @@ mod tests {
         assert_eq!(cost_optimal_draft_len(4, 0.72, 0.0, 0.0, 0.0, 0.0, 0.01), 4);
         assert_eq!(cost_optimal_draft_len(4, 0.0, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
         assert_eq!(cost_optimal_draft_len(0, 0.72, 5.0, 1000.0, 5.0, 1000.0, 0.01), 0);
+        // Per-width measured verify curve: linear fit from w=1 (1500 ns) would pick w=1, but measured sublinear
+        // sharing at w=3 (1650 ns) beats both w=1 and plain decode.
+        let mut by_w = [0.0f64; 8];
+        by_w[1] = 1500.0;
+        by_w[2] = 1600.0;
+        by_w[3] = 1650.0;
+        by_w[4] = 2800.0;
+        assert_eq!(cost_optimal_draft_len_measured(4, 0.72, 20.0, 1500.0, 2.0, &by_w, 1000.0, 0.01), 3);
     }
 
     #[test]
