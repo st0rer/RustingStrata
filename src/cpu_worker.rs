@@ -399,12 +399,27 @@ fn skip_word(seq: u32, own: u32, first_req: u32, first_skip: u32) -> u32 {
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
-    let t0 = Instant::now();
+    let mut t0: Option<Instant> = None;
+    let mut spins = 0u32;
+    let mut napping = false;
     loop {
         let r = req();
         if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
         if stop.load(Ordering::Relaxed) { return None; }
-        if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
+        if napping {
+            std::thread::sleep(Duration::from_micros(50));
+            continue;
+        }
+        spins = spins.wrapping_add(1);
+        if spins & 255 == 0 {
+            let start = *t0.get_or_insert_with(Instant::now);
+            if start.elapsed() >= Duration::from_millis(2) {
+                napping = true;
+                std::thread::sleep(Duration::from_micros(50));
+                continue;
+            }
+        }
+        std::hint::spin_loop();
     }
 }
 
@@ -422,8 +437,15 @@ fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 +
             *out.lock().unwrap() = wait_req(seq, &req, &skip, stop);
             done.store(true, Ordering::Release);
         } else {
-            let t0 = Instant::now();
-            while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); }
+            let mut t0: Option<Instant> = None;
+            let mut spins = 0u32;
+            while !done.load(Ordering::Acquire) {
+                spins = spins.wrapping_add(1);
+                if spins & 255 == 0 && t0.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(2) {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
         }
     });
     out.into_inner().unwrap()

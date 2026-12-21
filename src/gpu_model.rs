@@ -2180,6 +2180,9 @@ impl<'a> GpuModel<'a> {
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
+        // Build opt-in 4-bit `Iq3R` CPU expert arena AFTER CUDA `pin_host` / `HostShare` finish `cuMemHostRegister`
+        // so the 2 MB hugepage allocation never forces Linux direct memory compaction during GPU DMA pinning.
+        if !moe_layers.is_empty() { m.w.ensure_cpu_iq3(c.n_layer); }
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.

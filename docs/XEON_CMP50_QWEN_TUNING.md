@@ -24,9 +24,10 @@
 - **Ускорение GEMV/MoE на Turing:** 2-строчный split-load `QR<20>` (`IQ4_NL`) + `rpw=4` для `cols <= 640` (`-10.1%` времени ядра), 2-строчные BF16 `gemv`/`gemvn`, объединённый `gemvq2_silu` для `nt=1..4`, opt-in Split-K для `gemvn_bf16` (`STRATA_SK=2|4|8`), настраиваемая политика синхронизации `STRATA_CUDA_WAIT` (`spin` / `blocking` / `adaptive`).
 - **CUDA QSA gather TurboQuant + `auto`** (портировано из PR #481).
 
-### CPU Haswell-EP AVX2 ([`src/cpu_moe.rs`](../src/cpu_moe.rs), [`src/cpu_worker.rs`](../src/cpu_worker.rs))
-- **Битово-точные AVX2-ядра:** многотокенные verify-ядра `dot2`/`dot3` (11 форматов квантования), 2-строчные AVX2 decode-ядра (`IQ4_NL`, `Q2_0`, `IQ2_S`, `IQ3_XXS`), 256-битный `vpshufb` в `IQ4_NL`, битово-точный IEEE AVX2 `scatter_weighted_add` (contiguous + strided).
-- **Воркер и кэш:** прямой `memcpy` в WB pinned RAM, привязка к физическим ядрам `--pin` с исправлением гонки `on_pool`, убран шторм контекстов `PR_SET_TIMERSLACK`, `MADV_RANDOM` + фоновый lookahead для таблиц PLE/Engram (PR #428).
+### CPU Haswell-EP AVX2 ([`src/cpu_moe.rs`](../src/cpu_moe.rs), [`src/cpu_worker.rs`](../src/cpu_worker.rs), [`src/weights.rs`](../src/weights.rs))
+- **Битово-точные AVX2-ядра:** многотокенные verify-ядра `dot2`/`dot3` (11 форматов квантования), 2-строчные AVX2 decode-ядра (`IQ4_NL`, `Q2_0`, `IQ2_S`, `IQ3_XXS`, `IQ3_S` без медленного на Haswell `vpgatherdd`), 1-операционный `_mm256_sign_epi8` для `IQ3_S`/`IQ2_S` (`N >= 2`), 256-битный `vpshufb` в `IQ4_NL`, битово-точный IEEE AVX2 `scatter_weighted_add` (contiguous + strided).
+- **Opt-in 4-битная bit-exact перепаковка `Iq3R` (`STRATA_CPU_REPACK_IQ3=1`):** на системах с большим объёмом ОЗУ (например, 128 ГБ DDR3) после завершения CUDA `cuMemHostRegister` перепаковывает все MoE-тензоры `IQ3_XXS`/`IQ3_S` в единую 2 МБ hugepage-арену (`136 Б` на блок 256 весов, ~22.4 GiB на 54 тензорах за `~3 с`, 100% побитово идентично) с чистым `vpshufb`-ядром без скалярных LUT/`KSIGNS`-обращений (GPU продолжает читать компактные GGUF-байты). Автоматически пропускается, если остаётся `< 12 GiB` свободного запаса ОЗУ.
+- **Воркер и кэш:** проверка таймаута `Instant::now()` в `wait_req`/`wait_req_hot` только раз в 256 спинов (убирает `~8.5%` циклов CPU на vDSO `clock_gettime` на 17 ядрах), прямой `memcpy` в WB pinned RAM, привязка к физическим ядрам `--pin` с исправлением гонки `on_pool`, убран шторм контекстов `PR_SET_TIMERSLACK`, `MADV_RANDOM` + фоновый lookahead для таблиц PLE/Engram (PR #428).
 
 ### Спекулятивное декодирование без потерь (`--mtp 3 --spec-type suffix`, [`src/gpu_model.rs`](../src/gpu_model.rs))
 - **Компактный lossless MTP-шортлист:** для крупных словарей `>160K` токенов (например `Qwen3.8-Flash-Next`, 248K) шортлист драфтера ограничивает чисто ASCII/знаки верхним порогом `STRATA_MTP_SHORTLIST_CAP` (по умолчанию `98304`), **сохраняя 100% кириллицы (`U+0400..U+045F`) по всему словарю**. Это сокращает трафик `lm_head` MTP на ~30% без потери качества (основная модель всегда верифицирует по полному словарю, а скользящее окно 64 токена с 5% OOB-защитой автоматически откатывается при смене языка). Для отключения компактного порога задайте `STRATA_MTP_SHORTLIST_CAP=0`.
@@ -48,8 +49,8 @@
 | `bench` (`32K`) | `32 768` | `0` | ~7 300+ | — | **`99.6 (пик 100.0) tok/s`** (`pp 4096`) / **`86.3 (пик 90.1) tok/s`** (`pp 16384`) | Макс. скорость на коротком окне |
 | `bench` (`128K` + `KV_GROW_MOE=1`) | `131 072` | `0` | `7 056 / 25 088` | **`668.9 (пик 736.3) tok/s`** (`pp 4096`) / **`633–640 tok/s`** (`pp 16384`) | **`93.9 (пик 98.2) tok/s`** (`pp 4096`) / пик **`89.4 tok/s`** (`pp 16384`) | `+11.9%` vs `83.9 tok/s` без `KV_GROW_MOE` |
 | `eval_ru_code` (`128K`, реальный RU+код) | `131 072` | `0` | `7 056 / 25 088` | — | **`57.7 (пик 62.9) tok/s`** (`77.0%` hit rate) | С `STRATA_PREFILL_PROTECT=0` (было `28.9–30.9`) |
-| `bench` (`256K` + `KV_GROW_MOE=1` + `SNAP_STRIDE=4`) | **`262 144`** | **`0`** | **`6 919 / 25 088`** (`13 598 МБ`) | **`627.4 (пик 722.1) tok/s`** (`pp 4096`) | **`93.8 (пик 97.9) tok/s`** (`tg 256`, `452/452` drafts) | `+5.4% / +7.8%` vs `89.0 (90.8)` до патчей MTP+DeltaNet |
-| `generate` (`256K`, реальный RU+Rust, `temp=0 / 0.7`) | **`262 144`** | **`0`** | **`6 919 / 25 088`** | — | **`47.52 tok/s`** (`temp=0`) / **`47.31 tok/s`** (`temp=0.7`, `+8.8%`) | 100% побитово идентичный greedy-вывод (`diff` пуст) |
+| `bench` (`256K` + `KV_GROW_MOE=1` + `SNAP_STRIDE=4` + `Iq3R`) | **`262 144`** | **`0`** | **`6 919 / 25 088`** (`13 598 МБ`) | **`640.6–648.8 (пик 763.7) tok/s`** (`pp 4096`) | **`94.6–95.9 (пик 100.9) tok/s`** (`tg 256`) | `+3.4% / +5.8%` пик prefill vs `627.4 (722.1)` |
+| `generate` (`256K`, реальный RU+Rust, `256 / 512 tok`) | **`262 144`** | **`0`** | **`6 919 / 25 088`** | **`165.9–175.9 tok/s`** (`84 tok`, `+27%`) | **`55.31 tok/s`** (`256t, temp=0`) / **`53.4–54.0 tok/s`** (`512t`) | Доля CPU-экспертов упала с `35.5–37.1%` до `26.5–28.4%`; `Iq3R` 100% побитово идентичен |
 
 > **Почему `q8/q8`, а не `turbo4` для `Qwen3.8-Flash-Next`:** `q8/q8` даёт `PPL = 2.9671` (эквивалентно `f16/f16`, 0% потерь качества), а при 12 QSA-слоях занимает всего `3 264 МБ` на полных `262 144` токенах. В сочетании с `STRATA_KV_GROW_MOE=1` KV стартует с `6 МБ` (`512` токенов) и растёт в VRAM по требованию без выгрузки в DDR3.
 
@@ -63,7 +64,7 @@
 
 ### Сборка прямо на целевом Xeon
 ```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release --features cuda
+RUSTFLAGS="-C target-cpu=native" cargo build --release
 install -m 755 target/release/rustingstrata ~/.local/bin/rustingstrata
 ```
 
@@ -102,6 +103,7 @@ ctx = 262144
 k = q8
 v = q8
 chunk = 1024
+cache-ram = 8192
 mtp = 3
 spec-type = suffix
 preserve-thinking = true
@@ -120,6 +122,7 @@ ctx = 32768
 k = q8
 v = q8
 chunk = 1024
+cache-ram = 8192
 mtp = 3
 spec-type = suffix
 preserve-thinking = true
@@ -142,6 +145,7 @@ Environment=CUDA_VISIBLE_DEVICES=0
 Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
 Environment=STRATA_KV_GROW_MOE=1
 Environment=STRATA_PRELOAD_PLE=1
+Environment=STRATA_CPU_REPACK_IQ3=1
 Environment=STRATA_PREFILL_PROTECT=0
 Environment=STRATA_ADAPT_EVERY=24
 Environment=STRATA_ADAPT_SWAPS=16
@@ -158,6 +162,7 @@ WantedBy=multi-user.target
 ### Ключевые env-переменные для гибридного `serve`
 - `STRATA_KV_GROW_MOE=1` — KV стартует с `512` позиций и растёт по требованию до `--ctx`, отдавая всё свободное место горячим MoE-экспертам в VRAM (на `sm_75` работает стабильно с `0 Xid` благодаря фиксу `deltanet_seq`).
 - `STRATA_PRELOAD_PLE=1` — на системах с достаточным объёмом ОЗУ (например 128 ГБ DDR3) один раз последовательно прогревает отдельный `26.8 ГБ` PLE/Engram-шард в page cache при старте, полностью исключая случайные NVMe page faults на новых токенах.
+- `STRATA_CPU_REPACK_IQ3=1` — перепаковывает `IQ3_XXS`/`IQ3_S` MoE-эксперты в 2 МБ hugepage-арену (`~22.4 GiB`, 100% bit-exact) после CUDA `cuMemHostRegister` для чистого AVX2 `vpshufb`-декода на CPU; в сочетании с `cache-ram = 8192` задействует свободную DDR3-память без риска OOM/swap.
 - `STRATA_PREFILL_PROTECT=0` — позволяет префиллу сразу перестраивать слоты экспертов под тематику/язык текущего диалога (по умолчанию в `serve` префилл ограничен перестановкой <=10% слотов, что замедляет переход между языками/кодом).
 - `STRATA_ADAPT_EVERY=24`, `STRATA_ADAPT_SWAPS=16` — плавная онлайн-адаптация горячих экспертов в процессе генерации.
 - `STRATA_CUDA_WAIT=spin|blocking|adaptive` — выбор политики ожидания CUDA-стрима (по умолчанию `spin`).

@@ -156,6 +156,75 @@ pub struct Weights<'a> {
     /// Heap storage of the PTQ1_0 tensors `repack_ptq1_0` put in `built`. Declared after `built`, so it is dropped
     /// after the tensors that point into it, and `clear_baked` does not touch it.
     repacked: Vec<Box<[u8]>>,
+    /// Optional 2 MB hugepage-backed 4-bit `vpshufb`-native CPU-only copy of `IQ3_XXS` / `IQ3_S` MoE expert tensors
+    /// (`STRATA_CPU_REPACK_IQ3=1`): initialized via `ensure_cpu_iq3` AFTER CUDA `cuMemHostRegister` completes
+    /// so hugepage allocation never contends with GPU DMA pinning, while GPU keeps reading compact GGUF bytes.
+    cpu_iq3: std::sync::OnceLock<Option<CpuIq3Arena>>,
+}
+
+struct CpuIq3Arena {
+    buf: memmap2::MmapMut,
+    /// `(layer, suffix) -> (byte_offset, byte_len, row_bytes, is_iq3s)`
+    entries: HashMap<(usize, &'static str), (usize, usize, usize, bool)>,
+}
+
+/// Bytes per 256-weight super-block in the bit-exact 4-bit `Iq3R` layout (`2 B f16 d` + `4 B` scales + `2 B` pad + `128 B` nibbles).
+pub const IQ3R_BLOCK_BYTES: usize = 136;
+
+/// Repack one 98-byte `IQ3_XXS` block (256 weights) into a 136-byte `Iq3R` block (100% bit-exact).
+pub fn repack_iq3xxs_block(src: &[u8], dst: &mut [u8]) {
+    use crate::quant::tables::{IQ3XXS_GRID, KSIGNS_IQ2XS};
+    dst[0] = src[0];
+    dst[1] = src[1];
+    dst[2..8].fill(0);
+    for ib in 0..8 {
+        let aux = u32::from_le_bytes(src[66 + 4 * ib..70 + 4 * ib].try_into().unwrap());
+        let sc = ((aux >> 28) & 0xF) as u8;
+        dst[2 + (ib >> 1)] |= sc << (4 * (ib & 1));
+        let v = u64::from_le_bytes(src[2 + 8 * ib..10 + 8 * ib].try_into().unwrap());
+        let mut codes = [0u8; 32];
+        for l in 0..4 {
+            let g_lo = IQ3XXS_GRID[((v >> (8 * (2 * l))) as u8) as usize].to_le_bytes();
+            let g_hi = IQ3XXS_GRID[((v >> (8 * (2 * l + 1))) as u8) as usize].to_le_bytes();
+            let sb = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+            for k in 0..4 {
+                codes[8 * l + k] = (g_lo[k] >> 3).min(7) | (((sb >> k) & 1) << 3);
+                codes[8 * l + 4 + k] = (g_hi[k] >> 3).min(7) | (((sb >> (4 + k)) & 1) << 3);
+            }
+        }
+        let out = &mut dst[8 + 16 * ib..8 + 16 * ib + 16];
+        for j in 0..16 {
+            out[j] = codes[j] | (codes[j + 16] << 4);
+        }
+    }
+}
+
+/// Repack one 110-byte `IQ3_S` block (256 weights) into a 136-byte `Iq3R` block (100% bit-exact).
+pub fn repack_iq3s_block(src: &[u8], dst: &mut [u8]) {
+    use crate::quant::tables::IQ3S_GRID;
+    dst[0] = src[0];
+    dst[1] = src[1];
+    dst[2..6].copy_from_slice(&src[106..110]);
+    dst[6] = 0;
+    dst[7] = 0;
+    for ib in 0..8 {
+        let v = u64::from_le_bytes(src[2 + 8 * ib..10 + 8 * ib].try_into().unwrap());
+        let hb = src[66 + ib] as usize;
+        let mut codes = [0u8; 32];
+        for l in 0..4 {
+            let g_lo = IQ3S_GRID[((v >> (8 * (2 * l))) as u8 as usize) | ((hb << (8 - 2 * l)) & 256)].to_le_bytes();
+            let g_hi = IQ3S_GRID[((v >> (8 * (2 * l + 1))) as u8 as usize) | ((hb << (7 - 2 * l)) & 256)].to_le_bytes();
+            let sb = src[74 + 4 * ib + l];
+            for k in 0..4 {
+                codes[8 * l + k] = (g_lo[k] >> 1) | (((sb >> k) & 1) << 3);
+                codes[8 * l + 4 + k] = (g_hi[k] >> 1) | (((sb >> (4 + k)) & 1) << 3);
+            }
+        }
+        let out = &mut dst[8 + 16 * ib..8 + 16 * ib + 16];
+        for j in 0..16 {
+            out[j] = codes[j] | (codes[j + 16] << 4);
+        }
+    }
 }
 
 impl<'a> Weights<'a> {
@@ -174,6 +243,7 @@ impl<'a> Weights<'a> {
             baked: HashMap::new(),
             lora_baked: std::collections::HashSet::new(),
             repacked: Vec::new(),
+            cpu_iq3: std::sync::OnceLock::new(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
         for il in 0..c.n_layer {
@@ -344,6 +414,90 @@ impl<'a> Weights<'a> {
             return Ok(t);
         }
         self.get(&format!("blk.{p}.{suffix}"))
+    }
+
+    /// Return `(repacked_bytes, row_bytes, is_iq3s)` if layer `il` tensor `suffix` was repacked for CPU AVX2.
+    #[inline]
+    pub fn cpu_iq3_tensor(&self, il: usize, suffix: &str) -> Option<(&[u8], usize, bool)> {
+        let a = self.cpu_iq3.get()?.as_ref()?;
+        let p = self.phys_layer.get(il).copied().unwrap_or(il);
+        let &(off, len, rb, is_s) = a.entries.get(&(il, suffix)).or_else(|| a.entries.get(&(p, suffix)))?;
+        Some((&a.buf[off..off + len], rb, is_s))
+    }
+
+    /// Opt-in (`STRATA_CPU_REPACK_IQ3=1`): build once a 2 MB hugepage-backed 4-bit `Iq3R` arena of `IQ3_XXS` / `IQ3_S`
+    /// MoE expert tensors for AVX2 CPU workers. Called AFTER CUDA `pin_host` / `cuMemHostRegister` so the hugepage
+    /// allocation never forces Linux direct memory compaction while pinning the model arena.
+    pub fn ensure_cpu_iq3(&self, n_layer: usize) {
+        if !cfg!(target_feature = "avx2")
+            || std::env::var_os("STRATA_SCALAR").is_some()
+            || std::env::var("STRATA_CPU_REPACK_IQ3").as_deref() != Ok("1")
+        {
+            return;
+        }
+        self.cpu_iq3.get_or_init(|| {
+            let t0 = std::time::Instant::now();
+            const SUFFIXES: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+            let mut plan: Vec<(usize, &'static str, usize, usize, usize, usize, bool)> = Vec::new();
+            let mut total = 0usize;
+            for il in 0..n_layer {
+                for &sfx in &SUFFIXES {
+                    let full = format!("blk.{il}.{sfx}");
+                    if self.lora_baked.contains(&full) { continue; }
+                    let Ok(t) = self.layer(il, sfx) else { continue };
+                    let is_s = match t.ty {
+                        GgmlType::IQ3XXS => false,
+                        GgmlType::IQ3S => true,
+                        _ => continue,
+                    };
+                    if t.cols == 0 || t.cols % 256 != 0 { continue; }
+                    let nblk = t.cols / 256;
+                    let rb = nblk * IQ3R_BLOCK_BYTES;
+                    let len = t.rows * rb;
+                    let off = total.next_multiple_of(64);
+                    plan.push((il, sfx, off, len, rb, t.rows * nblk, is_s));
+                    total = off + len;
+                }
+            }
+            if plan.is_empty() || total == 0 { return None; }
+            // Keep at least 12 GiB of available RAM headroom for OS, PLE page cache, and `--cache-ram`.
+            if let Some(avail) = crate::memory::available_ram() {
+                if (total as u64).saturating_add(12 << 30) > avail {
+                    crate::say!(
+                        "iq3 repack: needs {} MB + 12 GB headroom, only {} MB available; skipped (STRATA_CPU_REPACK_IQ3)",
+                        total >> 20, avail >> 20
+                    );
+                    return None;
+                }
+            }
+            let Ok(mut buf) = memmap2::MmapMut::map_anon(total) else {
+                crate::say!("iq3 repack: anonymous mmap of {} MB failed; skipped", total >> 20);
+                return None;
+            };
+            #[cfg(target_os = "linux")]
+            let _ = buf.advise(memmap2::Advice::HugePage);
+            let mut entries = HashMap::with_capacity(plan.len());
+            for &(il, sfx, off, len, rb, nblocks, is_s) in &plan {
+                let Ok(t) = self.layer(il, sfx) else { continue };
+                let src_bb = if is_s { 110 } else { 98 };
+                debug_assert_eq!(t.data.len(), nblocks * src_bb);
+                let dst = &mut buf[off..off + len];
+                const CHUNK_BLKS: usize = 512;
+                dst.par_chunks_mut(CHUNK_BLKS * IQ3R_BLOCK_BYTES)
+                    .zip(t.data.par_chunks(CHUNK_BLKS * src_bb))
+                    .for_each(|(d_ch, s_ch)| {
+                        for (db, sb) in d_ch.chunks_exact_mut(IQ3R_BLOCK_BYTES).zip(s_ch.chunks_exact(src_bb)) {
+                            if is_s { repack_iq3s_block(sb, db); } else { repack_iq3xxs_block(sb, db); }
+                        }
+                    });
+                entries.insert((il, sfx), (off, len, rb, is_s));
+            }
+            crate::say!(
+                "iq3 repack: repacked {} expert tensors ({} MB, hugepages) for AVX2 CPU in {:.1} s (STRATA_CPU_REPACK_IQ3)",
+                entries.len(), total >> 20, t0.elapsed().as_secs_f32()
+            );
+            Some(CpuIq3Arena { buf, entries })
+        });
     }
 
     /// Every PTQ1_0 tensor but the token embedding (a row lookup, never a matvec) as a PTQ1_0R heap copy for the CPU

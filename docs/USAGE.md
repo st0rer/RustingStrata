@@ -723,6 +723,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_WARMUP=0` | Skips the warm-up prefill of `serve`. |
 | `STRATA_PRELOAD` | `1` forces the background read of the model files, `0` turns it off. |
 | `STRATA_PRELOAD_PLE=1` | Reads a separate PLE n-gram table shard sequentially into the evictable OS page cache in the background when the model and the table fit in RAM with 4 GB to spare, so decode does not wait on the drive for table rows. |
+| `STRATA_CPU_REPACK_IQ3=1` | Opt-in on AVX2 hosts with spare RAM: repacks `IQ3_XXS` and `IQ3_S` MoE expert tensors into a 2 MB hugepage-backed 4-bit `Iq3R` arena (136 B / 256 weights, 100% bit-exact) after CUDA host-memory registration finishes, replacing scalar grid / `KSIGNS` lookups with pure-AVX2 `vpshufb` dots on CPU experts while the GPU keeps reading the compact original GGUF bytes. Skips automatically if fewer than 12 GB of available RAM headroom would remain. |
 | `STRATA_PLE_RANDOM=0` | Keeps the old rule for the n-gram table: `MADV_RANDOM` only when the model does not fit in RAM. By default the table always gets it (not with `STRATA_PRELOAD_PLE`), because each row fault read a read-ahead window and pushed the prompt's rows out of the page cache. |
 | `STRATA_PLE_AHEAD=0` | Does not read the n-gram table rows of a whole prompt ahead of its prefill chunks. By default a background thread pulls them into the page cache while the chunks run. |
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
