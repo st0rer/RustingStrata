@@ -1420,7 +1420,7 @@ QTYPES(DEF_DEQUANT)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
-        if constexpr (T == 30 && !P) { /* BF16 only: gemv_cfg_sk is the one source of rpw > 1 here */             \
+        if constexpr (T == 30 && !P) { /* BF16 only: gemv_cfg_sk is the one source of rpw > 1 here */       \
             if (rpw > 1) { /* split-K: rpw warps share a row, the block holds blockDim / 32 / rpw rows */        \
                 __shared__ float red[32];                                                                       \
                 int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
@@ -1481,7 +1481,7 @@ QTYPES(DEF_DEQUANT)
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
         if constexpr (T == 30 && !P) { /* BF16 split-K across nt=1..4 verify tokens (hc_down 320x10240) */       \
-            if (rpw > 1) {                                                                                      \
+            if (rpw > 1 && nt <= 4) {                                                                           \
                 __shared__ float red[32 * 4];                                                                   \
                 int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
                 int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
@@ -1539,11 +1539,19 @@ QTYPES(DEF_DEQUANT)
                 if (nt == 2) gemv_row<T, SBB, P, 2, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);        \
                 else if (nt == 3) gemv_row<T, SBB, P, 3, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
                 else if (nt == 4) gemv_row<T, SBB, P, 4, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else if (nt == 5) gemv_row<T, SBB, P, 5, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else if (nt == 6) gemv_row<T, SBB, P, 6, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else if (nt == 7) gemv_row<T, SBB, P, 7, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else if (nt == 8) gemv_row<T, SBB, P, 8, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
                 else gemv_row<T, SBB, P, 1, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);                \
             } else {                                                                                            \
                 if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);             \
                 else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
                 else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else if (nt == 5) gemv_row<T, SBB, P, 5>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else if (nt == 6) gemv_row<T, SBB, P, 6>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else if (nt == 7) gemv_row<T, SBB, P, 7>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else if (nt == 8) gemv_row<T, SBB, P, 8>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
                 else gemv_row<T, SBB, P, 1>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);                     \
             }                                                                                                   \
             return;                                                                                             \
@@ -1553,6 +1561,10 @@ QTYPES(DEF_DEQUANT)
         if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                   \
         else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
         else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 5) gemv_row<T, SBB, P, 5>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 6) gemv_row<T, SBB, P, 6>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 7) gemv_row<T, SBB, P, 7>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 8) gemv_row<T, SBB, P, 8>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
         else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                           \
     }
 FTYPES(DEF_FGEMV)
@@ -1674,6 +1686,10 @@ ITYPES(DEF_IGEMV)
                 if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);             \
                 else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
                 else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 5) gemv_row_qn<T, SBB, P, 5>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 6) gemv_row_qn<T, SBB, P, 6>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 7) gemv_row_qn<T, SBB, P, 7>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
+                else if (nt == 8) gemv_row_qn<T, SBB, P, 8>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);        \
                 else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, ys, row, cols, sc, GEMV_ACT);                     \
             }                                                                                                   \
         };                                                                                                      \
@@ -1699,6 +1715,10 @@ ITYPES(DEF_IGEMVN)
                 if (nt == 2) gemv_row_qn<T, SBB, P, 2>(wr, xs, xd, y, rows, row, cols, sc);                     \
                 else if (nt == 3) gemv_row_qn<T, SBB, P, 3>(wr, xs, xd, y, rows, row, cols, sc);                \
                 else if (nt == 4) gemv_row_qn<T, SBB, P, 4>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else if (nt == 5) gemv_row_qn<T, SBB, P, 5>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else if (nt == 6) gemv_row_qn<T, SBB, P, 6>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else if (nt == 7) gemv_row_qn<T, SBB, P, 7>(wr, xs, xd, y, rows, row, cols, sc);                \
+                else if (nt == 8) gemv_row_qn<T, SBB, P, 8>(wr, xs, xd, y, rows, row, cols, sc);                \
                 else gemv_row_qn<T, SBB, P, 1>(wr, xs, xd, y, rows, row, cols, sc);                             \
             }                                                                                                   \
         };                                                                                                      \

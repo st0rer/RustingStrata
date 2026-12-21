@@ -5408,10 +5408,13 @@ impl<'a> GpuModel<'a> {
             if let Some(ng) = self.ngram.as_mut() { ng.accept(&toks); }
             return Ok((toks, next, rw));
         }
-        let (draft, order) = match self.ngram.as_mut() {
+        let (mut draft, order) = match self.ngram.as_mut() {
             Some(ng) if room > 0 => ng.draft_with_order(t, room),
             _ => (Vec::new(), 0),
         };
+        // MTP verify runs one gemvn pass for up to 8 rows (t + 7 drafts); a longer suffix burst would read every
+        // dense matrix twice and lose more than the extra draft buys.
+        if draft.len() > 7 { draft.truncate(7); }
         // Only bypass MTP when suffix/ngram produces a high-confidence or longer burst; short/low-order hits
         // are better served by the neural MTP head.
         let use_suffix = !draft.is_empty() && (self.tail().mtp.is_none() || (draft.len() >= 3 && order >= 4) || draft.len() >= 4);

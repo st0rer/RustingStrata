@@ -1490,15 +1490,16 @@ impl Gpu {
     /// `gemvq`; with z = 2 also the matrix of `pair.2` rows at byte offset `pair.0` into the output at byte offset
     /// `pair.1` (token stride `pair.2`).
     fn gemvq_pair(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
-        // gemvn takes 4 inputs at most. A larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) runs 4 at
-        // a time; a part of a quantized x reads its rows and scales where the whole batch's layout put them.
-        if nt > 4 {
-            for t0 in (0..nt).step_by(4) {
+        // gemvn takes up to 8 inputs (one weight pass per verify round). Trellis weights keep the 4-row kernels; a
+        // larger batch (step_rows, Inkling 2's draft verify: up to 16 rows) is split into those parts.
+        let cap = if matches!(w.ty, GgmlType::TQ2T | GgmlType::TQK6 | GgmlType::TQK7) { 4 } else { 8 };
+        if nt > cap {
+            for t0 in (0..nt).step_by(cap) {
                 let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * y_stride) as u64);
                 // The second matrix writes at y + pair.1 with a token stride of its own row count.
                 let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { 0 };
                 let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
-                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(4), (pair.0, y2, pair.2, pair.3), z)?;
+                self.gemvq_part(w, xt, x_stride, xqt, xdo, yt, y_stride, (nt - t0).min(cap), (pair.0, y2, pair.2, pair.3), z)?;
             }
             return Ok(());
         }
@@ -1510,19 +1511,32 @@ impl Gpu {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let mut kb = [0u8; 40];
         let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = self.gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| self.gemv_cfg(w.ty, w.rows, w.cols, 1));
+        let (mut c, mut rpw) = if nt <= 4 {
+            self.gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| self.gemv_cfg(w.ty, w.rows, w.cols, 1))
+        } else {
+            self.gemv_cfg(w.ty, w.rows, w.cols, 1)
+        };
+        // A wide verify batch runs the plain BF16 kernel, which handles one row per warp; the 2-row-per-warp
+        // launch shape is only implemented by the split-K path (nt <= 4) and by the P variant.
+        if nt > 4 && w.ty == GgmlType::BF16 && rpw != 1 {
+            let wpb = if w.rows >= 4096 { 8 } else { 1 };
+            c = cfg((w.rows.div_ceil(wpb) as u32, 1), (32 * wpb) as u32, 0);
+            rpw = 1;
+        }
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
-        // Turing has 64 KB of opt-in shared memory, less than gemvn's nt cached x rows need for wide matrices
-        // (4 x 17408 columns is 77 KB). Run one token at a time there instead of failing the launch.
+        // Turing has 64 KB of opt-in shared memory, less than gemvn's cached x rows can need for wide matrices
+        // (for example 8 x 17408 columns). Keep the widest sub-batch that fits instead of dropping to one token.
         if xq == 0 && c.shared_mem_bytes > self.max_smem {
-            c.shared_mem_bytes = per;
-            for t in 0..nt {
-                let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
-                launch!(self, k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+            let fit = if per > 0 { (self.max_smem as usize / per as usize).clamp(1, nt) } else { nt };
+            if fit < nt {
+                for t0 in (0..nt).step_by(fit) {
+                    let (xt, yt) = (x + 4 * t0 as u64 * x_stride as u64, y + 4 * t0 as u64 * y_stride as u64);
+                    self.gemvq_part(w, xt, x_stride, 0, 0, yt, y_stride, (nt - t0).min(fit), pair, z)?;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         // One token: gemv, whose kernel has no nt branches (gemvn's nt = 4 path costs it registers).
         if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
