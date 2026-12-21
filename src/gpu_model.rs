@@ -1128,6 +1128,13 @@ pub struct GpuModel<'a> {
     pub cache: Option<ExpertCache>,
     /// Swap experts every this many tokens (0 = fixed placement).
     pub adapt_every: usize,
+    /// `STRATA_SETTLE_AFTER`: tokens of reply after which the cache is placed from the reply's own routing (0 = off).
+    settle_after: usize,
+    /// Most swaps of one `settle_reply` (`STRATA_SETTLE_SWAPS`, default 1024).
+    settle_swaps: usize,
+    /// Decoded tokens since the prompt (`adapt_experts` resets it).
+    decode_tokens: usize,
+    reply_settled: bool,
     /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
     pub adapt_swaps: usize,
     /// Position of the last `adapt`: the trigger compares against this instead of `count - nt`, so a rejected draft
@@ -2355,11 +2362,13 @@ impl<'a> GpuModel<'a> {
         let mtp = mtp_head;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let settle_after = std::env::var("STRATA_SETTLE_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let settle_swaps = std::env::var("STRATA_SETTLE_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, adapt_mark: usize::MAX, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, adapt_mark: usize::MAX, settle_after, settle_swaps, decode_tokens: 0, reply_settled: false, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(),
@@ -2373,6 +2382,8 @@ impl<'a> GpuModel<'a> {
         self.reply_base.clear();
         self.reply_mark = 0;
         self.reply_kept = false;
+        self.decode_tokens = 0;
+        self.reply_settled = false;
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
@@ -6428,6 +6439,13 @@ impl<'a> GpuModel<'a> {
             df.pend_ctx = nt;
         }
         self.after_experts(nt, self.pos)?;
+        if self.settle_after > 0 && !self.reply_settled {
+            self.decode_tokens += nt;
+            if self.decode_tokens >= self.settle_after {
+                self.reply_settled = true;
+                if let Some(c) = self.cache.as_mut() { c.settle_reply(self.m, &*self.gpu, self.settle_swaps)?; }
+            }
+        }
         if let Some(n) = self.next.as_mut() {
             n.adapt_every = self.adapt_every;
             n.adapt_swaps = self.adapt_swaps;

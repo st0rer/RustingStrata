@@ -167,6 +167,9 @@ pub struct ExpertCache {
     /// thousands of tokens for a reply's hundreds, and a profile made of prompts placed the prompt's experts while
     /// decode, the only phase that pays for a miss, routed elsewhere (issue #44).
     prompt: Vec<f32>,
+    /// Routing of the reply being decoded, [layer * n_expert + expert]: `settle_reply` places the cache from it
+    /// partway through a long reply, when the reply's own hot experts differ from the prompt's. Not saved.
+    reply: Vec<f32>,
     /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
     steady: f32,
     /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
@@ -403,7 +406,7 @@ impl ExpertCache {
         } else {
             vec![0.0; counts.len()]
         };
-        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, steady, profile, recorded: false, swaps: 0, mapped,
+        let mut cache = ExpertCache { pools, specs: pool_specs, margin, full: (0, 0), layers: out, n_expert: n, evict: None, counts, long, prompt, reply: vec![0.0; n_layers * n], steady, profile, recorded: false, swaps: 0, mapped,
             arena: arena.is_some() && !mapped, swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
             pinned_layer, pin_pool, pin_share, mtp_pinned: false, cold_prior, pending_layers: Vec::new() };
         if mapped { return Ok(cache); }
@@ -772,6 +775,7 @@ impl ExpertCache {
         for &e in ids {
             self.counts[il * self.n_expert + e as usize] += 1.0;
             self.long[il * self.n_expert + e as usize] += 1.0;
+            self.reply[il * self.n_expert + e as usize] += 1.0;
         }
     }
 
@@ -820,6 +824,31 @@ impl ExpertCache {
             if let Some(k) = kept { self.counts = k; }
         }
         self.prompt.fill(0.0);
+        Ok(())
+    }
+
+    /// Forget the reply's routing counts (a new prompt starts a new reply).
+    pub fn reset_reply(&mut self) { self.reply.fill(0.0); }
+
+    /// Partway through a reply: place the experts the reply itself routed to, in place of the prompt's placement.
+    /// Each layer's reply counts are scaled to `steady` so `swap` compares them with counts of the shape it expects;
+    /// the copies run beside the compute stream and publish through `poll_swaps`, as `adapt` does.
+    pub fn settle_reply(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        if self.mapped || self.profile.is_none() { return Ok(()); }
+        let n = self.n_expert;
+        let mut any = false;
+        for il in 0..self.layers.len() {
+            if self.layers[il].is_none() { continue; }
+            let r = il * n..(il + 1) * n;
+            let s: f32 = self.reply[r.clone()].iter().sum();
+            if s <= 0.0 { continue; }
+            any = true;
+            let k = self.steady / s;
+            for i in r { self.counts[i] = self.reply[i] * k; }
+        }
+        if !any { return Ok(()); }
+        self.finish_swaps(gpu)?;
+        self.swap(m, gpu, max_swaps)?;
         Ok(())
     }
 
