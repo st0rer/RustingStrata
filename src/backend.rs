@@ -430,6 +430,9 @@ pub trait Backend: Send {
     }
     /// out[r] = argmax of row r of x (`rows` rows of n floats), first index on ties.
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
+    /// Compute softmax probability of `out[0]` (written by `argmax_rows`) over row 0 of `x` (`n` floats)
+    /// and store its f32 bits into `out[1]`. Returns `Ok(true)` when supported on device.
+    fn argmax_maxprob(&self, _x: u64, _n: usize, _out: u64) -> anyhow::Result<bool> { Ok(false) }
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
     /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {

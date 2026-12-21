@@ -640,6 +640,68 @@ struct Shortlist {
     buf: Buf,
     ids: Vec<u32>,
     in_set: Vec<bool>,
+    q4_head: Option<GpuTensor>,
+}
+
+/// Optional 4-bit (`Q4_0`) requantization for MTP draft-only weights (`STRATA_MTP_Q4=proj|head|all|1`).
+/// Target model weights are never modified, so speculative verification remains 100% lossless.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtpQ4Mode {
+    Off,
+    Proj,
+    Head,
+    All,
+}
+
+impl MtpQ4Mode {
+    #[inline]
+    fn has_proj(self) -> bool { matches!(self, Self::Proj | Self::All) }
+    #[inline]
+    fn has_head(self) -> bool { matches!(self, Self::Head | Self::All) }
+}
+
+#[inline]
+fn mtp_q4_mode() -> MtpQ4Mode {
+    static MODE: std::sync::LazyLock<MtpQ4Mode> = std::sync::LazyLock::new(|| {
+        match std::env::var("STRATA_MTP_Q4").ok().as_deref().map(str::trim) {
+            Some("proj" | "PROJ") => MtpQ4Mode::Proj,
+            Some("head" | "HEAD") => MtpQ4Mode::Head,
+            Some("all" | "ALL" | "1" | "true" | "TRUE") => MtpQ4Mode::All,
+            _ => MtpQ4Mode::Off,
+        }
+    });
+    *MODE
+}
+
+#[inline]
+fn mtp_min_p() -> f32 {
+    static P: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_MTP_MIN_P")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.99))
+            .unwrap_or(0.0)
+    });
+    *P
+}
+
+fn requant_to_q4_0_bytes(t: &crate::weights::Tensor<'_>, row_ids: Option<&[u32]>) -> Vec<u8> {
+    use rayon::prelude::*;
+    let cols = t.cols;
+    debug_assert_eq!(cols % 32, 0);
+    let src_rb = t.row_bytes();
+    let dst_rb = GgmlType::Q4_0.row_bytes(cols as u64);
+    let n_rows = row_ids.map_or(t.rows, |ids| ids.len());
+    let mut dst = vec![0u8; n_rows * dst_rb];
+    dst.par_chunks_mut(dst_rb)
+        .enumerate()
+        .for_each_init(|| vec![0.0f32; cols], |row_f32, (i, out_row)| {
+            let r = row_ids.map_or(i, |ids| ids[i] as usize);
+            crate::quant::dequant_row(t.ty, &t.data[r * src_rb..(r + 1) * src_rb], row_f32);
+            crate::quant::quantize_q4_0_row(row_f32, out_row);
+        });
+    dst
 }
 
 /// The draft file's metadata sizes the DFlash buffers and the kernels write its tensors' outputs through raw
@@ -700,7 +762,7 @@ fn shortlist_compact_char_ok(ch: char) -> bool {
         || (0x2190..=0x22FF).contains(&cp)
 }
 
-fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
+fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>, build_q4_head: bool) -> anyhow::Result<Option<Shortlist>> {
     if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
     let c = &m.cfg;
     if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
@@ -775,7 +837,26 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
     let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
     gpu.put(&gpu_ids, &buf, 0)?;
-    Ok(Some(Shortlist { buf, ids, in_set }))
+    let q4_head = if build_q4_head {
+        match m.w.get("output.weight").or_else(|_| m.w.get("token_embd.weight")) {
+            Ok(t) if t.cols % 32 == 0
+                && !matches!(t.ty, GgmlType::Q4_0 | GgmlType::IQ4NL | GgmlType::IQ4XS | GgmlType::Q3K | GgmlType::IQ3S | GgmlType::Q2K | GgmlType::Q2_0) =>
+            {
+                let q4_bytes = requant_to_q4_0_bytes(&t, Some(&ids));
+                let orig_mb = (ids.len() * t.row_bytes()) as f64 / 1048576.0;
+                let q4_mb = q4_bytes.len() as f64 / 1048576.0;
+                let hbuf = gpu.alloc(q4_bytes.len())?;
+                gpu.htod(&q4_bytes, &hbuf, 0)?;
+                crate::say!("MTP Q4_0 head: {} shortlist rows ({:.1} MB contiguous Q4_0 vs {:.1} MB scattered {})",
+                    ids.len(), q4_mb, orig_mb, t.ty.name());
+                Some(GpuTensor::new(GgmlType::Q4_0, ids.len(), t.cols, hbuf).with_scale(t.scale))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(Some(Shortlist { buf, ids, in_set, q4_head }))
 }
 
 struct MtpHead {
@@ -1504,6 +1585,36 @@ impl<'a> GpuModel<'a> {
         } else {
             0
         };
+        let mtp_q4 = mtp_q4_mode();
+        let mtp_q4_stats = std::cell::RefCell::new((0usize, 0usize, 0usize));
+        let lt_mtp_q4 = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
+            if il >= c.n_layer && mtp_q4.has_proj() {
+                let t = m.w.layer(il, s)?;
+                if t.cols % 32 == 0
+                    && t.rows >= 64
+                    && matches!(
+                        t.ty,
+                        GgmlType::Q8_0 | GgmlType::Q8_1 | GgmlType::Q6K | GgmlType::Q5K
+                            | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F32
+                    )
+                {
+                    let q4_bytes = requant_to_q4_0_bytes(&t, None);
+                    let mut st = mtp_q4_stats.borrow_mut();
+                    st.0 += t.data.len();
+                    st.1 += q4_bytes.len();
+                    st.2 += 1;
+                    let qt = crate::weights::Tensor {
+                        ty: GgmlType::Q4_0,
+                        cols: t.cols,
+                        rows: t.rows,
+                        data: &q4_bytes,
+                        scale: t.scale,
+                    };
+                    return arena.upload(&*gpu, &qt);
+                }
+            }
+            lt(il, s)
+        };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
             let mixer = if kind == LayerKind::Delta {
                 Mixer::Delta {
@@ -1532,11 +1643,11 @@ impl<'a> GpuModel<'a> {
                 let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
                     && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
                 Mixer::Attn {
-                    q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
+                    q: lt_mtp_q4(il, "attn_q.weight")?, k: lt_mtp_q4(il, "attn_k.weight")?, v: lt_mtp_q4(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
                     kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
-                    o: lt(il, "attn_output.weight")?,
+                    o: lt_mtp_q4(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
                     vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
@@ -1553,13 +1664,13 @@ impl<'a> GpuModel<'a> {
             let ffn = if c.is_moe_layer(il) {
                 let shared = if m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
                     Some(Shared {
-                        gate_inp: lt(il, "ffn_gate_inp_shexp.weight").ok(), gate: lt(il, "ffn_gate_shexp.weight")?,
-                        up: lt(il, "ffn_up_shexp.weight")?, down: lt(il, "ffn_down_shexp.weight")?,
+                        gate_inp: lt(il, "ffn_gate_inp_shexp.weight").ok(), gate: lt_mtp_q4(il, "ffn_gate_shexp.weight")?,
+                        up: lt_mtp_q4(il, "ffn_up_shexp.weight")?, down: lt_mtp_q4(il, "ffn_down_shexp.weight")?,
                     })
                 } else { None };
                 Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
             } else {
-                Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
+                Ffn::Dense { gate: lt_mtp_q4(il, "ffn_gate.weight")?, up: lt_mtp_q4(il, "ffn_up.weight")?, down: lt_mtp_q4(il, "ffn_down.weight")? }
             };
             let hc = if c.hc_n > 0 { Some([hc_read(&format!("blk.{il}.hc_attn_"))?, hc_read(&format!("blk.{il}.hc_ffn_"))?]) } else { None };
             let mk = c.mhc_layer_kinds.get(il).copied().unwrap_or(0);
@@ -1662,7 +1773,7 @@ impl<'a> GpuModel<'a> {
                 } else { None };
                 // The DSpark markov bias spans the whole target vocab, so it cannot be added to shortlist-narrowed
                 // logits: with a markov head the shortlist stays off.
-                let short = if markov.is_some() { None } else { build_shortlist(m, &*gpu, output.as_ref())? };
+                let short = if markov.is_some() { None } else { build_shortlist(m, &*gpu, output.as_ref(), false)? };
                 let has_short = short.is_some();
                 let selector = if dc.selector_rank > 0 {
                     let pt = m.w.get("dflash.selector.pred_codebook.weight")?;
@@ -1810,11 +1921,18 @@ impl<'a> GpuModel<'a> {
                     use_short: std::cell::Cell::new(false),
                 })
             } else {
-                let short = build_shortlist(m, &*gpu, output.as_ref())?;
+                let short = build_shortlist(m, &*gpu, output.as_ref(), mtp_q4.has_head())?;
                 let has_short = short.is_some();
+                let layer = load_layer(il, LayerKind::Attn)?;
+                let eh_proj = Some(lt_mtp_q4(il, "nextn.eh_proj.weight")?);
+                let (orig_b, q4_b, q4_cnt) = *mtp_q4_stats.borrow();
+                if q4_cnt > 0 {
+                    crate::say!("MTP Q4_0 proj: {q4_cnt} tensors {:.1} MB -> {:.1} MB (saved {:.1} MB VRAM)",
+                        orig_b as f64 / 1048576.0, q4_b as f64 / 1048576.0, (orig_b.saturating_sub(q4_b)) as f64 / 1048576.0);
+                }
                 Some(MtpHead {
-                    layer: load_layer(il, LayerKind::Attn)?,
-                    eh_proj: Some(lt(il, "nextn.eh_proj.weight")?),
+                    layer,
+                    eh_proj,
                     enorm: lt(il, "nextn.enorm.weight")?,
                     hnorm: lt(il, "nextn.hnorm.weight")?,
                     head_norm: if c.hc_n > 0 { None } else { Some(lt(il, "nextn.shared_head_norm.weight")?) },
@@ -4409,7 +4527,7 @@ impl<'a> GpuModel<'a> {
     /// MTP draft: logits for the token after `token`, from hidden state `row` of the last `step` or `verify` (the
     /// position that predicted `token`). Mirrors `Model::mtp_step`; the draft head keeps its own position and KV cache.
     pub fn mtp_draft(&mut self, token: u32, row: usize) -> anyhow::Result<Vec<f32>> {
-        self.mtp_run_inner(&[token], self.row_ptr(row), true, false)?;
+        self.mtp_run_inner(&[token], self.row_ptr(row), true, false, false)?;
         let t = self.tail();
         Ok(t.gpu.get::<f32>(&t.logits, 0, self.m.cfg.n_vocab)?)
     }
@@ -5147,30 +5265,57 @@ impl<'a> GpuModel<'a> {
         } else {
             k
         };
+        let min_p = mtp_min_p();
+        let check_p = min_p > 0.0 && self.tail().gpu.name() == "cuda";
         let mut toks = vec![t];
         let mut hid = self.row_ptr(row + 1 - nf);
         let (mut draft_ns_total, mut draft_calls) = (0.0f64, 0usize);
         for i in 0..k_eff {
             let draft_t0 = cost_on.then(std::time::Instant::now);
-            let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
+            let (d, prob) = if i == 0 {
+                self.mtp_run_prob(&first, hid, true, check_p)?
+            } else {
+                self.mtp_run_prob(&toks[i..=i], hid, true, check_p)?
+            };
             if let Some(t0) = draft_t0 {
                 draft_ns_total += t0.elapsed().as_nanos() as f64;
                 draft_calls += 1;
             }
+            if check_p && prob < min_p {
+                break;
+            }
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
+        }
+        let k_actual = toks.len() - 1;
+        if k_actual == 0 {
+            let h = self.tail_mut().mtp.as_mut().unwrap();
+            h.pos = hp + 1;
+            h.pend.clear();
+            let plain_t0 = cost_on.then(std::time::Instant::now);
+            let next = if smp.temp <= 0.0 {
+                self.step_greedy(t)?
+            } else {
+                self.step_sampled(t, smp)?
+            };
+            if let Some(t0) = plain_t0 {
+                let plain_dt = t0.elapsed().as_nanos() as f64;
+                let hm = self.tail_mut().mtp.as_mut().unwrap();
+                hm.plain_ns = ema_ns(hm.plain_ns, plain_dt);
+            }
+            return Ok((vec![t], next, 0));
         }
         let start = self.pos;
         let verify_t0 = cost_on.then(std::time::Instant::now);
         let (n, next) = if smp.temp <= 0.0 {
-            self.verify_greedy(&toks, |am| (0..k_eff).take_while(|&i| am[i] == toks[i + 1]).count())?
+            self.verify_greedy(&toks, |am| (0..k_actual).take_while(|&i| am[i] == toks[i + 1]).count())?
         } else {
             self.verify_spec_sampled(&toks, smp)?
         };
         let verify_dt = verify_t0.map(|t0| t0.elapsed().as_nanos() as f64);
-        self.drafts.0 += k_eff;
+        self.drafts.0 += k_actual;
         self.drafts.1 += n;
-        if n < k_eff { self.rollback(start, n + 1)?; }
+        if n < k_actual { self.rollback(start, n + 1)?; }
         // Draft head entries past t were made from draft hidden states: the next call redoes them from main rows.
         let h = self.tail_mut().mtp.as_mut().unwrap();
         h.pos = hp + 1;
@@ -5179,9 +5324,9 @@ impl<'a> GpuModel<'a> {
         if let Some(vdt) = verify_dt {
             if draft_calls > 0 { h.draft_ns = ema_ns(h.draft_ns, draft_ns_total / draft_calls as f64); }
             h.verify_ns = ema_ns(h.verify_ns, vdt);
-            h.verify_rows = if h.verify_rows > 0.0 { 0.8 * h.verify_rows + 0.2 * (k_eff + 1) as f64 } else { (k_eff + 1) as f64 };
-            if let Some(slot) = h.verify_ns_w.get_mut(k_eff) { *slot = ema_ns(*slot, vdt); }
-            h.accept_ema = 0.8 * h.accept_ema + 0.2 * sigma_sample(n, k_eff);
+            h.verify_rows = if h.verify_rows > 0.0 { 0.8 * h.verify_rows + 0.2 * (k_actual + 1) as f64 } else { (k_actual + 1) as f64 };
+            if let Some(slot) = h.verify_ns_w.get_mut(k_actual) { *slot = ema_ns(*slot, vdt); }
+            h.accept_ema = 0.8 * h.accept_ema + 0.2 * sigma_sample(n, k_actual);
         }
         if adaptive && n == 0
             && adaptive_pause_after_miss(hits12, hits6, partially_resident, is_eagle)
@@ -5383,11 +5528,15 @@ impl<'a> GpuModel<'a> {
     /// Draft head on `tokens` with hidden states at `hid` (rows of n_embd), as one batch at the next draft positions;
     /// returns the argmax of the last token's logits (left in `logits` row 0), or 0 when `head` = false skips the head.
     fn mtp_run(&mut self, tokens: &[u32], hid: u64, head: bool) -> anyhow::Result<u32> {
-        self.mtp_run_inner(tokens, hid, head, true)
+        Ok(self.mtp_run_inner(tokens, hid, head, true, false)?.0)
     }
 
-    fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool) -> anyhow::Result<u32> {
-        if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short); }
+    fn mtp_run_prob(&mut self, tokens: &[u32], hid: u64, head: bool, want_prob: bool) -> anyhow::Result<(u32, f32)> {
+        self.mtp_run_inner(tokens, hid, head, true, want_prob)
+    }
+
+    fn mtp_run_inner(&mut self, tokens: &[u32], hid: u64, head: bool, allow_short: bool, want_prob: bool) -> anyhow::Result<(u32, f32)> {
+        if self.next.is_some() { return self.tail_mut().mtp_run_inner(tokens, hid, head, allow_short, want_prob); }
         let nt = tokens.len();
         // The head's KV grows with the slot's (#150).
         let upto = self.mtp.as_ref().map_or(0, |h| h.pos) + nt;
@@ -5397,6 +5546,7 @@ impl<'a> GpuModel<'a> {
         if h.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         let fast = h.eagle.is_some() || (self.cache.as_ref().is_some_and(|c| c.fully_resident() || c.mtp_pinned()) && self.gpu.moe_mailbox_optional());
         let short_on = head && allow_short && h.eagle.is_none() && h.short.is_some() && h.use_short.get();
+        let want_prob = want_prob && head && self.gpu.name() == "cuda";
         let seq = match h.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 };
         let h_pos = h.pos;
         let ne = c.n_embd;
@@ -5411,15 +5561,31 @@ impl<'a> GpuModel<'a> {
         put_i32_pairs(&**g, &h.step_buf, nt, |t| [(h_pos + t) as i32, seq as i32])?;
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
-        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
-        let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !fast { g.sync()?; } 0 };
-        if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
+        let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on, want_prob).hash(&mut s); s.finish() | 1 << 63 };
+        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on, want_prob))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on, want_prob)?; }
+        let (mut d, mut prob) = if head && want_prob {
+            let pair = g.get::<i32>(&self.amax, 0, 2)?;
+            (pair[0] as u32, f32::from_bits(pair[1] as u32))
+        } else if head {
+            (g.get::<i32>(&self.amax, 0, 1)?[0] as u32, 1.0f32)
+        } else {
+            if !fast { g.sync()?; }
+            (0, 1.0f32)
+        };
+        if self.finish(nt, gq, Some((hid, head, short_on, want_prob)))? && head {
+            if want_prob {
+                let pair = self.gpu.get::<i32>(&self.amax, 0, 2)?;
+                d = pair[0] as u32;
+                prob = f32::from_bits(pair[1] as u32);
+            } else {
+                d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32;
+            }
+        }
         let h = self.mtp.as_mut().unwrap();
         h.pos += nt;
         if let Some(eg) = &h.eagle {
             if head { d = eg.cfg.d2t.get(d as usize).copied().unwrap_or(d as i32) as u32; }
-            return Ok(d);
+            return Ok((d, prob));
         }
         if short_on { d = h.short.as_ref().unwrap().ids.get(d as usize).copied().unwrap_or(d); }
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
@@ -5435,14 +5601,14 @@ impl<'a> GpuModel<'a> {
             debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
             cache.record(c.n_layer, &self.route_ids);
         }
-        Ok(d)
+        Ok((d, prob))
     }
 
     /// After a forward and its wait: while a MoE combine gave up waiting for the CPU worker (which may be reading
     /// experts from a cold drive; one GPU submission must not outlast the driver's job timeout), wait for the worker
     /// and run the rest of the forward from that combine. `mtp`: the draft head's forward (`mtp_run`'s hid, head)
     /// instead of the model's. Returns whether anything ran again.
-    fn finish(&self, nt: usize, gq: i32, mtp: Option<(u64, bool, bool)>) -> anyhow::Result<bool> {
+    fn finish(&self, nt: usize, gq: i32, mtp: Option<(u64, bool, bool, bool)>) -> anyhow::Result<bool> {
         let mut again = false;
         let mut last = None;
         while self.gpu.stalled() {
@@ -5454,7 +5620,7 @@ impl<'a> GpuModel<'a> {
             last = Some(il);
             w.wait_done(il)?;
             match mtp {
-                Some((hid, head, short_on)) => self.mtp_forward(hid, nt, head, gq, true, short_on)?,
+                Some((hid, head, short_on, want_prob)) => self.mtp_forward(hid, nt, head, gq, true, short_on, want_prob)?,
                 None => self.forward(nt, gq, Some(il))?,
             }
             self.gpu.sync()?;
@@ -5465,7 +5631,7 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Enqueue the draft head (see `mtp_run`).
-    fn mtp_forward(&self, hid: u64, nt: usize, head: bool, gq: i32, resume: bool, short_on: bool) -> anyhow::Result<()> {
+    fn mtp_forward(&self, hid: u64, nt: usize, head: bool, gq: i32, resume: bool, short_on: bool, want_prob: bool) -> anyhow::Result<()> {
         let (c, g, h) = (&self.m.cfg, &self.gpu, self.mtp.as_ref().unwrap());
         if let Some(eg) = &h.eagle {
             let ec = &eg.cfg;
@@ -5509,6 +5675,7 @@ impl<'a> GpuModel<'a> {
                 g.rms_norm(x + 4 * ((nt - 1) * ne) as u64, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
                 g.gemv(&eg.output, hp, self.logits.addr())?;
                 g.argmax_rows(self.logits.addr(), ec.draft_vocab, 1, self.amax.addr())?;
+                if want_prob { g.argmax_maxprob(self.logits.addr(), ec.draft_vocab, self.amax.addr())?; }
             }
             return Ok(());
         }
@@ -5547,15 +5714,24 @@ impl<'a> GpuModel<'a> {
                     // hc_read leaves the head input in hp and its quantization in hq, as the full-vocabulary path reads them.
                     Some(hr) => {
                         self.hc_read(hr, last, 1, &self.hc_at(), None)?;
-                        g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
+                        if let Some(qh) = &sl.q4_head {
+                            g.gemvq(qh, hp, ne, self.bufs["hq"].addr(), self.logits.addr(), sl.ids.len(), 1)?;
+                        } else {
+                            g.gemv_rows_n(self.output.as_ref().unwrap(), hp, ne, self.bufs["hq"].addr(), sl.buf.addr(), sl.ids.len(), self.logits.addr(), 1)?;
+                        }
                     }
                     None => {
                         g.rms_norm(last, 0, h.head_norm.as_ref().unwrap().ptr, hp, 0, ne, 1, eps)?;
                         self.dense_head(hp, 1)?; // the shared head of a dense rotated file reads H(s·h)
-                        g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                        if let Some(qh) = &sl.q4_head {
+                            g.gemv(qh, hp, self.logits.addr())?;
+                        } else {
+                            g.gemv_rows(self.output.as_ref().unwrap(), hp, sl.buf.addr(), sl.ids.len(), self.logits.addr())?;
+                        }
                     }
                 }
                 g.argmax_rows(self.logits.addr(), sl.ids.len(), 1, self.amax.addr())?;
+                if want_prob { g.argmax_maxprob(self.logits.addr(), sl.ids.len(), self.amax.addr())?; }
             } else {
                 match &h.hc_head {
                     Some(hr) => {
@@ -5569,6 +5745,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
                 g.argmax_rows(self.logits.addr(), c.n_vocab, 1, self.amax.addr())?;
+                if want_prob { g.argmax_maxprob(self.logits.addr(), c.n_vocab, self.amax.addr())?; }
             }
         }
         Ok(())

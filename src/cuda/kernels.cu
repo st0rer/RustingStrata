@@ -1222,6 +1222,38 @@ template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the head
         lo = lut16h(w.x, sh, IQ4NL_T); hi = lut16h(w.y, sh, IQ4NL_T);
     }
 };
+template <> struct QR<2> {  // Q4_0, 8 blocks of 18 (2-byte aligned): split load + decode for multi-row gemv/moe_gemv
+    static constexpr bool SPLIT = true;
+    u32 d;
+    uint2 qv;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* b = p + 18 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        d = ld16_cs(b);
+        qv = ld8a2(b + 2 + (r & 15));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        int sh = ((sub & 3) * 8) < 16 ? 0 : 4;
+        dd = h2f((u16)d);
+        u32 a = (qv.x >> sh) & 0x0F0F0F0Fu, c = (qv.y >> sh) & 0x0F0F0F0Fu;
+        lo = (int)__vsub4(a, 0x08080808u); hi = (int)__vsub4(c, 0x08080808u);
+    }
+};
+template <> struct QR<42> {  // Q2_0, 4 blocks of 18 (2-byte aligned): split load + decode for multi-row moe_gemv
+    static constexpr bool SPLIT = true;
+    u32 d, q;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* b = p + 18 * (sub >> 3);
+        d = ld16_cs(b);
+        q = ld16_cs(b + 2 + 2 * (sub & 7));
+    }
+    __device__ __forceinline__ void dec(int, int& lo, int& hi, float& dd, float&) const {
+        dd = h2f((u16)d);
+        u32 a = (q & 3) | ((q << 6) & 0x300) | ((q << 12) & 0x30000) | ((q << 18) & 0x3000000), c = q >> 8;
+        c = (c & 3) | ((c << 6) & 0x300) | ((c << 12) & 0x30000) | ((c << 18) & 0x3000000);
+        lo = (int)__vsub4(a, 0x01010101u); hi = (int)__vsub4(c, 0x01010101u);
+    }
+};
 
 // gemv_row_q over NR rows of one warp at once (rows row, row + nw, ...; weights rowb bytes apart): every row's loads
 // of a super-block go out before any of them is used, so a warp keeps NR rows of reads in flight instead of one. A
@@ -1547,7 +1579,7 @@ FTYPES(DEF_FGEMV)
         /* Called once with the global xq and once with the shared sx, never with a pointer chosen between them: */ \
         /* that would be a generic pointer, read with flat loads on HIP. */                                     \
         auto run = [&](const signed char* xs, const float* xd) {                                                \
-            if (STRATA_HIP ? QR<T>::SPLIT : T == 143) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
+            if (STRATA_HIP ? QR<T>::SPLIT : (T == 143 || T == 2 || T == 42)) {  /* as moe_gemv: a warp's rows read together (PTQ1_0 on CUDA: 23.9 -> 25.0 tok/s) */ \
                 for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(w + row * rb, rb, nw, xs, xd, y, row, cols, sc, GEMV_ACT); \
             }                                                                                                   \
@@ -1569,7 +1601,7 @@ FTYPES(DEF_FGEMV)
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             /* CUDA keeps 1-row for LUT-in-smem types (IQ2_S/IQ3_XXS regressed with global LUT); IQ4_NL (T=20) uses constant reg LUT and wins -10.1%. */ \
-            if ((STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) || (!STRATA_HIP && T == 20)) {               \
+            if ((STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) || (!STRATA_HIP && (T == 20 || T == 2 || T == 42))) {               \
                 if (STRATA_HIP) {                                                                               \
                     for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
                 }                                                                                               \
@@ -3280,6 +3312,30 @@ extern "C" __global__ void argmax_rows(const int2* part, int n, int* out) {
     float b = __int_as_float(p.x); int bi = p.y;
     amax_reduce(b, bi, n);
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
+}
+
+// Single-block softmax max-probability for row 0 of `x` (n floats), given `out[0]` from `argmax_rows`.
+// Writes f32 bits of `1.0f / sum_i expf(x[i] - x[out[0]])` into `out[1]` (CUDA Graph safe).
+extern "C" __global__ void __launch_bounds__(512) argmax_maxprob(const float* x, int n, int* out) {
+    int best = out[0];
+    float m = (best >= 0 && best < n) ? x[best] : 0.0f;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        sum += __expf(x[i] - m);
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    __shared__ float s[16];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (lane == 0) s[w] = sum;
+    __syncthreads();
+    if (w == 0) {
+        float v = lane < (blockDim.x >> 5) ? s[lane] : 0.0f;
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+        if (lane == 0) {
+            float p = (v > 0.0f) ? (1.0f / v) : 0.0f;
+            out[1] = __float_as_int(p);
+        }
+    }
 }
 
 // Total-order key matching Rust `f32::total_cmp` across all IEEE-754 bit patterns (including NaN and -0.0/+0.0).

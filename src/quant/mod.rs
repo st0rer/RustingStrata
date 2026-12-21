@@ -618,6 +618,32 @@ fn unpack_q4<const HIGH: bool, const OFFSET: bool>(
     }
 }
 
+/// Quantize a slice of `f32` values (length a multiple of 32) into GGML `Q4_0` blocks (18 bytes per 32 values:
+/// `f16 d` + 16 packed low/high nibble bytes where `(nibble - 8) * d` reconstructs each element).
+pub fn quantize_q4_0_row(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() % 32, 0);
+    debug_assert_eq!(dst.len(), (src.len() / 32) * 18);
+    for (chunk, blk) in src.chunks_exact(32).zip(dst.chunks_exact_mut(18)) {
+        let mut amax = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in chunk {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+                max_v = v;
+            }
+        }
+        let d = max_v / -8.0f32;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for j in 0..16 {
+            let q0 = ((chunk[j] * id + 8.5) as i32).clamp(0, 15) as u8;
+            let q1 = ((chunk[j + 16] * id + 8.5) as i32).clamp(0, 15) as u8;
+            blk[2 + j] = q0 | (q1 << 4);
+        }
+    }
+}
+
 pub(crate) fn unpack_q4_0(b: &[u8], emit: impl FnMut(usize, i16, f32, f32)) {
     unpack_q4::<false, false>(b, emit);
 }
@@ -966,5 +992,36 @@ mod tests {
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&w), 32).is_none());
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 48]), 48).is_none());
         assert!(bf16_to_mxfp8_exact(&bf16_bytes(&[1.0; 96]), 64).is_none());
+    }
+
+    #[test]
+    fn q4_0_quantize_roundtrip() {
+        let mut src = vec![0.0f32; 96];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = if i < 32 {
+                0.0
+            } else if i < 64 {
+                ((i as f32) - 48.0) * 0.125
+            } else {
+                (((i * 37) % 101) as f32 - 50.0) * 0.03
+            };
+        }
+        let mut q4 = vec![0u8; Q4_0.row_bytes(96)];
+        quantize_q4_0_row(&src, &mut q4);
+        let mut out = vec![0.0f32; 96];
+        dequant_row(Q4_0, &q4, &mut out);
+        assert!(out[..32].iter().all(|&x| x == 0.0));
+        for i in 32..96 {
+            let blk_max = src[(i / 32) * 32..(i / 32 + 1) * 32]
+                .iter()
+                .fold(0.0f32, |m, &x| m.max(x.abs()));
+            let tol = blk_max / 7.5 + 1e-3;
+            assert!(
+                (out[i] - src[i]).abs() <= tol,
+                "idx {i}: src={} out={} tol={tol}",
+                src[i],
+                out[i]
+            );
+        }
     }
 }
