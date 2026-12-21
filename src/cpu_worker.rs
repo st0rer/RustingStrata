@@ -102,6 +102,8 @@ impl Mailbox {
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
+    /// True when the mailbox lives in write-combining memory (Vulkan BAR), false on WB pinned RAM (CUDA).
+    wc: bool,
     /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
     pub dev: u64,
     pub layout: Mailbox,
@@ -121,6 +123,7 @@ impl CpuWorker {
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
+        let wc = gpu.name() != "cuda";
 
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
@@ -177,17 +180,21 @@ impl CpuWorker {
                     };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
                     if r != seq { continue; }
-                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
-                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
-                    fence(Ordering::SeqCst);
+                    // On write-combining memory (Vulkan BAR), loads are weakly ordered so an mfence (SeqCst) is
+                    // required after REQ; on WB pinned RAM (CUDA), Acquire orders all subsequent reads under x86 TSO.
+                    if wc { fence(Ordering::SeqCst); } else { fence(Ordering::Acquire); }
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     let nt = (rd(NTOK) as usize).clamp(1, TMAX);
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
-                    // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
-                    // uncached read (~130 us for one activation).
-                    route_words.resize((3 * kt).next_multiple_of(4), 0);
-                    unsafe { read_wc(at(IDS), &mut route_words) };
+                    // Bulk streaming reads on WC BAR; direct WB memcpy on CUDA pinned RAM.
+                    let rlen = if wc { (3 * kt).next_multiple_of(4) } else { 3 * kt };
+                    route_words.resize(rlen, 0);
+                    if wc {
+                        unsafe { read_wc(at(IDS), &mut route_words) };
+                    } else {
+                        unsafe { std::ptr::copy_nonoverlapping(at(IDS), route_words.as_mut_ptr(), 3 * kt) };
+                    }
                     let v = &route_words;
                     let keep = tail_select(v, kt, k);
                     // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
@@ -217,8 +224,12 @@ impl CpuWorker {
                             let (sel, any) = cpu_picks(v, kt, k, t, &keep);
                             if sel.is_empty() { if any { zero(t) } continue; }
                             if multi_hs.len() <= active { multi_hs.push(vec![0.0; n]); }
-                            unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
-                            for (dst, &word) in multi_hs[active].iter_mut().zip(&hidden_words) { *dst = f32::from_bits(word); }
+                            if wc {
+                                unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
+                                for (dst, &word) in multi_hs[active].iter_mut().zip(&hidden_words) { *dst = f32::from_bits(word); }
+                            } else {
+                                unsafe { std::ptr::copy_nonoverlapping(at(lay.h + t * n) as *const f32, multi_hs[active].as_mut_ptr(), n) };
+                            }
                             multi_sels.push(sel);
                             multi_rows.push(t);
                             active += 1;
@@ -243,8 +254,12 @@ impl CpuWorker {
                             // Every CPU pick dropped: the combine still adds the result.
                             if (0..k).any(|j| v[2 * kt + j] as i32 == -1) { zero(0) }
                         } else {
-                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
-                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            if wc {
+                                unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                                for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            } else {
+                                unsafe { std::ptr::copy_nonoverlapping(at(lay.h) as *const f32, hidden.as_mut_ptr(), n) };
+                            }
                             let owned;
                             let y = if fused[il] {
                                 decode_scratch.run(m, il, &hidden, &selected)
@@ -255,10 +270,9 @@ impl CpuWorker {
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
-                    // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
-                    // mailbox through the BAR): y before DONE, and DONE out now.
+                    // Order y before DONE (Release on WB RAM, SeqCst on WC BAR), and flush DONE out immediately.
                     if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
-                    fence(Ordering::SeqCst);
+                    if wc { fence(Ordering::SeqCst); } else { fence(Ordering::Release); }
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -266,7 +280,7 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, wc, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -292,7 +306,7 @@ impl CpuWorker {
         let b = il * self.layout.stride;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
-        let words = (3 * k).next_multiple_of(4);
+        let words = if self.wc { (3 * k).next_multiple_of(4) } else { 3 * k };
         let mut stack_raw = [0u32; 128];
         let v: &mut [u32] = if words <= stack_raw.len() {
             &mut stack_raw[..words]
@@ -300,7 +314,11 @@ impl CpuWorker {
             raw.resize(words, 0);
             &mut raw[..words]
         };
-        unsafe { read_wc((self.host as *const u32).add(b + IDS), v) };
+        if self.wc {
+            unsafe { read_wc((self.host as *const u32).add(b + IDS), v) };
+        } else {
+            unsafe { std::ptr::copy_nonoverlapping((self.host as *const u32).add(b + IDS), v.as_mut_ptr(), 3 * k) };
+        }
         ids_out.clear();
         ids_out.reserve(k);
         let mut misses = 0usize;

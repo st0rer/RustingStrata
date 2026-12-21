@@ -1193,6 +1193,21 @@ template <> struct QR<14> {  // Q6_K: ld8a2's three words for ql and for qh, the
         lo = (int)__vsub4(a, 0x20202020u); hi = (int)__vsub4(c, 0x20202020u);
     }
 };
+template <> struct QR<20> {  // IQ4_NL, 8 blocks of 18 (2-byte aligned): split load + decode for multi-row moe_gemv
+    static constexpr bool SPLIT = true;
+    u32 d; uint2 qv;
+    __device__ __forceinline__ void load(const u8* p, int sub) {
+        const u8* b = p + 18 * (sub >> 2);
+        int r = (sub & 3) * 8;
+        d = ld16_cs(b);
+        qv = ld8a2(b + 2 + (r & 15));
+    }
+    __device__ __forceinline__ void dec(int sub, int& lo, int& hi, float& dd, float&) const {
+        u32 sh = ((sub & 3) * 8) < 16 ? 0 : 4;
+        dd = h2f((u16)d);
+        lo = lut16h(qv.x, sh, IQ4NL_T); hi = lut16h(qv.y, sh, IQ4NL_T);
+    }
+};
 template <> struct QR<23> {  // IQ4_XS: QI<23>::get's two 8-byte loads, the header and the lane's quants
     static constexpr bool SPLIT = true;
     uint2 hd, w;
@@ -1402,6 +1417,13 @@ QTYPES(DEF_DEQUANT)
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             tq_rows<T, SBB, P>(w, x, y, blockIdx.x * blockDim.x / 32 * max(rpw, 1), rows, cols, rpw, 0, 0, sc, silu_out); \
+        } else if constexpr (T == 30 && P) {                                                                    \
+            int r = row * max(rpw, 1), nr = min(max(rpw, 1), rows - r);                                         \
+            if (nr <= 0) return;                                                                                \
+            size_t rb = ROWB(cols, SBB);                                                                        \
+            const u8* wr = w + (size_t)r * rb;                                                                  \
+            if (rpw == 2) gemv_row<T, SBB, P, 1, 2>(wr, x, y, r, cols, 0, 0, sc, nr, rb, silu_out);             \
+            else gemv_row<T, SBB, P, 1, 1>(wr, x, y, r, cols, 0, 0, sc, 1, 0, silu_out);                        \
         } else if (row < rows) gemv_row<T, SBB, P>(w + row * ROWB(cols, SBB), x, y, row, cols, 0, 0, sc, 1, 0, silu_out); \
     }                                                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
@@ -1419,26 +1441,45 @@ QTYPES(DEF_DEQUANT)
                              y + (size_t)k * rows, row, cols);                                                   \
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
-                                            int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
+                                            int rpw, int nt, const signed char* act, long long w2, long long y2, int rows2, \
                                             float sc1, float sc2, long long GEMV_ACT_PARAM) {                   \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
+        bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             int r0 = blockIdx.x * blockDim.x / 32 * max(rpw, 1);                                                \
-            if (nt == 2) tq_rows<T, SBB, P, 2>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                       \
-            else if (nt == 3) tq_rows<T, SBB, P, 3>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                  \
-            else if (nt == 4) tq_rows<T, SBB, P, 4>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                  \
-            else tq_rows<T, SBB, P, 1>(w, x, y, r0, rows, cols, rpw, xs, ys, sc);                               \
+            if (nt == 2) tq_rows<T, SBB, P, 2>(w, x, y, r0, rows, cols, rpw, xs, ys, sc, silu_out);             \
+            else if (nt == 3) tq_rows<T, SBB, P, 3>(w, x, y, r0, rows, cols, rpw, xs, ys, sc, silu_out);        \
+            else if (nt == 4) tq_rows<T, SBB, P, 4>(w, x, y, r0, rows, cols, rpw, xs, ys, sc, silu_out);        \
+            else tq_rows<T, SBB, P, 1>(w, x, y, r0, rows, cols, rpw, xs, ys, sc, silu_out);                     \
+            return;                                                                                             \
+        }                                                                                                       \
+        if constexpr (T == 30 && P) {                                                                           \
+            int r = row * max(rpw, 1), nr = min(max(rpw, 1), rows - r);                                         \
+            if (nr <= 0) return;                                                                                \
+            size_t rb = ROWB(cols, SBB);                                                                        \
+            const u8* wr = w + (size_t)r * rb;                                                                  \
+            if (rpw == 2) {                                                                                     \
+                if (nt == 2) gemv_row<T, SBB, P, 2, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);        \
+                else if (nt == 3) gemv_row<T, SBB, P, 3, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else if (nt == 4) gemv_row<T, SBB, P, 4, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);   \
+                else gemv_row<T, SBB, P, 1, 2>(wr, x, y, r, cols, xs, ys, sc, nr, rb, silu_out);                \
+            } else {                                                                                            \
+                if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);             \
+                else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);        \
+                else gemv_row<T, SBB, P, 1>(wr, x, y, r, cols, xs, ys, sc, 1, 0, silu_out);                     \
+            }                                                                                                   \
             return;                                                                                             \
         }                                                                                                       \
         if (row >= rows) return;                                                                                \
-        const u8* wr = w + row * ROWB(cols, SBB);                                                             \
-        if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc);                                   \
-        else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, row, cols, xs, ys, sc);                              \
-        else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, row, cols, xs, ys, sc);                              \
-        else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc);                                           \
+        const u8* wr = w + row * ROWB(cols, SBB);                                                               \
+        if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                   \
+        else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                           \
     }
 FTYPES(DEF_FGEMV)
 
@@ -1487,8 +1528,10 @@ FTYPES(DEF_FGEMV)
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
             /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
             /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
-            if (STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) {                                             \
-                for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+            if ((STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) || (!STRATA_HIP && T == 20)) {               \
+                if (STRATA_HIP) {                                                                               \
+                    for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
+                }                                                                                               \
                 for (; row + nw < r1; row += 2 * nw) gemv_rows_q<T, SBB, P, QS<T>, 2>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
             }                                                                                                   \
             for (; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(we + row * rb, xs, xd, yk, row, cols);   \

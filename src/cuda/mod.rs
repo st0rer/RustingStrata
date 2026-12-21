@@ -132,6 +132,34 @@ impl InkFlags {
     }
 }
 
+/// How `Gpu::wait` synchronizes the main stream with the host (`STRATA_CUDA_WAIT`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitPolicy {
+    /// Poll `cuEventQuery` with 256-pause backoffs (lowest wake-up latency for short GPU steps).
+    Spin,
+    /// Block in the driver via `CU_EVENT_BLOCKING_SYNC` (frees a CPU core during miss-heavy MoE decode).
+    Blocking,
+    /// Brief spin (~15-30 us) to catch fast hit-only/prefill ops, then yield via `CU_EVENT_BLOCKING_SYNC`.
+    Adaptive,
+}
+
+impl WaitPolicy {
+    fn from_env() -> Self {
+        match std::env::var("STRATA_CUDA_WAIT").ok().as_deref().map(str::trim) {
+            Some("blocking" | "block") => Self::Blocking,
+            Some("adaptive" | "auto") => Self::Adaptive,
+            _ => Self::Spin,
+        }
+    }
+
+    fn event_flags(self) -> Option<sys::CUevent_flags> {
+        match self {
+            Self::Spin => None,
+            Self::Blocking | Self::Adaptive => Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC),
+        }
+    }
+}
+
 /// Cached per-`Gpu` launch-time environment overrides (read once in `Gpu::new`, copied in `Gpu::share`).
 /// Eliminates repeated `std::env::var` heap allocations and Windows PEB-lock lookups on every kernel launch.
 #[derive(Clone, Copy)]
@@ -147,6 +175,7 @@ struct CudaEnv {
     gemv_block_dense: u32,
     rpw_tq: Option<usize>,
     bf16_sk: Option<usize>,
+    wait_policy: WaitPolicy,
 }
 
 impl CudaEnv {
@@ -173,6 +202,7 @@ impl CudaEnv {
             gemv_block_dense: gemv_block_from(gb_global.as_deref(), gb_dense.as_deref()),
             rpw_tq: std::env::var("STRATA_RPW_TQ").ok().and_then(|v| v.trim().parse().ok()).filter(|r| [0, 1, 2, 4].contains(r)),
             bf16_sk,
+            wait_policy: WaitPolicy::from_env(),
         }
     }
 }
@@ -1130,7 +1160,7 @@ impl Gpu {
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = ctx.new_event(None)?;
+        let done = ctx.new_event(env.wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
         let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, turing_tc, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, env, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1417,7 +1447,7 @@ impl Gpu {
         // launch, i.e. the gain is per shape and belongs in the table, not in a single family value.
         // PTQ1_0 is bound by its decode, not by DRAM: 2 rows a warp below the vocab head, read together by
         // gemv_rows_q (Ternary Bonsai 2.5 27B decode 23.9 -> 25.0 tok/s on an RTX 3060).
-        let d = if k > 1 { if cols <= 512 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 || ty == GgmlType::PTQ1_0 { 2 } else { 1 };
+        let d = if k > 1 { if cols <= 640 { 4 } else { (2048 / cols).max(1) } } else if rows >= 65536 { 8 } else if rows >= 8192 || rows == 2048 || ty == GgmlType::PTQ1_0 { 2 } else { 1 };
         let family = if k > 1 { self.env.rpw_moe } else { self.env.rpw_dense };
         family.or(self.env.rpw_global).unwrap_or(d)
     }
@@ -1434,7 +1464,16 @@ impl Gpu {
         }
         if Self::float_ty(ty) {
             let wpb = if rows >= 4096 { 8 } else { 1 };
-            return (cfg((rows.div_ceil(wpb) as u32, k as u32), 32 * wpb as u32, 0), 1);
+            // Tall narrow BF16 matrices (e.g. hc_up 10240x320, cols % 256 != 0): 2 rows per warp halves
+            // x loads and doubles ldu128_cs MLP without spilling registers on sm_75 (R=4 spilled/regressed).
+            let rpw = if ty == GgmlType::BF16 && k == 1 && rows >= 4096 && cols <= 1024 && cols % 256 != 0 {
+                static BF16_RPW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let r = *BF16_RPW.get_or_init(|| {
+                    std::env::var("STRATA_BF16_RPW").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2)
+                });
+                if r == 2 { 2 } else { 1 }
+            } else { 1 };
+            return (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), 32 * wpb as u32, 0), rpw as i32);
         }
         let (rpw, wpb) = (self.rpw(ty, rows, cols, k), self.gemv_block(k) as usize / 32);
         (cfg((rows.div_ceil(wpb * rpw) as u32, k as u32), (32 * wpb) as u32, Self::xq_smem(ty, cols)), rpw as i32)
@@ -1529,8 +1568,22 @@ impl Gpu {
     fn wait(&self) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
-        while !self.done.try_is_complete()? {
-            for _ in 0..256 { std::hint::spin_loop(); }
+        match self.env.wait_policy {
+            WaitPolicy::Spin => {
+                while !self.done.try_is_complete()? {
+                    for _ in 0..256 { std::hint::spin_loop(); }
+                }
+            }
+            WaitPolicy::Blocking => {
+                self.done.synchronize()?;
+            }
+            WaitPolicy::Adaptive => {
+                for _ in 0..32 {
+                    if self.done.try_is_complete()? { return Ok(()); }
+                    for _ in 0..128 { std::hint::spin_loop(); }
+                }
+                self.done.synchronize()?;
+            }
         }
         Ok(())
     }
@@ -1757,7 +1810,7 @@ impl Backend for Gpu {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = self.ctx.new_event(None)?;
+        let done = self.ctx.new_event(self.env.wait_policy.event_flags())?;
         let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
@@ -2231,13 +2284,22 @@ impl Backend for Gpu {
     }
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, _xq: u64, ya: u64, yb: u64, sc: f32, nt: usize) -> anyhow::Result<bool> {
-        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc). One token only.
-        if nt != 1 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
+        if nt == 0 || nt > 4 || !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 {
+            return Ok(false);
+        }
         let mut kb = [0u8; 40];
-        let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", a.ty, a.cols)?;
-        let (mut c, rpw) = self.gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| self.gemv_cfg(a.ty, a.rows, a.cols, 1));
-        c.grid_dim.2 = 2;
-        launch!(self, k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        if nt == 1 {
+            let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", a.ty, a.cols)?;
+            let (mut c, rpw) = self.gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| self.gemv_cfg(a.ty, a.rows, a.cols, 1));
+            c.grid_dim.2 = 2;
+            launch!(self, k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
+        } else {
+            let (ncols, kn) = Self::gemv_cols(&mut kb, "gemvn", a.ty, a.cols)?;
+            let (mut c, rpw) = self.gemv_cfg(a.ty, a.rows, a.cols, 1);
+            c.grid_dim.2 = 2;
+            launch!(self, kn, c, a.ptr, x, a.cols as i32, ya, a.rows as i32, a.rows as i32, ncols, rpw, nt as i32, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale, 0i64);
+        }
         Ok(true)
     }
 

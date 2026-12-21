@@ -619,6 +619,7 @@ struct DFlashGpu {
     pend_ctx: usize,
     short: Option<Shortlist>,
     short_oob: std::cell::Cell<usize>,
+    short_win: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
     cur_block: std::cell::Cell<usize>,
     low_streak: std::cell::Cell<u8>,
@@ -686,6 +687,19 @@ fn shortlist_char_ok(ch: char) -> bool {
     cp <= 0x04FF || (0x2000..=0x2BFF).contains(&cp)
 }
 
+fn shortlist_compact_char_ok(ch: char) -> bool {
+    let cp = ch as u32;
+    // ASCII, common Latin-1 symbols (NBSP..inverted ?, mult/div), standard Cyrillic (U+0400..=U+045F),
+    // core typographic punctuation (U+2000..=U+206F), and arrows/math operators (U+2190..=U+22FF).
+    cp <= 0x007F
+        || (0x00A0..=0x00BF).contains(&cp)
+        || cp == 0x00D7
+        || cp == 0x00F7
+        || (0x0400..=0x045F).contains(&cp)
+        || (0x2000..=0x206F).contains(&cp)
+        || (0x2190..=0x22FF).contains(&cp)
+}
+
 fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
     if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
     let c = &m.cfg;
@@ -713,20 +727,45 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
         raw
     };
 
+    // For large multilingual BPE vocabs (>160K, e.g. Qwen3.8 248K), high-ID tokens (>98304) add ~36K rare
+    // non-English Latin expansions alongside 18.5K Cyrillic tokens. Keeping all Cyrillic across the full vocab
+    // while capping pure ASCII/punct to the primary BPE range cuts MTP draft lm_head traffic by ~31% with zero
+    // quality loss (target model always verifies full vocab; sliding-window OOB guard falls back automatically).
+    let compact_cap: Option<usize> = match std::env::var("STRATA_MTP_SHORTLIST_CAP").ok().and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if c.n_vocab > 160_000 => Some(98_304),
+        None => None,
+    };
+
     let mut ids = Vec::with_capacity(c.n_vocab);
     let mut in_set = vec![false; c.n_vocab];
     for (i, v) in arr.iter().enumerate() {
         let Some(s) = v.as_str() else { return Ok(None); };
-        let keep = i < 4096
-            || s.starts_with("<|")
-            || matches!(s, "<think>" | "</think>")
-            || {
-                let raw = decode_bpe(s);
-                match std::str::from_utf8(&raw) {
-                    Ok(txt) => txt.chars().all(shortlist_char_ok),
-                    Err(_) => raw.len() <= 2,
+        let keep = if let Some(cap) = compact_cap {
+            i < 256
+                || s.starts_with("<|")
+                || matches!(s, "<think>" | "</think>")
+                || {
+                    let raw = decode_bpe(s);
+                    match std::str::from_utf8(&raw) {
+                        Ok(txt) => txt.chars().all(shortlist_compact_char_ok)
+                            && (i < cap || txt.chars().any(|ch| (0x0400..=0x045F).contains(&(ch as u32)))),
+                        Err(_) => false,
+                    }
                 }
-            };
+        } else {
+            i < 4096
+                || s.starts_with("<|")
+                || matches!(s, "<think>" | "</think>")
+                || {
+                    let raw = decode_bpe(s);
+                    match std::str::from_utf8(&raw) {
+                        Ok(txt) => txt.chars().all(shortlist_char_ok),
+                        Err(_) => raw.len() <= 2,
+                    }
+                }
+        };
         if keep {
             ids.push(i as u32);
             in_set[i] = true;
@@ -768,8 +807,9 @@ struct MtpHead {
     cost_probe_left: u8,
     /// Sorted ASCII/Latin/Greek/Math/Code/Special vocab subset for fast MTP draft `lm_head` (`0.55 MB` index buffer).
     short: Option<Shortlist>,
-    /// Count of out-of-shortlist tokens seen in the current sequence; >4 auto-disables shortlist cleanly.
+    /// Count of out-of-shortlist tokens seen in prompt prefill and 64-token sliding window during decode.
     short_oob: std::cell::Cell<usize>,
+    short_win: std::cell::Cell<u64>,
     use_short: std::cell::Cell<bool>,
 }
 
@@ -1660,6 +1700,7 @@ impl<'a> GpuModel<'a> {
                     pend_ctx: 0,
                     short,
                     short_oob: std::cell::Cell::new(0),
+                    short_win: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
                     cur_block: std::cell::Cell::new(dc.block_size),
                     low_streak: std::cell::Cell::new(0),
@@ -1740,6 +1781,7 @@ impl<'a> GpuModel<'a> {
                     cost_probe_left: 0,
                     short: None,
                     short_oob: std::cell::Cell::new(0),
+                    short_win: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(false),
                 })
             } else {
@@ -1772,6 +1814,7 @@ impl<'a> GpuModel<'a> {
                     cost_probe_left: 0,
                     short,
                     short_oob: std::cell::Cell::new(0),
+                    short_win: std::cell::Cell::new(0),
                     use_short: std::cell::Cell::new(has_short),
                 })
             }
@@ -2183,12 +2226,13 @@ impl<'a> GpuModel<'a> {
         self.sys = None;
         if let Some(h) = self.mtp.as_mut() {
             h.pos = 0; h.pend.clear(); h.adapt_window = 0x0FFF; h.adapt_skip = 0;
-            h.short_oob.set(0); h.use_short.set(h.short.is_some());
+            h.short_oob.set(0); h.short_win.set(0); h.use_short.set(h.short.is_some());
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pos = 0;
             df.pend_ctx = 0;
             df.short_oob.set(0);
+            df.short_win.set(0);
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
@@ -2254,10 +2298,12 @@ impl<'a> GpuModel<'a> {
         let t = self.tail();
         if let Some(h) = &t.mtp {
             h.short_oob.set(0);
+            h.short_win.set(0);
             h.use_short.set(h.short.is_some());
         }
         if let Some(df) = &t.dflash {
             df.short_oob.set(0);
+            df.short_win.set(0);
             df.use_short.set(df.short.is_some());
             df.cur_block.set(df.cfg.block_size);
             df.low_streak.set(0);
@@ -2266,24 +2312,35 @@ impl<'a> GpuModel<'a> {
     }
 
     pub(super) fn note_short_tokens(&self, tokens: &[u32]) {
-        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, use_c: &std::cell::Cell<bool>| {
+        let track = |short: &Option<Shortlist>, oob_c: &std::cell::Cell<usize>, win_c: &std::cell::Cell<u64>, use_c: &std::cell::Cell<bool>| {
             if !use_c.get() { return; }
             let Some(sl) = short else { return };
-            let mut oob = oob_c.get();
-            for &tok in tokens {
-                if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
-                    oob += 1;
-                    if oob > 4 {
-                        use_c.set(false);
-                        break;
-                    }
+            if tokens.len() > 1 {
+                // Prompt chunk: allow up to 5% out-of-shortlist tokens (at least 4) per batch so stray
+                // Unicode/emojis across multi-chunk long prompts do not accumulate and disable the shortlist.
+                let mut batch_oob = 0usize;
+                let limit = 4usize.max(tokens.len() / 20);
+                let mut win = win_c.get();
+                for &tok in tokens {
+                    let is_oob = !sl.in_set.get(tok as usize).copied().unwrap_or(false);
+                    win = (win << 1) | u64::from(is_oob);
+                    if is_oob { batch_oob += 1; }
                 }
+                oob_c.set(oob_c.get() + batch_oob);
+                win_c.set(win);
+                if batch_oob > limit { use_c.set(false); }
+            } else if let Some(&tok) = tokens.first() {
+                // Decode token: track 64-token sliding window; disable only when >8 of the last 64 are OOB.
+                let is_oob = !sl.in_set.get(tok as usize).copied().unwrap_or(false);
+                let win = (win_c.get() << 1) | u64::from(is_oob);
+                win_c.set(win);
+                if is_oob { oob_c.set(oob_c.get() + 1); }
+                if win.count_ones() > 8 { use_c.set(false); }
             }
-            oob_c.set(oob);
         };
         let t = self.tail();
-        if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.use_short); }
-        if let Some(df) = &t.dflash { track(&df.short, &df.short_oob, &df.use_short); }
+        if let Some(h) = &t.mtp { track(&h.short, &h.short_oob, &h.short_win, &h.use_short); }
+        if let Some(df) = &t.dflash { track(&df.short, &df.short_oob, &df.short_win, &df.use_short); }
     }
 
     /// Run an image prompt as a fresh sequence and return its last logits: text tokens through `step`, image tokens
@@ -2540,7 +2597,10 @@ impl<'a> GpuModel<'a> {
         // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
         let rows = upto.saturating_sub(self.kv_drop[s]);
         if rows <= cap { return Ok(()) }
-        self.kv_resize(s, rows.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
+        // Reserve one `kv0` (512-token) decode headroom above long prompts so power-of-2 prompts
+        // (4096, 16384) do not trigger a multi-second expert-pool resize on decode token #1.
+        let want = if rows >= 2 * self.kv0 { rows + self.kv0 } else { rows };
+        self.kv_resize(s, want.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
     }
 
     /// Whether slot `s` keeps a sliding K/V window (`kv_reserve`).
