@@ -5304,7 +5304,7 @@ impl DecodeExpertScratch {
             }
         }
         for (oj, &(_, w)) in self.output.chunks_exact(ne).zip(sel) {
-            for (yy, oo) in self.combined.iter_mut().zip(oj) { *yy += w * oo; }
+            scatter_weighted_add_contiguous(&mut self.combined, oj, w);
         }
         &self.combined
     }
@@ -5757,14 +5757,89 @@ impl MultiExpertScratch {
             let dst = &mut self.ys[t_idx * ne..(t_idx + 1) * ne];
             let src = &self.down_out[ne * at..ne * (at + gl)];
             if gl == 1 {
-                for (yy, &oo) in dst.iter_mut().zip(src.iter()) { *yy += w * oo; }
+                scatter_weighted_add_contiguous(dst, src, w);
             } else {
-                for (r, yy) in dst.iter_mut().enumerate() { *yy += w * src[r * gl + j]; }
+                scatter_weighted_add_strided(dst, src, gl, j, w);
             }
         }
         self.pairs = pairs;
         Some(&self.ys[..hs.len() * ne])
     }
+}
+
+/// Bit-exact `dst[i] += w * src[i]` using IEEE non-FMA AVX2 mul+add (matches scalar `*yy += w * oo` to the last bit).
+#[inline]
+fn scatter_weighted_add_contiguous(dst: &mut [f32], src: &[f32], w: f32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_feature = "avx2")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr();
+        let wv = _mm256_set1_ps(w);
+        let mut i = 0;
+        while i + 16 <= n {
+            let d0 = _mm256_loadu_ps(dp.add(i));
+            let s0 = _mm256_loadu_ps(sp.add(i));
+            let d1 = _mm256_loadu_ps(dp.add(i + 8));
+            let s1 = _mm256_loadu_ps(sp.add(i + 8));
+            _mm256_storeu_ps(dp.add(i), _mm256_add_ps(d0, _mm256_mul_ps(wv, s0)));
+            _mm256_storeu_ps(dp.add(i + 8), _mm256_add_ps(d1, _mm256_mul_ps(wv, s1)));
+            i += 16;
+        }
+        while i + 8 <= n {
+            let d0 = _mm256_loadu_ps(dp.add(i));
+            let s0 = _mm256_loadu_ps(sp.add(i));
+            _mm256_storeu_ps(dp.add(i), _mm256_add_ps(d0, _mm256_mul_ps(wv, s0)));
+            i += 8;
+        }
+        while i < n {
+            *dp.add(i) += w * *sp.add(i);
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    for (yy, &oo) in dst.iter_mut().zip(src.iter()) { *yy += w * oo; }
+}
+
+/// Bit-exact `dst[r] += w * src[r * gl + j]` with AVX2 unrolled packing for strided multi-token expert outputs.
+#[inline]
+fn scatter_weighted_add_strided(dst: &mut [f32], src: &[f32], gl: usize, j: usize, w: f32) {
+    #[cfg(target_feature = "avx2")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let sp = src.as_ptr().add(j);
+        let wv = _mm256_set1_ps(w);
+        let mut r = 0;
+        let s1 = gl;
+        let s2 = 2 * gl;
+        let s3 = 3 * gl;
+        let s4 = 4 * gl;
+        let s5 = 5 * gl;
+        let s6 = 6 * gl;
+        let s7 = 7 * gl;
+        while r + 8 <= n {
+            let base = sp.add(r * gl);
+            let sv = _mm256_set_ps(
+                *base.add(s7), *base.add(s6), *base.add(s5), *base.add(s4),
+                *base.add(s3), *base.add(s2), *base.add(s1), *base,
+            );
+            let dv = _mm256_loadu_ps(dp.add(r));
+            _mm256_storeu_ps(dp.add(r), _mm256_add_ps(dv, _mm256_mul_ps(wv, sv)));
+            r += 8;
+        }
+        while r < n {
+            *dp.add(r) += w * *sp.add(r * gl);
+            r += 1;
+        }
+        return;
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    for (r, yy) in dst.iter_mut().enumerate() { *yy += w * src[r * gl + j]; }
 }
 
 /// `experts` for several tokens of one layer (a verify batch): ys[t] = `experts(m, il, &hs[t], &sels[t])`, bit for bit.

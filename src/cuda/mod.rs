@@ -1510,7 +1510,7 @@ impl Gpu {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let mut kb = [0u8; 40];
         let (ncols, k1) = Self::gemv_cols(&mut kb, "gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (mut c, rpw) = self.gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| self.gemv_cfg(w.ty, w.rows, w.cols, 1));
         let per = c.shared_mem_bytes;
         c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
@@ -2296,7 +2296,7 @@ impl Backend for Gpu {
             launch!(self, k1, c, a.ptr, x, ya, a.rows as i32, ncols, rpw, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale);
         } else {
             let (ncols, kn) = Self::gemv_cols(&mut kb, "gemvn", a.ty, a.cols)?;
-            let (mut c, rpw) = self.gemv_cfg(a.ty, a.rows, a.cols, 1);
+            let (mut c, rpw) = self.gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| self.gemv_cfg(a.ty, a.rows, a.cols, 1));
             c.grid_dim.2 = 2;
             launch!(self, kn, c, a.ptr, x, a.cols as i32, ya, a.rows as i32, a.rows as i32, ncols, rpw, nt as i32, 1u64, b.ptr as i64 - a.ptr as i64, yb as i64 - ya as i64, b.rows as i32, sc, b.scale, 0i64);
         }

@@ -1393,6 +1393,7 @@ QTYPES(DEF_DEQUANT)
                 __shared__ float red[32];                                                                       \
                 int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
                 int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
+                if (blockIdx.x * (nw / S) >= rows) return;                                                      \
                 int nsb = cols >> 8, per = (nsb + S - 1) / S, s0 = part * per, s1 = min(nsb, s0 + per);         \
                 const u8* wr = w + (size_t)min(r, rows - 1) * ROWB(cols, SBB);                                  \
                 float acc = 0.0f, v[8];                                                                         \
@@ -1447,6 +1448,47 @@ QTYPES(DEF_DEQUANT)
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
+        if constexpr (T == 30 && !P) { /* BF16 split-K across nt=1..4 verify tokens (hc_down 320x10240) */       \
+            if (rpw > 1) {                                                                                      \
+                __shared__ float red[32 * 4];                                                                   \
+                int S = rpw, nw = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;            \
+                int rl = warp / S, part = warp % S, r = blockIdx.x * (nw / S) + rl;                             \
+                if (blockIdx.x * (nw / S) >= rows) return;                                                      \
+                int nsb = cols >> 8, per = (nsb + S - 1) / S, s0 = part * per, s1 = min(nsb, s0 + per);         \
+                const u8* wr = w + (size_t)min(r, rows - 1) * ROWB(cols, SBB);                                  \
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, v[8];                                 \
+                _Pragma("unroll 2")                                                                             \
+                for (int s = s0; s < s1; s++) {                                                                 \
+                    deq8<T>(wr + (size_t)s * SBB, lane, v);                                                     \
+                    int xo = s * 256 + lane * 8;                                                                \
+                    const float4* x0 = (const float4*)(x + xo);                                                 \
+                    float4 a = x0[0], c = x0[1];                                                                \
+                    acc0 += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; \
+                    if (nt > 1) { const float4* x1 = (const float4*)(x + xs + xo); a = x1[0]; c = x1[1]; acc1 += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; } \
+                    if (nt > 2) { const float4* x2 = (const float4*)(x + 2 * xs + xo); a = x2[0]; c = x2[1]; acc2 += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; } \
+                    if (nt > 3) { const float4* x3 = (const float4*)(x + 3 * xs + xo); a = x3[0]; c = x3[1]; acc3 += v[0] * a.x + v[1] * a.y + v[2] * a.z + v[3] * a.w + v[4] * c.x + v[5] * c.y + v[6] * c.z + v[7] * c.w; } \
+                }                                                                                               \
+                acc0 = warp_sum(acc0);                                                                          \
+                if (nt > 1) acc1 = warp_sum(acc1);                                                              \
+                if (nt > 2) acc2 = warp_sum(acc2);                                                              \
+                if (nt > 3) acc3 = warp_sum(acc3);                                                              \
+                if (lane == 0) {                                                                                \
+                    red[warp * 4 + 0] = acc0;                                                                   \
+                    if (nt > 1) red[warp * 4 + 1] = acc1;                                                       \
+                    if (nt > 2) red[warp * 4 + 2] = acc2;                                                       \
+                    if (nt > 3) red[warp * 4 + 3] = acc3;                                                       \
+                }                                                                                               \
+                __syncthreads();                                                                                \
+                if (lane == 0 && part == 0 && r < rows) {                                                       \
+                    for (int t = 0; t < nt; t++) {                                                              \
+                        float sum = 0.0f;                                                                       \
+                        for (int q = 0; q < S; q++) sum += red[(rl * S + q) * 4 + t];                           \
+                        y[(size_t)t * ys + r] = silu_out ? silu(sum * sc) : sum * sc;                           \
+                    }                                                                                           \
+                }                                                                                               \
+                return;                                                                                         \
+            }                                                                                                   \
+        }                                                                                                       \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
             int r0 = blockIdx.x * blockDim.x / 32 * max(rpw, 1);                                                \
@@ -1526,8 +1568,7 @@ FTYPES(DEF_FGEMV)
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw), row = r0;                  \
         size_t rb = ROWB(cols, SBB); float* yk = y + (size_t)k * rows;                                          \
         auto run = [&](const signed char* xs, const float* xd) {  /* as gemv_: xq and sx stay apart */         \
-            /* CUDA keeps one row at a time: the multi-row read is measured on gfx1151 only. Q6_K and IQ4_XS */ \
-            /* too: their split reads came later and no expert matrix of either has been timed with one. */     \
+            /* CUDA keeps 1-row for LUT-in-smem types (IQ2_S/IQ3_XXS regressed with global LUT); IQ4_NL (T=20) uses constant reg LUT and wins -10.1%. */ \
             if ((STRATA_HIP && QR<T>::SPLIT && T != 14 && T != 23) || (!STRATA_HIP && T == 20)) {               \
                 if (STRATA_HIP) {                                                                               \
                     for (; row + 3 * nw < r1; row += 4 * nw) gemv_rows_q<T, SBB, P, QS<T>, 4>(we + row * rb, rb, nw, xs, xd, yk, row, cols); \
@@ -4811,9 +4852,9 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // once instead of in 3 waves. The arithmetic per token is unchanged (bit-identical to the register version).
 // ponytail: sequential scan (latency-bound per token); a chunked WY form would use tensor cores for long prompts.
 #if !STRATA_HIP && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-// Turing (sm_75) allows at most 1024 threads/SM (4x256); (256, 5) exceeds that and lets ptxas emit 80 regs (2 blocks/SM).
-// Capping kq to 2048 floats (10.5 KiB total smem) lets 4 blocks/SM fit at <= 64 regs/thread (100% occupancy).
-#define DELTANET_LB __launch_bounds__(256, 4)
+// Turing (sm_75): (256, 3) caps registers at 80 (75% occupancy, 3 blocks/SM) with STACK:0 / LOCAL:0,
+// eliminating the local-stack pointer spill that caused Turing CUDA-graph Xid 13 faults under KV_GROW_MOE.
+#define DELTANET_LB __launch_bounds__(256, 3)
 #define DELTANET_KQ_FLOATS 2048
 #else
 #define DELTANET_LB __launch_bounds__(256, 5)
@@ -4825,36 +4866,38 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
     __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
     __shared__ float gb[64];                  // [C] raw g, then [C] raw beta
-    if (tab) {
-        size_t r = blockIdx.z;
-        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * nv; g += r * nv; o += r * nv * dv;
-    }
+    // Keep kernel pointer params unmodified so ptxas reloads them from c[0x0] instead of spilling
+    // 64-bit pointers to local stack (STACK:0 at <=64 regs on sm_75, avoiding Turing graph LMem faults).
+    size_t r_off = tab ? (size_t)blockIdx.z : 0;
     int L = dk >> 4, R = 32 / L, lane = threadIdx.x & 31, s = lane % L, vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
     int jb = blockIdx.y * 8 * R, rb = 8 * R, j0 = jb + (threadIdx.x >> 5) * R, j = j0 + lane / L, h4 = dk >> 2;
     // C tokens a stage: C (2 dk) <= DELTANET_KQ_FLOATS and C rb <= 512 (rb = 4096 / dk).
     const int C = min((DELTANET_KQ_FLOATS / 2) / dk, dk / 8);
     bool act = j0 < dv;  // R divides dv: a warp is all in or all out
     float r[16];
-    float4* row = (float4*)(S + ((size_t)vh * dv + (act ? j : 0)) * dk);
+    {
+        const float* Sp = tab ? (const float*)tab[2 * r_off + 1] : S;
+        const float4* row = (const float4*)(Sp + ((size_t)vh * dv + (act ? j : 0)) * dk);
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+        for (int i = 0; i < 4; i++) {
+            float4 v = act ? row[s + L * i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            r[4 * i] = v.x; r[4 * i + 1] = v.y; r[4 * i + 2] = v.z; r[4 * i + 3] = v.w;
+        }
     }
     for (int t0 = 0; t0 < T; t0 += C) {
         int n = min(C, T - t0);
         __syncthreads();
         for (int i = threadIdx.x; i < n * 2 * h4; i += 256) {
             int tt = i / (2 * h4), c = i % (2 * h4);
-            const float* yt = y + (size_t)(t0 + tt) * ych;
+            const float* yt = y + (r_off + (size_t)(t0 + tt)) * ych;
             ((float4*)kq)[i] = c < h4 ? ((const float4*)(yt + nk * dk + kh * dk))[c] : ((const float4*)(yt + kh * dk))[c - h4];
         }
         for (int i = threadIdx.x; i < n * rb; i += 256) {
             int tt = i / rb, c = i % rb;
-            vs[i] = jb + c < dv ? y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f;
+            vs[i] = jb + c < dv ? y[(r_off + (size_t)(t0 + tt)) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f;
         }
-        if (threadIdx.x < n) gb[threadIdx.x] = g[(t0 + threadIdx.x) * nv + vh];
-        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh];
+        if (threadIdx.x < n) gb[threadIdx.x] = g[(r_off + (size_t)(t0 + threadIdx.x)) * nv + vh];
+        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(r_off + (size_t)(t0 + threadIdx.x - 32)) * nv + vh];
         __syncthreads();
         if (!act) continue;
         for (int u = 0; u < n; u++) {
@@ -4884,7 +4927,7 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
                     r[4 * i + 3] += d * kv.w; oq += r[4 * i + 3] * qv.w;
                 }
                 for (int off = L >> 1; off; off >>= 1) oq += __shfl_xor_sync(0xffffffff, oq, off);
-                if (s == 0) o[(size_t)tok * nv * dv + vh * dv + j] = oq * scale;
+                if (s == 0) o[(r_off + (size_t)tok) * nv * dv + vh * dv + j] = oq * scale;
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
@@ -4900,8 +4943,10 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
         }
     }
     if (!act) return;
+    float* Sp_out = tab ? (float*)tab[2 * r_off + 1] : S;
+    float4* row_out = (float4*)(Sp_out + ((size_t)vh * dv + j) * dk);
 #pragma unroll
-    for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
+    for (int i = 0; i < 4; i++) row_out[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }
 
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
