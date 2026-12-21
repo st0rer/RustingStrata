@@ -4,7 +4,7 @@
 
 ## Руководства
 
-- [XEON_CMP50_QWEN_TUNING.md](XEON_CMP50_QWEN_TUNING.md): глубокая настройка под Intel Xeon E5-2696 v3 + 128 ГБ DDR3L-1866 4Rx4 + CMP 50HX 20 ГБ (`cmp50 unlock` + PCIe Gen2 x16) и CachyOS Linux для Qwen 4 / Qwen Flash Next.
+- [XEON_CMP50_QWEN_TUNING.md](XEON_CMP50_QWEN_TUNING.md): глубокая настройка под Intel Xeon E5-2696 v3 + 128 ГБ DDR3-1866 4Rx4 ECC + CMP 50HX 20 ГБ (Turing `sm_75` + PCIe Gen2 x16) под Linux для `Qwen3.8-Flash-Next` (`32K/128K/256K` 100% в VRAM) и `Qwen4-35B-A3B`.
 - [INKLING2_DSPARK_TUNING.md](INKLING2_DSPARK_TUNING.md): настройка и тюнинг Inkling 2 / DSpark на GPU и CPU.
 - [USAGE.md](USAGE.md): все команды и флаги, веб-чат, API сервера, кэширование промптов, работа с несколькими GPU.
 - [MODELS.md](MODELS.md): поддерживаемые модели, типы GGUF и заметки по каждой модели.

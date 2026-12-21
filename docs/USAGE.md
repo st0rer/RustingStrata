@@ -736,6 +736,9 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_CUBIN_CACHE_DIR` | unset: `XDG_CACHE_HOME`/`LOCALAPPDATA`/`~/.cache` + `rusting_strata` | Directory for CUDA NVRTC cubins only; an empty value is unset. It does not move calibration, routing profiles or HIP paths. The key and the NVRTC version/architecture guards are unchanged. See [Calibration](#calibration). |
 | `STRATA_ADAPT_EVERY`, `STRATA_ADAPT_SWAPS` | How `serve` learns the expert placement from the reply. Default: 16 swaps every 16 tokens. |
 | `STRATA_PREFILL_PROTECT=0` | Lets a prompt place experts freely. By default a prompt in `serve` moves at most 10% of the expert slots. |
+| `STRATA_CUDA_WAIT` | CUDA stream host-wait policy: `spin` (default), `blocking` (`CU_EVENT_BLOCKING_SYNC`), or `adaptive` (brief spin then block). |
+| `STRATA_MTP_SHORTLIST_CAP=N` | Max token ID for pure ASCII/punct entries in the lossless compact MTP shortlist (default `98304` when `n_vocab > 160000`, keeping all Cyrillic `U+0400..U+045F` across the full vocab; `0` disables the compact cap). |
+| `STRATA_SK=2\|4\|8` | Opt-in Split-K factor for CUDA `gemvn_bf16` (`nt = 1..4`; `1` maps to `4`, unset/off by default). |
 | `STRATA_RESET_COUNTS=1` | Turns that `serve` behaviour on for other commands. |
 | `STRATA_INKLING2_MODEL` | Path to the GGUF for `tests/inkling2_forward.rs` only. |
 

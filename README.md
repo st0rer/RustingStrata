@@ -149,6 +149,7 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 - [SUPPORTED_GPUS.md](docs/SUPPORTED_GPUS.md), [AMD.md](docs/AMD.md), [HIP.md](docs/HIP.md): the GPUs tried so far,
   AMD notes, the HIP backend.
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
+- [XEON_CMP50_QWEN_TUNING.md](docs/XEON_CMP50_QWEN_TUNING.md): hybrid Xeon Haswell-EP + NVIDIA CMP 50HX 20 GB (Turing `sm_75`) tuning, fork optimizations, `STRATA_KV_GROW_MOE=1` `256K` VRAM setup, and benchmarks (in Russian).
 - [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
 
 ## Development
