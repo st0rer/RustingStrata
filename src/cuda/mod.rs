@@ -132,34 +132,6 @@ impl InkFlags {
     }
 }
 
-/// How `Gpu::wait` synchronizes the main stream with the host (`STRATA_CUDA_WAIT`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WaitPolicy {
-    /// Poll `cuEventQuery` with 256-pause backoffs (lowest wake-up latency for short GPU steps).
-    Spin,
-    /// Block in the driver via `CU_EVENT_BLOCKING_SYNC` (frees a CPU core during miss-heavy MoE decode).
-    Blocking,
-    /// Brief spin (~15-30 us) to catch fast hit-only/prefill ops, then yield via `CU_EVENT_BLOCKING_SYNC`.
-    Adaptive,
-}
-
-impl WaitPolicy {
-    fn from_env() -> Self {
-        match std::env::var("STRATA_CUDA_WAIT").ok().as_deref().map(str::trim) {
-            Some("blocking" | "block") => Self::Blocking,
-            Some("adaptive" | "auto") => Self::Adaptive,
-            _ => Self::Spin,
-        }
-    }
-
-    fn event_flags(self) -> Option<sys::CUevent_flags> {
-        match self {
-            Self::Spin => None,
-            Self::Blocking | Self::Adaptive => Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC),
-        }
-    }
-}
-
 /// Cached per-`Gpu` launch-time environment overrides (read once in `Gpu::new`, copied in `Gpu::share`).
 /// Eliminates repeated `std::env::var` heap allocations and Windows PEB-lock lookups on every kernel launch.
 #[derive(Clone, Copy)]
@@ -175,7 +147,6 @@ struct CudaEnv {
     gemv_block_dense: u32,
     rpw_tq: Option<usize>,
     bf16_sk: Option<usize>,
-    wait_policy: WaitPolicy,
 }
 
 impl CudaEnv {
@@ -202,7 +173,6 @@ impl CudaEnv {
             gemv_block_dense: gemv_block_from(gb_global.as_deref(), gb_dense.as_deref()),
             rpw_tq: std::env::var("STRATA_RPW_TQ").ok().and_then(|v| v.trim().parse().ok()).filter(|r| [0, 1, 2, 4].contains(r)),
             bf16_sk,
-            wait_policy: WaitPolicy::from_env(),
         }
     }
 }
@@ -311,6 +281,8 @@ pub struct Gpu {
     marks: std::sync::Mutex<(Vec<CudaEvent>, usize)>,
     /// Recorded by `wait`.
     done: CudaEvent,
+    /// Host wait policy for `Gpu::wait` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    wait_policy: WaitPolicy,
     /// The side stream after the last `beside`'s copies; the next `beside` makes the stream wait for it.
     lag: std::sync::Mutex<Option<CudaEvent>>,
     /// rope_freq tables by (base bits, n_rot), and the ones a graph capture asked for (see `rope_fr`).
@@ -329,6 +301,37 @@ const RING: usize = 64 << 20;
 
 /// Smaller copies take the driver's pageable path (staged before the call returns).
 const RING_MIN: usize = 256 << 10;
+
+/// Spin rounds in `WaitPolicy::Adaptive` before falling back to `CU_EVENT_BLOCKING_SYNC` wait.
+const ADAPTIVE_SPIN_ROUNDS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitPolicy {
+    Spin,
+    Blocking,
+    Adaptive,
+}
+
+impl WaitPolicy {
+    fn parse(v: Option<&str>) -> Self {
+        match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("blocking") => Self::Blocking,
+            Some("adaptive") => Self::Adaptive,
+            _ => Self::Spin,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("STRATA_CUDA_WAIT").ok().as_deref())
+    }
+
+    fn event_flags(self) -> Option<sys::CUevent_flags> {
+        match self {
+            Self::Spin => None,
+            Self::Blocking | Self::Adaptive => Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC),
+        }
+    }
+}
 /// `nb` inside `beside`: launches stay on the main stream, copies go to the side stream.
 const BESIDE: usize = usize::MAX - 1;
 /// `gemmd_*` splits the columns of a matrix of at most this many rows between blocks. Measured on an RTX 3060
@@ -741,6 +744,8 @@ fn int8_gemm_arch(cc: (i32, i32)) -> bool { cc.0 >= 8 }
 /// `usize::MAX` for `gemvn_*` whose request depends on the tensor shape (`xq_smem * nt`, `gemv_cfg`), and `None`
 /// for every kernel that never asks for more than the 48 KiB default (`attn_decode_*`, `attn_merge`, the rest).
 pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
+    // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
+    if name == "attn_prefill_gather_wmma" { return None }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
@@ -1063,7 +1068,10 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
 
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
-        let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
+        Self::with_kv_modes(device, kv_k_mode(), kv_v_mode())
+    }
+
+    fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
         // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
         let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
             std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
@@ -1115,7 +1123,8 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm || turing_i8).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm || turing_i8).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+            "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_q8k".to_string(), "nemo_iq".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1160,9 +1169,10 @@ impl Gpu {
         let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = ctx.new_event(env.wait_policy.event_flags())?;
+        let wait_policy = WaitPolicy::from_env();
+        let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, turing_tc, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, env, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, turing_i8, turing_tc, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, env, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1578,13 +1588,13 @@ impl Gpu {
         Ok(())
     }
 
-    /// Stream sync that polls an event with long pauses between queries. The driver's own sync (and the sync inside
-    /// a copy to pageable memory) queries in a tight loop, which slows the CPU expert threads (+2% decode with many
-    /// expert misses, 35B on a 7600X; blocking gains 4% but adds its wake-up latency to every token and prefill layer).
+    /// Stream sync using `WaitPolicy` (`STRATA_CUDA_WAIT=spin|blocking|adaptive`, default `spin`).
+    /// `spin` polls `self.done` with pauses between queries (`7f3bb303`); `blocking` calls `synchronize()` on a
+    /// `CU_EVENT_BLOCKING_SYNC` event; `adaptive` polls briefly before falling back to `synchronize()`.
     fn wait(&self) -> anyhow::Result<()> {
         self.ctx.bind_to_thread()?;
         self.done.record(&self.stream)?;
-        match self.env.wait_policy {
+        match self.wait_policy {
             WaitPolicy::Spin => {
                 while !self.done.try_is_complete()? {
                     for _ in 0..256 { std::hint::spin_loop(); }
@@ -1594,9 +1604,11 @@ impl Gpu {
                 self.done.synchronize()?;
             }
             WaitPolicy::Adaptive => {
-                for _ in 0..32 {
-                    if self.done.try_is_complete()? { return Ok(()); }
-                    for _ in 0..128 { std::hint::spin_loop(); }
+                for _ in 0..ADAPTIVE_SPIN_ROUNDS {
+                    if self.done.try_is_complete()? {
+                        return Ok(());
+                    }
+                    for _ in 0..256 { std::hint::spin_loop(); }
                 }
                 self.done.synchronize()?;
             }
@@ -1826,7 +1838,8 @@ impl Backend for Gpu {
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
-        let done = self.ctx.new_event(self.env.wait_policy.event_flags())?;
+        let wait_policy = self.wait_policy;
+        let done = self.ctx.new_event(wait_policy.event_flags())?;
         let g = Gpu {
             ctx: self.ctx.clone(),
             side: self.stream.fork()?,
@@ -1869,6 +1882,7 @@ impl Backend for Gpu {
             ring,
             marks: Default::default(),
             done,
+            wait_policy,
             lag: Default::default(),
             fr: Default::default(),
             cs: Default::default(),
@@ -2490,7 +2504,14 @@ impl Backend for Gpu {
     }
 
     fn rope_pairs(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, step: u64, base: f32, lo: usize, hi: usize) -> anyhow::Result<()> {
-        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32);
+        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, step, base, lo as i32, hi as i32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        Ok(())
+    }
+    fn rope_interleaved(&self, x: u64, stride: usize, heads: usize, per: usize, n_rot: usize, pos: u64, base: f32, sections: [usize; 4], inc: [bool; 4]) -> anyhow::Result<()> {
+        let [t, y, z, _] = sections.map(|n| n as u32);
+        let period = sections.iter().sum::<usize>() as u32;
+        let mask = inc.iter().enumerate().fold(0u32, |m, (i, &v)| m | ((v as u32) << i));
+        launch!(self, "rope_neox", cfg(((heads / per) as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, n_rot as i32, pos, base, 0i32, (n_rot / 2) as i32, t, y, z, period, mask);
         Ok(())
     }
 
@@ -2532,6 +2553,68 @@ impl Backend for Gpu {
 
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
         self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+    }
+
+    fn nemo_select(&self, q: u64, w: u64, k: u64, scratch: u64, ids: u64, nt: usize, nk: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_scores", cfg((nk.div_ceil(8) as u32, nt as u32), 256, 0), q, w, k, scratch, nt as i32, nk as i32, scale);
+        launch!(self, "nemo_select", cfg((nt as u32, 1), 256, 0), scratch, ids, nt as i32, nk as i32);
+        Ok(())
+    }
+
+    fn nemo_attend(&self, q: u64, k: u64, v: u64, ids: u64, out: u64, p0: usize, nt: usize, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "nemo_attend", cfg((nh as u32, nt as u32), 256, 0), q, k, v, ids, out, p0 as i32, nh as i32, scale);
+        Ok(())
+    }
+
+    fn nemo_conv_chunk(&self, qkv: u64, st: u64, w: u64, y: u64, ch: usize, nt: usize, nn: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(nn * 128 <= ch && nt <= 65535, "invalid Nano convolution shape");
+        launch!(self, "conv_seq", Self::grid(nt * ch), qkv, st, w, y, ch as i32, 4i32, nt as i32);
+        launch!(self, "nemo_l2", cfg((nn as u32, nt as u32), 128, 0), y, ch as i32);
+        Ok(())
+    }
+
+    fn nemo_conv_state(&self, qkv: u64, st: u64, ch: usize, nt: usize) -> anyhow::Result<()> {
+        launch!(self, "conv_state", Self::grid(ch), qkv, st, ch as i32, 4i32, nt as i32, 0u64, 0i32);
+        Ok(())
+    }
+
+    fn nemo_gdp(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                h: usize, dk: usize, dv: usize, r: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && r == 3, "unsupported Nano key width or update count");
+        let ch = h * (4 * dk + 3 * dv);
+        launch!(self, "nemo_l2", cfg(((4 * h) as u32, 1), 128, 0), mixed, ch as i32);
+        self.nemo_gdp_scan(mixed, al, be, gt, dtb, a, norm, s, o, h, dk, dv, r, 1, ch, scale, eps, dmin)
+    }
+
+    fn nemo_gdp_scan(&self, mixed: u64, al: u64, be: u64, gt: u64, dtb: u64, a: u64, norm: u64, s: u64, o: u64,
+                     h: usize, dk: usize, dv: usize, r: usize, nt: usize, ch: usize, scale: f32, eps: f32, dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && r == 3 && (4..=64).contains(&dv) && dv % 4 == 0 && ch == h * (4 * dk + 3 * dv)
+            && (1..=65535).contains(&nt), "unsupported Nano scan shape");
+        launch!(self, "nemo_scan", cfg(((h * dv / 4) as u32, 1), 32, 0), mixed, al, be, gt, dtb, a, s, o,
+            h as i32, dv as i32, nt as i32, ch as i32, scale, dmin.unwrap_or_default(), dmin.is_some() as i32);
+        launch!(self, "nemo_norm", cfg((h as u32, nt as u32), 64, 0), o, norm, h as i32, dv as i32, eps);
+        Ok(())
+    }
+
+    fn nemo_iq(&self, ty: GgmlType, tiles: u64, ntiles: usize, ids: u64, x: u64, q: u64,
+               out: u64, rows: usize, cols: usize, nx: usize) -> anyhow::Result<()> {
+        let kind = match ty {
+            GgmlType::IQ2XXS => 16i32, GgmlType::IQ2XS => 17, GgmlType::IQ1S => 19, GgmlType::IQ2S => 22,
+            _ => bail!("unsupported Nemo expert type"),
+        };
+        anyhow::ensure!(cols % 256 == 0 && rows % 16 == 0 && ntiles <= 65535, "invalid Nemo expert shape");
+        let blocks = i32::try_from(nx * (cols / 256))?;
+        launch!(self, "nemo_q8k", cfg(((blocks as u32).div_ceil(8), 1), 256, 0), x, q, blocks);
+        launch!(self, "nemo_iq", cfg(((rows / 16) as u32, ntiles as u32), 128, 0),
+            kind, tiles, ids, q, out, rows as i32, (cols / 256) as i32, blocks);
+        Ok(())
+    }
+
+    fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
+        if n == 0 { return Ok(()); }
+        let count = i32::try_from(n)?;
+        launch!(self, "nemo_relu_sqr", Self::grid(n), x, count, lim);
+        Ok(())
     }
 
     fn add(&self, x: u64, y: u64, n: usize) -> anyhow::Result<()> {
@@ -3157,6 +3240,39 @@ mod tests {
     /// `STRATA_CUDA_QSA_GATHER` parsing: unset and `0` stay silently disabled, a positive number is the exact
     /// threshold, `auto` takes the factor, and anything invalid fails closed with one diagnostic.
     #[test]
+    fn wait_policy_parses_env_and_preserves_spin_default() {
+        assert_eq!(WaitPolicy::parse(None), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("spin")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("SPIN")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("unknown")), WaitPolicy::Spin);
+        assert_eq!(WaitPolicy::parse(Some("blocking")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some(" Blocking ")), WaitPolicy::Blocking);
+        assert_eq!(WaitPolicy::parse(Some("adaptive")), WaitPolicy::Adaptive);
+        assert_eq!(WaitPolicy::parse(Some("ADAPTIVE")), WaitPolicy::Adaptive);
+
+        assert_eq!(WaitPolicy::Spin.event_flags(), None);
+        assert_eq!(WaitPolicy::Blocking.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+        assert_eq!(WaitPolicy::Adaptive.event_flags(), Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC));
+    }
+
+    #[test]
+    fn wait_policy_gpu_sync_and_dtoh_smoke() {
+        let gpu = match Gpu::new(0) {
+            Ok(gpu) => gpu,
+            Err(e) => { eprintln!("skipping CUDA wait policy test: {e:#}"); return; }
+        };
+        let g: &dyn Backend = &gpu;
+        let src = g.alloc(16).unwrap();
+        g.put(&[1.0f32, 2.0, 3.0, 4.0], &src, 0).unwrap();
+        g.sync().unwrap();
+        let got = g.get::<f32>(&src, 0, 4).unwrap();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// `STRATA_CUDA_QSA_GATHER` parsing: unset and `0` stay silently disabled, a positive number is the exact
+    /// threshold, `auto` takes the factor, and anything invalid fails closed with one diagnostic.
+    #[test]
     fn qsa_gather_policy_parsing() {
         assert_eq!(super::parse_qsa_gather_policy(None, None).0, QsaGatherPolicy::Disabled);
         let (_, d) = super::parse_qsa_gather_policy(None, None); assert!(d.is_none());
@@ -3285,38 +3401,18 @@ mod tests {
         }
     }
 
-    /// Restores STRATA_KV_K / STRATA_KV_V to their saved values on drop, so the turbo
-    /// test never leaves modified KV-mode env vars behind — not even when Gpu::new
-    /// fails or the test panics.
-    struct KvEnvRestore { saved_k: Option<String>, saved_v: Option<String> }
-    impl Drop for KvEnvRestore {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.saved_k { Some(v) => { let _ = std::env::set_var("STRATA_KV_K", v); }, None => { let _ = std::env::remove_var("STRATA_KV_K"); } }
-                match &self.saved_v { Some(v) => { let _ = std::env::set_var("STRATA_KV_V", v); }, None => { let _ = std::env::remove_var("STRATA_KV_V"); } }
-            }
-        }
-    }
-
-    /// Turbo gather vs masked for the mixed K/V pairs: store random values with the same kernel the model uses
-    /// (kv_store picks the turbo path from the env modes), then compare both attention paths within the established
-    /// tolerance. Each pair sets STRATA_KV_K/V before Gpu::new reads them; the guard above restores them on every
-    /// exit path. A missing CUDA driver skips, but a kernel compile error is a test failure.
+    /// Compare gathered and masked attention without changing the KV modes of concurrent tests.
     #[test]
     fn cuda_qsa_gather_turbo_pairs_match_masked_attention() {
         const HD: usize = 256; const NH: usize = 32; const NKV: usize = 4; const T: usize = 64;
         let scale = 1.0 / (HD as f32).sqrt();
-        let saved_k = std::env::var("STRATA_KV_K").ok();
-        let saved_v = std::env::var("STRATA_KV_V").ok();
-        let _guard = KvEnvRestore { saved_k, saved_v };
         if !unsafe { sys::is_culib_present() } {
             eprintln!("skipping turbo gather test: no CUDA driver");
             return;
         }
         for (k_name, v_name) in [("turbo4", "turbo4"), ("turbo4", "q8"), ("q8", "turbo4"), ("turbo3", "turbo3"), ("turbo2", "turbo2")] {
-            unsafe { std::env::set_var("STRATA_KV_K", k_name); std::env::set_var("STRATA_KV_V", v_name); }
-            // A kernel compile error here is a test failure, not a silent skip.
-            let gpu = Gpu::new(0).unwrap_or_else(|e| panic!("CUDA QSA gather turbo test: Gpu::new failed (kernel compile/init): {e:#}"));
+            let (k, v) = (super::parse_kv_mode(k_name), super::parse_kv_mode(v_name));
+            let gpu = Gpu::with_kv_modes(0, k, v).expect("CUDA QSA gather turbo test: kernel compile/init");
             let g: &dyn Backend = &gpu;
             // Sparse four-token cells plus the causal tail, as in the q8 test; 127 and 4095 are context boundaries.
             for step0 in [127usize, 4095usize] {
@@ -3328,8 +3424,8 @@ mod tests {
                 let q: Vec<f32> = (0..T * NH * HD).map(|_| random()).collect();
                 let qg: Vec<f32> = (0..T * NH * 2 * HD).map(|_| 2.0 * random()).collect();
                 let (kv_k, kv_v): (Vec<f32>, Vec<f32>) = ((0..total).map(|_| random()).collect(), (0..total).map(|_| random()).collect());
-                let kc = vec![0u16; super::kv_mode_words(super::parse_kv_mode(k_name), total, HD)];
-                let vc = vec![0u16; super::kv_mode_words(super::parse_kv_mode(v_name), total, HD)];
+                let kc = vec![0u16; super::kv_mode_words(k, total, HD)];
+                let vc = vec![0u16; super::kv_mode_words(v, total, HD)];
                 let top = 12usize;
                 let sst = 1 + top * 4 + 4;
                 let mw = (rows.div_ceil(4) + 1).div_ceil(32);
@@ -3377,7 +3473,6 @@ mod tests {
                 assert!(rel_rms < 0.02 && max_abs < 0.01, "CUDA gather diverges from masked attention for K={k_name}, V={v_name}: max_abs={max_abs}, rel_rms={rel_rms}");
             }
         }
-        // _guard drops here, restoring the original STRATA_KV_K / STRATA_KV_V.
     }
 
     #[test]

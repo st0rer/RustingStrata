@@ -28,7 +28,10 @@ RustingStrata работает на множестве конфигураций 
 
 ## Код (сторонняя база)
 
-- [Niko1221](https://github.com/Niko1221/Strata): слой совместимости на стороне устройства для HIP-бэкенда (`src/hip/compat.h`) повторяет структуру и ряд реализаций из `include/strata/hip_compat/intrinsics.hpp` (MIT).
+- [Niko1221](https://github.com/Niko1221/Strata): the HIP backend's device-side compatibility layer (`src/hip/compat.h`)
+  follows the structure and several implementations of Strata's `include/strata/hip_compat/intrinsics.hpp` (MIT).
+- [warpfront/hipfire](https://github.com/warpfront/hipfire): the f16 WMMA QSA gather (`attn_prefill_gather_wmma`)
+  follows the design of hipfire's `indexed_attention_gathered_wmma_f16_gfx1201` (Apache-2.0).
 
 ## Идеи
 

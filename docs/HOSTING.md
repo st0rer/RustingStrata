@@ -331,6 +331,10 @@ While a model is loaded, `strata_model_info{model="..."} 1` gives its public nam
 `--alias`) and `strata_context_limit_tokens` gives its context limit when known. Both disappear during loading
 and after an unload, including `--auto-unload`. Request and token totals still count across model changes.
 
+While a model is loaded, `strata_model_info{model="..."} 1` gives its public name (including a router name or
+`--alias`) and `strata_context_limit_tokens` gives its context limit when known. Both disappear during loading
+and after an unload, including `--auto-unload`. Request and token totals still count across model changes.
+
 ```yaml
 scrape_configs:
   - job_name: strata
