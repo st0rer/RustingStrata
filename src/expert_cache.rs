@@ -1320,7 +1320,7 @@ pub(crate) mod tests {
         }
         let nl = m.cfg.n_layer;
         ExpertCache { pools, specs: vec![], margin: 0, full: (0, 0), layers: ls, n_expert: n, evict: None,
-            counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], steady: 1.0, profile: None,
+            counts: vec![0.0; nl * n], long: vec![0.0; nl * n], prompt: vec![0.0; nl * n], reply: vec![0.0; nl * n], steady: 1.0, profile: None,
             recorded: false, swaps: 0, mapped: false, arena: true,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
             pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: Vec::new(), pending_layers: Vec::new() }
@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
             host: None,
         })).collect();
         let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], margin: 0, full: (layers * n * 128, layers * n), layers: ls, n_expert: n, evict: None, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
+            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], reply: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0, mapped: false, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
             pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; layers * n], pending_layers: Vec::new() };
         for il in 0..layers {
@@ -1426,7 +1426,7 @@ pub(crate) mod tests {
         })).collect();
         let mut c = ExpertCache {
             pools: vec![], specs: vec![], margin: 0, full: (0, 0), layers, n_expert: 4, counts: vec![0.0; 8], long: vec![0.0; 8],
-            prompt: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
+            prompt: vec![0.0; 8], reply: vec![0.0; 8], steady: 1.0, profile: None, recorded: false, swaps: 0, mapped: true, evict: None, arena: false,
             swap_hot: Vec::new(), swap_cold: Vec::new(), swap_touched: Vec::new(),
             pinned_layer: None, pin_pool: None, pin_share: 0, mtp_pinned: false, cold_prior: vec![0.0; 8],
             pending_layers: Vec::new(),

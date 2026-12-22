@@ -1533,7 +1533,9 @@ impl Gpu {
             if fit < nt {
                 for t0 in (0..nt).step_by(fit) {
                     let (xt, yt) = (x + 4 * t0 as u64 * x_stride as u64, y + 4 * t0 as u64 * y_stride as u64);
-                    self.gemvq_part(w, xt, x_stride, 0, 0, yt, y_stride, (nt - t0).min(fit), pair, z)?;
+                    // The second matrix (z = 2) has its own row stride, as in the >cap split above.
+                    let y2 = if z == 2 { pair.1 + 4 * t0 as i64 * (pair.2 as i64 - y_stride as i64) } else { pair.1 };
+                    self.gemvq_part(w, xt, x_stride, 0, 0, yt, y_stride, (nt - t0).min(fit), (pair.0, y2, pair.2, pair.3), z)?;
                 }
                 return Ok(());
             }
