@@ -2742,6 +2742,15 @@ pub fn matvec_rows(m: &Mat, xs: &[&[f32]]) -> Vec<f32> {
                         t += 8;
                     }
                 }
+                // Two or three activations share one weight pass in the 4-wide kernel, padded with the
+                // last activation; the padded lanes are discarded. Decode-with-draft pairs (n = 2) would
+                // otherwise read every expert row twice.
+                if n - t >= 2 && n - t < 4 && let Some(dot4) = dot4 {
+                    let last = &xq[n - 1];
+                    let v4 = dot4(w, [&xq[t], &xq[t + 1], if n - t > 2 { &xq[t + 2] } else { last }, last]);
+                    for j in 0..n - t { o[t + j] = v4[j] * sc; }
+                    t = n;
+                }
                 if let Some(dot4) = dot4 {
                     while t + 4 <= n {
                         let v4 = dot4(w, [&xq[t], &xq[t + 1], &xq[t + 2], &xq[t + 3]]);
