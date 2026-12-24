@@ -1431,13 +1431,20 @@ impl<'a> NemoModel<'a> {
             // others on the CPU from the mapped file, both at once. `expert_opt(.., false)` fills free expert-cache room
             // and never evicts.
             let mut exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
-                .map(|(&e, uses)| (e, uses, up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))).collect();
+                .map(|(&e, uses)| {
+                    let (up, down) = if head {
+                        (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne))
+                    } else {
+                        (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))
+                    };
+                    (e, uses, up, down)
+                }).collect();
             let resident = |x: &(usize, &Vec<(usize, usize)>, Mat, Mat)| x.2.gpu.is_some() && x.3.gpu.is_some();
             HITS[0].fetch_add(exs.iter().filter(|x| resident(x)).count() as u64, std::sync::atomic::Ordering::Relaxed);
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` turns it off.
-            if std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
+            if !head && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
