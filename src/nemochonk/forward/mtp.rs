@@ -52,8 +52,10 @@ impl<'a> NemoModel<'a> {
     pub fn attach_mtp(&mut self, g: &'a Gguf) -> Result<()> {
         let il = self.cfg.n_layer;
         anyhow::ensure!(g.tensors.contains_key(&format!("blk.{il}.nextn.eh_proj.weight")), "no MTP head (blk.{il}.nextn.eh_proj) in the file");
-        let packs = std::cell::RefCell::new(Packs::default());
-        let m = |n: &str| load(g, &format!("blk.{il}.{n}.weight"), &packs);
+        // The head is one small layer and drafts one token at a time; on CUDA its official heads keep two
+        // MXFP4 expert matrices (no CUDA kernels). Keep every head weight on the host so CPU kernels run them,
+        // while the trunk keeps its GPU path. This also avoids uploading the head's BF16 matrices to VRAM.
+        let m = |n: &str| Mat::load_host(g, &format!("blk.{il}.{n}.weight"));
         let v = |n: &str| vec_f32(g, &format!("blk.{il}.{n}"));
         let layer = Layer {
             attn_norm: v("attn_norm.weight")?,
@@ -82,7 +84,7 @@ impl<'a> NemoModel<'a> {
             shared_norm: v("nextn.shared_head_norm.weight")?,
             kv: Kv::default(), done: 0, hs: vec![], snap: None, drafts: (0, 0),
             min_ctx, min_p,
-            _repacked: packs.into_inner().boxes,
+            _repacked: vec![],
         };
         anyhow::ensure!(head.eh_proj.cols == 2 * self.cfg.n_embd && head.eh_proj.rows == self.cfg.n_embd, "MTP eh_proj is {}x{}", head.eh_proj.rows, head.eh_proj.cols);
         self.mtp = Some(head);

@@ -1352,7 +1352,8 @@ impl<'a> NemoModel<'a> {
         // is the only other one. A prompt chunk (no dump) does the same for the whole chunk (`nemo_moe_chunk_in`).
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
         let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
+        let head = il >= self.layers.len();
+        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !head && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
             let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
             if nt == 1 && nt < gpu_moe_min() {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
@@ -1411,7 +1412,7 @@ impl<'a> NemoModel<'a> {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
         }
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        let big = !head && nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
         if big {
             let mut u = self.uses.lock().unwrap();
             let (uses, total) = &mut *u;
