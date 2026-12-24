@@ -1291,8 +1291,10 @@ pub(crate) mod dev {
                 if best.is_none_or(|b| *n > b.1) { best = Some((i, *n)); }
             }
             let (i, count) = best?;
-            // Even a zero-frequency victim needs a lead of more than one.
-            if count <= 1.0 { return None; }
+            // Even a zero-frequency victim needs a lead of more than one. How much more is tunable so a cache
+            // that is already warm does not churn slots for experts that have only just missed once.
+            let min_count: f32 = std::env::var("STRATA_DS_ADMIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            if count <= min_count { return None; }
             let now = self.now;
             // The coldest slot of each matrix's shape that is free to overwrite, on `gpu`: with several GPUs all the
             // matrices of the candidate end up on the GPU of the first one placed (resident or victim), so an expert's
