@@ -1353,7 +1353,9 @@ impl<'a> NemoModel<'a> {
         // `STRATA_NEMO_NOFUSE=1` keeps the separate trips.
         let flat = |v: &[Vec<f32>]| v.iter().flat_map(|r| r.iter().copied()).collect::<Vec<f32>>();
         let head = il >= self.layers.len();
-        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !head && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
+        // A GPU-capable MTP head takes the normal layer paths; an MXFP4 head falls back to the host path.
+        let head_cpu = head && std::env::var("STRATA_NEMO_MTP_GPU").as_deref() != Ok("1");
+        let fused: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if self.device_moe && !head_cpu && !self.dumping() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none() {
             let dev = || crate::deepseek::mat::dev::get().map(|d| d.lock().unwrap());
             if nt == 1 && nt < gpu_moe_min() {
                 dev().and_then(|d| d.nemo_moe_in(gate_inp, lat_down, up_sh, down_sh, &routed[0], &curs[0], RELU_CLAMP))
@@ -1412,7 +1414,7 @@ impl<'a> NemoModel<'a> {
             for (k, &(e, _)) in sel.iter().enumerate() { by_e.entry(e).or_default().push((t, k)); }
         }
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let big = !head && nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        let big = !head_cpu && nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
         if big {
             let mut u = self.uses.lock().unwrap();
             let (uses, total) = &mut *u;
@@ -1432,7 +1434,7 @@ impl<'a> NemoModel<'a> {
             // and never evicts.
             let mut exs: Vec<(usize, &Vec<(usize, usize)>, Mat, Mat)> = by_e.iter()
                 .map(|(&e, uses)| {
-                    let (up, down) = if head {
+                    let (up, down) = if head_cpu {
                         (up_exps.expert_host(e, ne), down_exps.expert_host(e, ne))
                     } else {
                         (up_exps.expert_opt(e, ne, false), down_exps.expert_opt(e, ne, false))
@@ -1444,7 +1446,7 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` turns it off.
-            if !head && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
+            if !head_cpu && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
