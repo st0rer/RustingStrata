@@ -295,6 +295,9 @@ fn round_f16(x: &[f32]) -> impl Iterator<Item = f32> + '_ { x.iter().map(|&v| f1
 impl<'a> NemoModel<'a> {
     pub fn new(g: &'a Gguf) -> Result<Self> {
         let cfg = NemoConfig::from_gguf(g)?;
+        // The expert cache is the bottleneck on 20 GB (the default 0.8 leaves ~3.3 GiB unused beside the
+        // buffers already outside the budget); 0.92 keeps a 512 MiB margin while warming ~15% more experts.
+        crate::deepseek::mat::dev::set_default_fraction(0.92);
         // `Mat::load` puts a matrix in VRAM when the GPU path is open (STRATA_DS_GPU=1); the routed experts stay mapped.
         let packs = std::cell::RefCell::new(Packs::default());
         let t0 = std::time::Instant::now();

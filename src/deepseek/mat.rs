@@ -167,6 +167,11 @@ pub(crate) mod dev {
     static RESERVE: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
     /// Whether `DEV` is open: None before the first `get` and after `free`.
     static OPEN: Mutex<Option<bool>> = Mutex::new(None);
+    /// A model family's own default for the weight fraction, when `STRATA_DS_GPU_FRACTION` is unset.
+    static DEFAULT_FRACTION: Mutex<Option<f64>> = Mutex::new(None);
+    /// Set the fraction a model family whose matrices use this device layer wants by default (NemoChonk's
+    /// 20 GB card keeps a much warmer expert cache at 0.92 than at the generic 0.8). Environment still wins.
+    pub fn set_default_fraction(v: f64) { *DEFAULT_FRACTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(v); }
     pub fn get() -> Option<&'static Mutex<Dev>> {
         init(None)
     }
@@ -843,7 +848,10 @@ pub(crate) mod dev {
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
         // own share: Inkling 2 sets 0.6,0.9, because at 0.9 such a card has no room left to stage a routed expert.
         let gb: Option<f64> = std::env::var("STRATA_DS_GPU_EXPERTS").ok().and_then(|v| v.parse().ok());
-        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_else(|_| if layer_bytes.is_some() { "0.8,0.95".into() } else { String::new() });
+        let fracs = std::env::var("STRATA_DS_GPU_FRACTION").unwrap_or_else(|_| {
+            if layer_bytes.is_some() { "0.8,0.95".into() }
+            else { DEFAULT_FRACTION.lock().unwrap_or_else(|e| e.into_inner()).map_or_else(String::new, |f| f.to_string()) }
+        });
         let frac = |free: usize| gpu_fraction(&fracs, free);
         let mut bes = vec![];
         for &d in &ids {
