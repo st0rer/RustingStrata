@@ -1217,6 +1217,65 @@ pub(crate) mod dev {
             self.pending.remove(&i);
             true
         }
+        /// Like `admit`, but starts the copies on a queue of their own and leaves the new expert out of the
+        /// current step. The caller joins the copies (`join_copies`) after its compute, so they overlap it; the
+        /// candidate runs on the CPU this step (it was a miss anyway) and is resident for the next one.
+        pub fn admit_beside(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> bool {
+            self.reclaim();
+            let mut best: Option<(usize, f32)> = None;
+            for (i, c) in cands.iter().enumerate() {
+                let n = self.seen.entry(c[0].0.as_ptr() as usize).or_insert(0.0);
+                *n += 1.0;
+                if best.is_none_or(|b| *n > b.1) { best = Some((i, *n)); }
+            }
+            let Some((i, count)) = best else { return false };
+            if count <= 1.0 { return false; }
+            let now = self.now;
+            let victim = |s: &Self, ty: GgmlType, rows: usize, cols: usize, not: Option<usize>, gpu: Option<usize>| {
+                coldest(s.exs.iter().enumerate().map(|(p, e)| (p, gpu_of(e.0), e.3)), gpu, count, |p| {
+                    let (id, key, time, _) = s.exs[p];
+                    if time + 96 > now || Some(p) == not { return false; }
+                    let t = s.tensor(id);
+                    t.ty == ty && t.rows == rows && t.cols == cols && !s.pinned.contains(&key)
+                })
+            };
+            let mut gpu = cands[i].iter().find_map(|m| self.ex.get(&(m.0.as_ptr() as usize)).map(|&p| gpu_of(self.exs[p].0)));
+            let mut plan = vec![];
+            for &(data, ty, rows, cols, _) in &cands[i] {
+                if self.ex.contains_key(&(data.as_ptr() as usize)) { continue; }
+                let Some((p, d, _)) = victim(self, ty, rows, cols, plan.first().map(|&(p, _)| p), gpu) else { return false };
+                gpu = Some(d);
+                plan.push((p, data));
+            }
+            let mut actions = Vec::new();
+            for (p, data) in plan {
+                let (id, old, _, c) = self.exs[p];
+                let g = gpu_of(id);
+                let t = self.tensor(id);
+                if data.len() > t.bytes() { return false; }
+                let scale = cands[i].iter().find(|m| std::ptr::eq(m.0, data)).unwrap().4;
+                actions.push((p, id, old, c, data, g, scale));
+            }
+            for &(_, id, _, _, data, g, _) in &actions {
+                let (be, t) = (&self.parts[g].be, self.tensor(id));
+                let r = be.copy_independent(&mut || be.htod(data, &Buf::new(t.ptr, data.len(), ()), 0));
+                if r.is_err() { return false; }
+            }
+            for (p, id, old, c, data, g, scale) in actions {
+                self.parts[g].ts[(id & (1 << SHIFT) - 1) as usize].scale = scale;
+                self.ex.remove(&old);
+                self.seen.insert(old, c);
+                let k = data.as_ptr() as usize;
+                self.seen.remove(&k);
+                self.ex.insert(k, p);
+                self.exs[p] = (id, k, now, count);
+            }
+            true
+        }
+        /// Make the compute stream wait for the copies queued by `admit_beside`.
+        pub fn join_copies(&mut self) {
+            for p in &self.parts { let _ = p.be.copy_join(); }
+        }
         /// Count one use of each candidate (an expert's matrices that are not all in VRAM, given as
         /// `(data, type, rows, cols, scale)`), then copy the most used of them into the slots of the least used resident
         /// expert when it has been used more often (by more than one). One expert at most a call: a copy over PCIe costs

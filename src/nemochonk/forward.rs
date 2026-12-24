@@ -1446,12 +1446,16 @@ impl<'a> NemoModel<'a> {
             HITS[1].fetch_add(exs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // The cache follows what the text routes to: the most used of the experts that missed may take the slots of
             // a less used resident one (`Dev::admit`, one expert a layer at most). `STRATA_NEMO_NOADMIT=1` turns it off.
+            // `STRATA_NEMO_ADMIT_ASYNC=1` copies on the copy stream instead and uses the expert from the next step.
+            let admit_async = std::env::var("STRATA_NEMO_ADMIT_ASYNC").as_deref() == Ok("1");
             if !head_cpu && std::env::var_os("STRATA_NEMO_NOADMIT").is_none() && let Some(d) = crate::deepseek::mat::dev::get() {
                 let mut d = d.lock().unwrap();
                 let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
                 let miss: Vec<usize> = (0..exs.len()).filter(|&i| !resident(&exs[i])).collect();
                 let cands: Vec<_> = miss.iter().map(|&i| [mat(exs[i].2), mat(exs[i].3)]).collect();
-                if let Some(c) = d.admit(&cands) {
+                if admit_async {
+                    if d.admit_beside(&cands) { ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                } else if let Some(c) = d.admit(&cands) {
                     let x = &mut exs[miss[c]];
                     for m in [&mut x.2, &mut x.3] { m.gpu = d.ex.get(&(m.data.as_ptr() as usize)).map(|&p| d.exs[p].0); }
                     ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1497,6 +1501,7 @@ impl<'a> NemoModel<'a> {
                     a.sort_by_key(|x| x.0);
                     for &(k, d) in a.iter() { let w = sels[t][k].1; for j in 0..nl { sums[t][j] += w * d[j]; } }
                 }
+                if admit_async && let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().join_copies(); }
                 return self.moe_finish(il, sums, shared, nt);
             }
             // The shared expert's down rides in the round trip of the routed downs.
@@ -1549,6 +1554,7 @@ impl<'a> NemoModel<'a> {
         }).collect();
         (sums, shared)
         };
+        if std::env::var("STRATA_NEMO_ADMIT_ASYNC").as_deref() == Ok("1") && let Some(d) = crate::deepseek::mat::dev::get() { d.lock().unwrap().join_copies(); }
         self.moe_finish(il, sums, shared, nt)
     }
 
